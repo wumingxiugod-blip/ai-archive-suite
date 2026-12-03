@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body {
+      width: 340px;
+      margin: 0;
+      padding: 14px;
+      background: #0f172a;
+      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft JhengHei", sans-serif;
+      font-size: 13px;
+    }
+    .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .title { font-weight: 700; font-size: 15px; }
+    .pill { padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .pill.online { background: rgba(34, 197, 94, 0.2); color: #4ade80; }
+    .pill.offline { background: rgba(239, 68, 68, 0.2); color: #f87171; }
+    .card {
+      background: #1e293b; border: 1px solid #334155; border-radius: 10px;
+      padding: 10px 12px; margin-bottom: 10px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; margin: 5px 0; color: #cbd5e1; gap: 8px; }
+    .row strong { color: #fff; }
+    input[type="text"] {
+      width: 160px; padding: 4px 7px; border-radius: 6px;
+      border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-size: 12px;
+    }
+    button {
+      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid #334155;
+      background: #1e293b; color: #f1f5f9; cursor: pointer; font-size: 13px; margin-top: 6px;
+    }
+    button:hover { background: #26354d; }
+    button.primary { background: #3b82f6; border-color: #3b82f6; color: #fff; font-weight: 600; }
+    button.primary:hover { background: #2563eb; }
+    button.batch { background: #0ea5e9; border-color: #0ea5e9; color: #fff; font-weight: 600; display: none; }
+    button.batch:hover { background: #0284c7; }
+    .status { margin-top: 8px; font-size: 12px; color: #94a3b8; min-height: 18px; line-height: 1.45; }
+    .batch-log {
+      margin-top: 8px; max-height: 160px; overflow-y: auto; background: #0b1120;
+      border: 1px solid #334155; border-radius: 8px; padding: 8px; font-size: 11px;
+      line-height: 1.5; white-space: pre-wrap; display: none; color: #cbd5e1;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <span class="title">AI Archive Suite</span>
+    <span class="pill offline" id="daemonStatus">檢查中...</span>
+  </div>
+
+  <div class="card">
+    <div class="row"><span>目前分頁</span><strong id="pagePlatform">偵測中...</strong></div>
+    <div class="row">
+      <span>帳號標籤</span>
+      <input type="text" id="accountIdInput" placeholder="自動偵測 / default" />
+    </div>
+    <div class="row"><span>離線待傳佇列</span><strong id="queueCount">0 筆</strong></div>
+    <div class="row">
+      <span>背景自動存檔</span>
+      <input type="checkbox" id="toggleAutoSync" checked />
+    </div>
+  </div>
+
+  <button class="primary" id="btnSyncNow">立即備份目前對話</button>
+  <button class="batch" id="btnBatchGoogleAi">批次備份 Google AI 左側歷史</button>
+  <button id="btnOpenDashboard">開啟本機搜尋介面 (Dashboard)</button>
+  <div class="status" id="statusMsg"></div>
+  <div class="batch-log" id="batchLog"></div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
