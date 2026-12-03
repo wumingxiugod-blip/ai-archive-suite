@@ -1,0 +1,21 @@
+{
+  "self_names": [
+    "請填入你的名字或常用暱稱（例如：王小明）",
+    "你的IG或FB顯示名稱",
+    "你的LINE顯示名稱",
+    "你的Discord帳號或暱稱"
+  ],
+  "raw_exports_dir": "raw_exports",
+  "output_dir": "Corpus_Output",
+  "ai_archive_dir": "D:\\Tools\\ai_archive_suite\\AI_Archive",
+  "include_ai_archive_desktop": false,
+  "include_desktop_ai": true,
+  "convert_images_to_webp": true,
+  "webp_quality": 88,
+  "desktop_paths": {
+    "cursor": "",
+    "antigravity": "",
+    "codex": "",
+    "vscode_copilot": ""
+  }
+}

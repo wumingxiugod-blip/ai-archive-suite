@@ -18,7 +18,6 @@
       --assistant-bg: #1e293b;
       --code-bg: #0b1120;
       --ok: #22c55e;
-      --err: #ef4444;
     }
     * { box-sizing: border-box; }
     body {
@@ -46,13 +45,8 @@
       font-size: 11px; padding: 2px 8px; border-radius: 999px;
       background: rgba(34, 197, 94, 0.15); color: var(--ok); border: 1px solid rgba(34, 197, 94, 0.3);
     }
-    .acct-pill {
-      display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px;
-      background: rgba(59, 130, 246, 0.18); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35);
-      margin-left: 4px;
-    }
     .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-    button {
+    button, .btn {
       background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
       padding: 6px 12px; border-radius: 8px; cursor: pointer; font-size: 13px;
       transition: background 0.15s;
@@ -63,7 +57,7 @@
 
     .layout {
       display: grid;
-      grid-template-columns: 380px 1fr;
+      grid-template-columns: 360px 1fr;
       flex: 1;
       min-height: 0;
     }
@@ -81,17 +75,16 @@
       flex-direction: column;
       gap: 8px;
     }
-    .search-row { display: flex; gap: 6px; }
-    .search-box input, .search-box select {
-      padding: 8px 10px;
+    .search-box input {
+      width: 100%;
+      padding: 8px 12px;
       border-radius: 8px;
       border: 1px solid var(--border);
       background: var(--bg);
       color: var(--text);
-      font-size: 13px;
+      font-size: 14px;
     }
-    .search-box input { flex: 1; }
-    .chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 84px; overflow-y: auto; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 76px; overflow-y: auto; }
     .chip {
       font-size: 11px; padding: 3px 8px; border-radius: 999px;
       background: var(--panel); border: 1px solid var(--border); color: var(--muted);
@@ -111,11 +104,13 @@
     .conv-item:hover { border-color: var(--border); }
     .conv-item.active { border-color: var(--accent); background: #23334c; }
     .conv-title { font-weight: 600; font-size: 14px; margin-bottom: 4px; line-height: 1.35; }
-    .conv-meta { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--muted); }
+    .conv-meta { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
     .conv-snippet { font-size: 12px; color: var(--muted); margin-top: 6px; line-height: 1.4; }
     .conv-snippet mark { background: #ca8a04; color: #fff; padding: 0 2px; border-radius: 3px; }
 
-    .reader { display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+    .reader {
+      display: flex; flex-direction: column; min-height: 0; background: var(--bg);
+    }
     .reader-header {
       padding: 14px 20px; border-bottom: 1px solid var(--border);
       background: var(--panel-2); display: flex; justify-content: space-between; align-items: center; gap: 12px;
@@ -139,7 +134,7 @@
     .msg-body { font-size: 14px; line-height: 1.65; word-break: break-word; }
     .msg-body pre {
       background: var(--code-bg); padding: 12px; border-radius: 8px;
-      overflow-x: auto; border: 1px solid var(--border);
+      overflow-x: auto; border: 1px solid var(--border); position: relative;
     }
     .msg-body code { font-family: Consolas, "Cascadia Code", monospace; font-size: 13px; }
     .msg-body p { margin: 0 0 10px 0; }
@@ -148,7 +143,9 @@
       max-width: 100%; max-height: 460px; border-radius: 8px; border: 1px solid var(--border);
       margin-top: 8px; display: block;
     }
-    .empty-state { margin: auto; text-align: center; color: var(--muted); padding: 40px; max-width: 480px; }
+    .empty-state {
+      margin: auto; text-align: center; color: var(--muted); padding: 40px; max-width: 480px;
+    }
 
     .modal-backdrop {
       position: fixed; inset: 0; background: rgba(0, 0, 0, 0.65);
@@ -157,21 +154,14 @@
     .modal-backdrop.open { display: flex; }
     .modal {
       background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
-      padding: 20px; width: 500px; max-width: 94vw;
+      padding: 20px; width: 460px; max-width: 92vw;
     }
-    .modal h3 { margin: 0 0 12px 0; }
-    .field { margin-bottom: 11px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-    .field input[type="number"], .field input[type="text"], .field select {
+    .modal h3 { margin: 0 0 14px 0; }
+    .field { margin-bottom: 12px; font-size: 14px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+    .field input[type="number"], .field select {
       background: var(--bg); color: var(--text); border: 1px solid var(--border);
-      padding: 6px 8px; border-radius: 6px; font-size: 13px;
+      padding: 5px 8px; border-radius: 6px;
     }
-    .field input[type="text"], .field select { width: 250px; }
-    .import-result {
-      margin-top: 10px; padding: 10px; border-radius: 8px; font-size: 12px; line-height: 1.5;
-      display: none; white-space: pre-wrap;
-    }
-    .import-result.ok { display: block; background: rgba(34, 197, 94, 0.14); border: 1px solid rgba(34, 197, 94, 0.35); color: #86efac; }
-    .import-result.err { display: block; background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #fca5a5; }
     .toast {
       position: fixed; bottom: 18px; right: 18px; background: #1e293b; border: 1px solid var(--accent);
       color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px;
@@ -196,12 +186,7 @@
   <div class="layout">
     <aside class="sidebar">
       <div class="search-box">
-        <div class="search-row">
-          <input type="text" id="searchInput" placeholder="全文搜尋對話、程式碼、關鍵字..." />
-          <select id="accountFilter" title="篩選帳號">
-            <option value="">全部帳號</option>
-          </select>
-        </div>
+        <input type="text" id="searchInput" placeholder="全文搜尋對話、程式碼、關鍵字..." />
         <div class="chips" id="platformChips"></div>
       </div>
       <div class="stats-bar">
@@ -222,7 +207,7 @@
       <div class="messages" id="readerBody">
         <div class="empty-state">
           <h3>選擇左側對話開始檢視</h3>
-          <p>支援 AI 平台與 Meta (IG/FB/Messenger)、Discord、LINE 官方備份匯入，並支援多帳號資料隔離與跨帳號全文檢索。</p>
+          <p>所有網頁版 AI（Chrome 擴充功能）與桌面端（Cursor、Antigravity、Codex、VS Code Copilot）的對話與圖片都會自動即時彙整於此。</p>
         </div>
       </div>
     </main>
@@ -231,38 +216,23 @@
   <!-- Import Modal -->
   <div class="modal-backdrop" id="importModal">
     <div class="modal">
-      <h3>匯入官方備份檔</h3>
-      <p style="font-size:12px;color:var(--muted);margin-top:0;">
-        支援 ChatGPT、Claude、DeepSeek、Gemini Takeout、Meta (IG/FB/Messenger)、Discord (官方 ZIP / DiscordChatExporter JSON)、LINE (.txt)。
-      </p>
+      <h3>匯入官方歷史備份檔</h3>
+      <p style="font-size:13px;color:var(--muted);margin-top:0;">支援 ChatGPT、Claude、DeepSeek、Google Takeout (Gemini) 的 JSON 或 ZIP 檔案。</p>
       <div class="field">
         <label>平台格式</label>
         <select id="importPlatform">
-          <option value="auto">自動偵測（推薦）</option>
-          <option value="chatgpt">ChatGPT (JSON / ZIP)</option>
-          <option value="claude">Claude (JSON / ZIP)</option>
+          <option value="auto">自動偵測</option>
+          <option value="chatgpt">ChatGPT (conversations.json / ZIP)</option>
+          <option value="claude">Claude (conversations.json / ZIP)</option>
           <option value="deepseek">DeepSeek (JSON / ZIP)</option>
           <option value="gemini">Google Takeout - Gemini (JSON / ZIP)</option>
-          <option value="meta">Meta — IG / FB / Messenger (JSON / ZIP)</option>
-          <option value="discord">Discord (官方資料包 ZIP / Exporter JSON)</option>
-          <option value="line">LINE 官方匯出 (.txt / ZIP)</option>
         </select>
       </div>
       <div class="field">
-        <label>帳號標籤（區分多帳號）</label>
-        <input type="text" id="importAccountId" placeholder="預設 default（例：main / alt）" value="default" />
+        <input type="file" id="importFile" accept=".json,.zip" />
       </div>
-      <div class="field">
-        <label>本人名稱（Meta/LINE/Discord 選填）</label>
-        <input type="text" id="importSelfNames" placeholder="多個名稱用逗號分隔" />
-      </div>
-      <div class="field">
-        <label>選擇檔案</label>
-        <input type="file" id="importFile" accept=".json,.zip,.txt" />
-      </div>
-      <div class="import-result" id="importResultBox"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-        <button onclick="closeModals()">關閉</button>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button onclick="closeModals()">取消</button>
         <button class="primary" id="btnDoImport">開始匯入</button>
       </div>
     </div>
@@ -302,12 +272,9 @@
       ["", "全部"], ["chatgpt", "ChatGPT"], ["claude", "Claude"], ["gemini", "Gemini"],
       ["google_ai", "Google AI"], ["grok", "Grok"], ["deepseek", "DeepSeek"],
       ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
-      ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"],
-      ["instagram", "IG"], ["messenger", "Messenger"], ["facebook", "FB"],
-      ["discord", "Discord"], ["line", "LINE"]
+      ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"]
     ];
     let currentPlatform = "";
-    let currentAccount = "";
     let currentQuery = "";
     let currentConv = null;
     let searchTimer = null;
@@ -326,6 +293,7 @@
 
     function renderMarkdown(md) {
       let text = String(md || "");
+      // Extract fenced code blocks first
       const codeBlocks = [];
       text = text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
         const idx = codeBlocks.length;
@@ -334,14 +302,19 @@
       });
 
       text = escapeHtml(text);
-      text = text.replace(/!\[([^\]]*)\]\((?:(?:\.\.\/)+)?(_assets\/[^)]+)\)/g, (_, alt, path) => {
+      // Images: ![alt](../../_assets/...)
+      text = text.replace(/!\[([^\]]*)\]\((?:\.\.\/\.\.\/)?(_assets\/[^)]+)\)/g, (_, alt, path) => {
         return `<img src="/api/assets/${encodeURI(path)}" alt="${alt}" loading="lazy" />`;
       });
+      // Inline code
       text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
+      // Bold
       text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      // Headings
       text = text.replace(/^### (.+)$/gm, "<h4>$1</h4>");
       text = text.replace(/^## (.+)$/gm, "<h3>$1</h3>");
       text = text.replace(/^# (.+)$/gm, "<h2>$1</h2>");
+      // Paragraphs
       text = text.split(/\n{2,}/).map(p => `<p>${p.replace(/\n/g, "<br>")}</p>`).join("");
       codeBlocks.forEach((html, idx) => {
         text = text.replace(`@@CODEBLOCK_${idx}@@`, html);
@@ -371,20 +344,7 @@
       const res = await fetch("/api/stats");
       const data = await res.json();
       document.getElementById("statsText").textContent = `${data.total_conversations} 篇對話 · ${data.total_messages} 則訊息`;
-      document.getElementById("assetsText").textContent = `${data.total_assets} 個附件 (${formatBytes(data.assets_size_bytes)})`;
-
-      // Populate account filter dropdown
-      const sel = document.getElementById("accountFilter");
-      const prev = sel.value;
-      sel.innerHTML = `<option value="">全部帳號</option>`;
-      (data.accounts || []).forEach(acct => {
-        const opt = document.createElement("option");
-        opt.value = acct;
-        opt.textContent = `帳號：${acct}`;
-        sel.appendChild(opt);
-      });
-      sel.value = prev;
-
+      document.getElementById("assetsText").textContent = `${data.total_assets} 張圖 (${formatBytes(data.assets_size_bytes)})`;
       if (data.settings) {
         document.getElementById("setWebp").checked = !!data.settings.convert_images_to_webp;
         document.getElementById("setWebpQuality").value = data.settings.webp_quality || 88;
@@ -396,7 +356,6 @@
     async function loadConversations() {
       const params = new URLSearchParams({ limit: "100" });
       if (currentPlatform) params.set("platform", currentPlatform);
-      if (currentAccount) params.set("account_id", currentAccount);
       if (currentQuery) params.set("q", currentQuery);
       const res = await fetch("/api/conversations?" + params.toString());
       const data = await res.json();
@@ -409,11 +368,10 @@
       data.items.forEach(item => {
         const div = document.createElement("div");
         div.className = "conv-item" + (currentConv && currentConv.id === item.id ? " active" : "");
-        const acctBadge = `<span class="acct-pill">${escapeHtml(item.account_id || "default")}</span>`;
         div.innerHTML = `
           <div class="conv-title">${escapeHtml(item.title)}</div>
           <div class="conv-meta">
-            <span>${escapeHtml(item.platform)}${acctBadge} · ${item.message_count} 則</span>
+            <span>${escapeHtml(item.platform)} · ${item.message_count} 則</span>
             <span>${escapeHtml((item.updated_at || "").slice(0, 16).replace("T", " "))}</span>
           </div>
           ${item.snippet ? `<div class="conv-snippet">${item.snippet}</div>` : ""}
@@ -430,7 +388,7 @@
       document.getElementById("readerHeader").style.display = "flex";
       document.getElementById("readerTitle").textContent = conv.title;
       const linkHtml = conv.url ? ` · <a href="${escapeHtml(conv.url)}" target="_blank" rel="noopener">開啟原連結</a>` : "";
-      document.getElementById("readerSub").innerHTML = `${escapeHtml(conv.platform)} <span class="acct-pill">${escapeHtml(conv.account_id || "default")}</span> (${escapeHtml(conv.source_type)}) · 路徑：<code>${escapeHtml(conv.folder_relpath)}</code>${linkHtml}`;
+      document.getElementById("readerSub").innerHTML = `${escapeHtml(conv.platform)} (${escapeHtml(conv.source_type)}) · 路徑：<code>${escapeHtml(conv.folder_relpath)}</code>${linkHtml}`;
 
       const body = document.getElementById("readerBody");
       body.innerHTML = "";
@@ -440,11 +398,7 @@
         let attHtml = "";
         (m.attachments || []).forEach(a => {
           if (a.relpath && !(m.content_md || "").includes(a.relpath)) {
-            if (String(a.mime || "").startsWith("image/")) {
-              attHtml += `<img src="/api/assets/${encodeURI(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
-            } else {
-              attHtml += `<div style="margin-top:6px;"><a href="/api/assets/${encodeURI(a.relpath)}" target="_blank" style="color:#60a5fa;">📎 ${escapeHtml(a.alt || a.relpath)}</a></div>`;
-            }
+            attHtml += `<img src="/api/assets/${encodeURI(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
           }
         });
         card.innerHTML = `
@@ -470,10 +424,6 @@
         loadConversations();
       }, 220);
     });
-    document.getElementById("accountFilter").addEventListener("change", (e) => {
-      currentAccount = e.target.value;
-      loadConversations();
-    });
 
     document.getElementById("btnRefresh").onclick = () => { loadStats(); loadConversations(); showToast("已更新清單"); };
     document.getElementById("btnScanDesktop").onclick = async () => {
@@ -484,49 +434,24 @@
       loadConversations();
       showToast("桌面端掃描完成！");
     };
-    document.getElementById("btnOpenImport").onclick = () => {
-      const box = document.getElementById("importResultBox");
-      box.className = "import-result";
-      box.textContent = "";
-      document.getElementById("importModal").classList.add("open");
-    };
+    document.getElementById("btnOpenImport").onclick = () => document.getElementById("importModal").classList.add("open");
     document.getElementById("btnOpenSettings").onclick = () => document.getElementById("settingsModal").classList.add("open");
 
     document.getElementById("btnDoImport").onclick = async () => {
       const fileInput = document.getElementById("importFile");
-      const box = document.getElementById("importResultBox");
-      if (!fileInput.files.length) {
-        box.className = "import-result err";
-        box.textContent = "請先選擇要匯入的 JSON、ZIP 或 LINE TXT 檔案。";
-        return;
-      }
+      if (!fileInput.files.length) return showToast("請先選擇檔案");
       const fd = new FormData();
       fd.append("file", fileInput.files[0]);
       fd.append("platform", document.getElementById("importPlatform").value);
-      fd.append("account_id", document.getElementById("importAccountId").value.trim() || "default");
-      fd.append("self_names", document.getElementById("importSelfNames").value.trim());
-
-      box.className = "import-result ok";
-      box.textContent = "正在解析與匯入，請稍候...";
-
-      try {
-        const res = await fetch("/api/import", { method: "POST", body: fd });
-        const data = await res.json();
-        if (!res.ok) {
-          box.className = "import-result err";
-          box.textContent = "匯入失敗：" + (data.detail || `HTTP ${res.status}`);
-          return;
-        }
-        const s = data.summary || {};
-        box.className = "import-result ok";
-        box.textContent = `匯入成功！\n偵測平台：${s.platform || "unknown"} | 帳號標籤：${s.account_id || "default"}\n新增：${s.created || 0} 篇 · 更新：${s.updated || 0} 篇 · 未變更(去重)：${s.unchanged || 0} 篇 · 略過：${s.skipped || 0} 篇`;
-        loadStats();
-        loadConversations();
-        showToast("官方備份匯入完成！");
-      } catch (err) {
-        box.className = "import-result err";
-        box.textContent = "連線錯誤：" + String(err);
-      }
+      showToast("匯入中...");
+      const res = await fetch("/api/import", { method: "POST", body: fd });
+      const data = await res.json();
+      if (!res.ok) return showToast("匯入失敗：" + (data.detail || res.status));
+      closeModals();
+      loadStats();
+      loadConversations();
+      const s = data.summary || {};
+      showToast(`匯入完成（${s.platform}）：新增 ${s.created || 0}、更新 ${s.updated || 0}`);
     };
 
     document.getElementById("btnSaveSettings").onclick = async () => {

@@ -43,6 +43,7 @@ class BaseWatcher:
             except Exception:
                 return {}
 
+            conn = None
             try:
                 conn = sqlite3.connect(str(dst_db), timeout=10)
                 cur = conn.cursor()
@@ -56,7 +57,9 @@ class BaseWatcher:
                             result[f"{tbl}::{key}"] = str(val)
                     except Exception:
                         continue
-                conn.close()
             except Exception:
                 return {}
+            finally:
+                if conn is not None:
+                    conn.close()
         return result

@@ -1,0 +1,15 @@
+{
+  "host": "127.0.0.1",
+  "port": 18765,
+  "archive_dir": "D:\\Tools\\ai_archive_suite\\AI_Archive",
+  "convert_images_to_webp": true,
+  "webp_quality": 88,
+  "save_raw_json": true,
+  "desktop_watch_enabled": false,
+  "desktop_poll_interval_sec": 30,
+  "desktop_paths": {
+    "cursor": "C:\\Users\\user\\AppData\\Roaming\\Cursor\\User",
+    "antigravity": "C:\\Users\\user\\.gemini\\antigravity",
+    "codex": "C:\\Users\\user\\.codex"
+  }
+}
