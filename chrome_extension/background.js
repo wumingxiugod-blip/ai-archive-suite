@@ -1,6 +1,7 @@
 /**
  * Chrome MV3 Background Service Worker:
  * - Relays conversation payloads to local Python daemon (http://127.0.0.1:18765)
+ * - Shows a crisp green "✓" badge on the extension icon when saved (or amber "Q" when queued offline)
  * - Fetches cross-origin CDN images on behalf of content scripts
  * - Maintains an offline queue in chrome.storage.local when the daemon is temporarily stopped
  */
@@ -8,6 +9,14 @@
 const DEFAULT_API_BASE = "http://127.0.0.1:18765";
 const QUEUE_KEY = "offlineQueue";
 const MAX_QUEUE_ITEMS = 50;
+
+function setTabBadge(tabId, text, color) {
+  if (typeof tabId !== "number") return;
+  try {
+    chrome.action.setBadgeText({ tabId, text });
+    chrome.action.setBadgeBackgroundColor({ tabId, color });
+  } catch (_) {}
+}
 
 async function getApiBase() {
   const { apiBase } = await chrome.storage.local.get({ apiBase: DEFAULT_API_BASE });
@@ -30,7 +39,6 @@ async function postToDaemon(payload) {
 async function enqueueOffline(payload) {
   const data = await chrome.storage.local.get({ [QUEUE_KEY]: [] });
   const queue = Array.isArray(data[QUEUE_KEY]) ? data[QUEUE_KEY] : [];
-  // Replace existing queued entry for the same conversation
   const idx = queue.findIndex(
     item => item.platform === payload.platform && item.external_id === payload.external_id
   );
@@ -84,17 +92,20 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || !msg.type) return;
+  const tabId = sender && sender.tab ? sender.tab.id : undefined;
 
   if (msg.type === "INGEST_CONVERSATION") {
     postToDaemon(msg.payload)
       .then((result) => {
         chrome.storage.local.set({ lastSyncAt: new Date().toISOString(), lastSyncPlatform: msg.payload.platform });
+        setTabBadge(tabId, "✓", "#16a34a");
         sendResponse({ ok: true, result });
       })
       .catch(async (err) => {
         const queuedCount = await enqueueOffline(msg.payload);
+        setTabBadge(tabId, "Q", "#d97706");
         sendResponse({ ok: false, queued: true, queuedCount, error: String(err) });
       });
     return true;

@@ -1,37 +1,33 @@
 document.addEventListener("DOMContentLoaded", async () => {
   const statusPill = document.getElementById("daemonStatus");
   const pagePlatform = document.getElementById("pagePlatform");
+  const accountIdInput = document.getElementById("accountIdInput");
   const queueCount = document.getElementById("queueCount");
   const toggleAutoSync = document.getElementById("toggleAutoSync");
+  const btnBatchGoogleAi = document.getElementById("btnBatchGoogleAi");
   const statusMsg = document.getElementById("statusMsg");
-  const batchBox = document.getElementById("googleAiBatchBox");
-  const batchInfo = document.getElementById("batchInfo");
-  const btnBatch = document.getElementById("btnBatchGoogleAi");
-  const btnStopBatch = document.getElementById("btnStopBatchGoogleAi");
+  const batchLog = document.getElementById("batchLog");
 
-  const stored = await chrome.storage.local.get({ autoSync: true, offlineQueue: [], googleAiBatchState: null });
+  let activePlatform = null;
+
+  const stored = await chrome.storage.local.get({ autoSync: true, offlineQueue: [], accountOverrides: {} });
   toggleAutoSync.checked = stored.autoSync !== false;
   queueCount.textContent = `${(stored.offlineQueue || []).length} 筆`;
-
-  function renderBatchState(st) {
-    if (!st) return;
-    if (st.running) {
-      btnBatch.style.display = "none";
-      btnStopBatch.style.display = "block";
-      const cur = st.currentTitle ? `\n目前：${st.currentTitle}` : "";
-      batchInfo.textContent = `${st.lastMessage || "批次同步進行中..."}${cur}`;
-    } else {
-      btnBatch.style.display = "block";
-      btnStopBatch.style.display = "none";
-      if (st.lastMessage) {
-        batchInfo.textContent = st.lastMessage;
-      }
-    }
-  }
 
   toggleAutoSync.addEventListener("change", () => {
     chrome.storage.local.set({ autoSync: toggleAutoSync.checked });
     statusMsg.textContent = toggleAutoSync.checked ? "已開啟自動同步" : "已暫停自動同步";
+  });
+
+  accountIdInput.addEventListener("change", async () => {
+    if (!activePlatform) return;
+    const data = await chrome.storage.local.get({ accountOverrides: {} });
+    const map = data.accountOverrides || {};
+    const val = accountIdInput.value.trim();
+    if (val) map[activePlatform] = val;
+    else delete map[activePlatform];
+    await chrome.storage.local.set({ accountOverrides: map });
+    statusMsg.textContent = val ? `已將 ${activePlatform} 帳號標記為「${val}」` : "已切回自動偵測帳號";
   });
 
   chrome.runtime.sendMessage({ type: "CHECK_HEALTH" }, (res) => {
@@ -51,66 +47,79 @@ document.addEventListener("DOMContentLoaded", async () => {
         pagePlatform.textContent = "非支援的 AI 頁面";
         return;
       }
+      activePlatform = info.platform;
       pagePlatform.textContent = info.label || info.platform;
-      if (info.platform === "google_ai") {
-        batchBox.style.display = "block";
-        let st = stored.googleAiBatchState;
-        if (st && st.running && !info.batchRunning) {
-          st = { ...st, running: false, lastMessage: "上次批次同步已中斷，可重新開始。" };
-          chrome.storage.local.set({ googleAiBatchState: st });
-        }
-        renderBatchState(st);
+      const overrideVal = (stored.accountOverrides || {})[activePlatform] || "";
+      accountIdInput.value = overrideVal || info.detectedAccountId || "default";
+      if (activePlatform === "google_ai") {
+        btnBatchGoogleAi.style.display = "block";
       }
     });
   }
 
-  chrome.storage.onChanged.addListener((changes) => {
-    if (changes.googleAiBatchState) {
-      renderBatchState(changes.googleAiBatchState.newValue);
-    }
-    if (changes.offlineQueue) {
-      queueCount.textContent = `${(changes.offlineQueue.newValue || []).length} 筆`;
-    }
-  });
-
   document.getElementById("btnSyncNow").addEventListener("click", async () => {
-    statusMsg.textContent = "正在擷取對話與圖片...";
+    statusMsg.textContent = "正在擷取對話與附件...";
+    batchLog.style.display = "none";
     if (!tab || !tab.id) return;
-    chrome.tabs.sendMessage(tab.id, { type: "FORCE_SYNC_NOW" }, (res) => {
-      if (chrome.runtime.lastError) {
-        statusMsg.textContent = "此頁面尚未載入擴充功能，請重新整理網頁。";
-        return;
+    chrome.tabs.sendMessage(
+      tab.id,
+      { type: "FORCE_SYNC_NOW", accountId: accountIdInput.value.trim() },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          statusMsg.textContent = "此頁面尚未載入擴充功能，請重新整理網頁。";
+          return;
+        }
+        if (res && res.ok) {
+          const st = res.result ? res.result.status : "saved";
+          const acct = (res.result && res.result.account_id) || accountIdInput.value.trim();
+          statusMsg.textContent = `同步成功 (${st} · 帳號：${acct})`;
+        } else if (res && res.queued) {
+          queueCount.textContent = `${res.queuedCount} 筆`;
+          statusMsg.textContent = "後台未啟動，已先存入離線佇列！";
+        } else {
+          statusMsg.textContent = "未偵測到對話內容：" + ((res && (res.reason || res.error)) || "unknown");
+        }
       }
-      if (res && res.ok) {
-        const st = res.result ? res.result.status : "saved";
-        statusMsg.textContent = `同步成功 (${st})`;
-      } else if (res && res.queued) {
-        queueCount.textContent = `${res.queuedCount} 筆`;
-        statusMsg.textContent = "後台未啟動，已先存入離線佇列！";
-      } else {
-        statusMsg.textContent = "未偵測到對話內容：" + (res && (res.reason || res.error) || "unknown");
-      }
-    });
+    );
   });
 
-  btnBatch.addEventListener("click", () => {
+  btnBatchGoogleAi.addEventListener("click", async () => {
     if (!tab || !tab.id) return;
-    chrome.tabs.sendMessage(tab.id, { type: "START_GOOGLE_AI_BATCH" }, (res) => {
-      if (chrome.runtime.lastError) {
-        batchInfo.textContent = "請先重新整理 Google AI Mode 頁面後再開始。";
-        return;
+    statusMsg.textContent = "正在依序備份左側 Google AI 歷史清單（請勿關閉分頁）...";
+    batchLog.style.display = "none";
+    batchLog.textContent = "";
+    chrome.tabs.sendMessage(
+      tab.id,
+      { type: "BATCH_BACKUP_GOOGLE_AI", accountId: accountIdInput.value.trim() },
+      (res) => {
+        if (chrome.runtime.lastError) {
+          statusMsg.textContent = "頁面未回應，請重新整理 Google AI 模式後再試。";
+          return;
+        }
+        if (res && res.ok) {
+          statusMsg.textContent = `批次完成（帳號：${res.accountId}）：成功 ${res.saved}、略過 ${res.skippedCount || 0}、失敗 ${res.failedCount || 0}（共 ${res.total} 篇）`;
+          const lines = [];
+          if (res.succeeded && res.succeeded.length) {
+            lines.push(`【成功 ${res.succeeded.length} 篇】`);
+            res.succeeded.forEach(x => lines.push(`✓ ${x.label} (${x.status})`));
+          }
+          if (res.skipped && res.skipped.length) {
+            lines.push(`\n【略過 ${res.skipped.length} 篇】`);
+            res.skipped.forEach(x => lines.push(`⚠ ${x.label} — ${x.reason}`));
+          }
+          if (res.failed && res.failed.length) {
+            lines.push(`\n【失敗 ${res.failed.length} 篇】`);
+            res.failed.forEach(x => lines.push(`✗ ${x.label} — ${x.reason}`));
+          }
+          if (lines.length) {
+            batchLog.textContent = lines.join("\n");
+            batchLog.style.display = "block";
+          }
+        } else {
+          statusMsg.textContent = (res && res.reason) || "批次備份失敗";
+        }
       }
-      if (res && res.ok) {
-        renderBatchState({ running: true, lastMessage: "正在啟動批次同步..." });
-      }
-    });
-  });
-
-  btnStopBatch.addEventListener("click", () => {
-    if (!tab || !tab.id) return;
-    chrome.tabs.sendMessage(tab.id, { type: "STOP_GOOGLE_AI_BATCH" }, () => {
-      batchInfo.textContent = "正在停止中，目前這一篇存完即停...";
-    });
+    );
   });
 
   document.getElementById("btnOpenDashboard").addEventListener("click", () => {

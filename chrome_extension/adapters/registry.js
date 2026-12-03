@@ -1,8 +1,8 @@
 /**
  * Modular Web Platform Adapters for all 9 supported Web AI platforms:
  * ChatGPT, Claude, Gemini, Google AI Mode (udm=50), Grok, DeepSeek, Qwen, Kimi, Copilot.
- *
- * Each adapter is isolated so if one site changes its DOM selectors, only that entry needs updating.
+ * Includes read-only active Google account detection (no credentials stored) and
+ * full file-upload card support for Google AI Mode (PDF-only, image-only, text+attachments).
  */
 (function (root) {
   "use strict";
@@ -24,20 +24,101 @@
     return [];
   }
 
+  function buildMessageFromNode(node, role, domToMd) {
+    const res = domToMd(node);
+    const markdown = (res.markdown || "").trim();
+    const images = res.images || [];
+    const files = res.files || [];
+
+    if (!markdown && !images.length && !files.length) return null;
+
+    const attachments = [];
+    for (const img of images) {
+      attachments.push({
+        kind: "image",
+        original_url: img.original_url,
+        alt: img.alt || "image",
+        filename: img.alt || "image"
+      });
+    }
+    for (const f of files) {
+      attachments.push({
+        kind: "file",
+        filename: f.filename,
+        file_type: f.file_type,
+        original_url: f.original_url || "",
+        preview_url: f.preview_url || "",
+        alt: f.filename
+      });
+    }
+
+    return {
+      role,
+      content: markdown,
+      attachments
+    };
+  }
+
   function extractAlternating(nodes, inferRole, domToMd) {
     const messages = [];
     nodes.forEach((node, idx) => {
       const role = inferRole(node, idx);
-      const { markdown, images } = domToMd(node);
-      if (markdown || images.length) {
-        messages.push({
-          role,
-          content: markdown,
-          attachments: images.map(img => ({ original_url: img.original_url, alt: img.alt }))
-        });
-      }
+      const msg = buildMessageFromNode(node, role, domToMd);
+      if (msg) messages.push(msg);
     });
     return messages;
+  }
+
+  /**
+   * Read-only detection of currently signed-in Google account from DOM aria-label or authuser URL param.
+   * Never reads or stores passwords/tokens.
+   */
+  function detectGoogleAccountId(urlStr) {
+    try {
+      if (typeof document !== "undefined") {
+        const acctBtn = document.querySelector(
+          "a[aria-label*='@'], button[aria-label*='@'], a[aria-label*='Google'], button[aria-label*='Google']"
+        );
+        const label = acctBtn ? (acctBtn.getAttribute("aria-label") || "") : "";
+        const emailMatch = label.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
+        if (emailMatch) {
+          return emailMatch[1].toLowerCase().replace(/[^a-z0-9._@-]/g, "_").slice(0, 40);
+        }
+      }
+      const u = new URL(urlStr);
+      const authuser = u.searchParams.get("authuser");
+      if (authuser !== null && authuser !== "") {
+        return `google_u${authuser}`;
+      }
+      const pathU = u.pathname.match(/\/u\/(\d+)\//);
+      if (pathU) {
+        return `google_u${pathU[1]}`;
+      }
+    } catch (_) {}
+    return "default";
+  }
+
+  function inferGoogleAiTitle(urlStr, extractedMessages) {
+    try {
+      const q = new URL(urlStr).searchParams.get("q");
+      if (q && q.trim()) return q.trim();
+    } catch (_) {}
+    const docTitle = (typeof document !== "undefined" ? document.title : "")
+      .replace(/\s*-\s*Google.*$/i, "")
+      .trim();
+    if (docTitle && !/^google$/i.test(docTitle)) return docTitle;
+    if (Array.isArray(extractedMessages)) {
+      for (const m of extractedMessages) {
+        if (m.role === "user") {
+          if (m.content) return m.content.split("\n")[0].slice(0, 60);
+          if (m.attachments && m.attachments.length) {
+            const firstAtt = m.attachments[0];
+            return `[附件] ${firstAtt.filename || firstAtt.alt || "uploaded_file"}`;
+          }
+        }
+      }
+    }
+    return "Google AI Mode Conversation";
   }
 
   const ADAPTERS = [
@@ -86,6 +167,7 @@
       platform: "gemini",
       label: "Gemini",
       match: (url) => /^https:\/\/gemini\.google\.com\//i.test(url),
+      getAccountId: (url) => detectGoogleAccountId(url),
       getConversationId: (url) => {
         const m = url.match(/\/app\/([a-zA-Z0-9_-]+)/);
         return m ? m[1] : "gemini_" + hashStr(url);
@@ -96,7 +178,7 @@
           "user-query, model-response",
           ".user-query-container, .model-response-text"
         ]);
-        return extractAlternating(nodes, (el, idx) => {
+        return extractAlternating(nodes, (el) => {
           const tag = el.tagName.toLowerCase();
           if (tag === "user-query" || (el.className || "").includes("user-query")) return "user";
           return "assistant";
@@ -107,100 +189,94 @@
       platform: "google_ai",
       label: "Google AI Mode",
       match: (url) => /^https:\/\/www\.google\.com\/search/i.test(url) && /[?&]udm=50(?:&|$)/i.test(url),
-      getConversationId: (url) => {
+      getAccountId: (url) => detectGoogleAccountId(url),
+      getConversationId: (url, extractedMessages) => {
         const u = new URL(url);
-        const mtid = u.searchParams.get("mtid");
-        if (mtid) return "gai_" + mtid.trim();
-        const q = u.searchParams.get("q") || document.title || "ai_mode";
-        const mst = u.searchParams.get("mstk") || u.searchParams.get("ved") || "";
-        return "gai_" + hashStr(q + ":" + mst.slice(0, 16));
+        const q = u.searchParams.get("q") || "";
+        const mst = u.searchParams.get("mstk") || u.searchParams.get("ved") || u.searchParams.get("gs_lcrp") || "";
+        const fallbackTitle = inferGoogleAiTitle(url, extractedMessages);
+        return "gai_" + hashStr(`${q || fallbackTitle}:${mst.slice(0, 24)}`);
       },
-      getTitle: () => {
-        try {
-          const u = new URL(location.href);
-          const mtid = u.searchParams.get("mtid");
-          if (mtid) {
-            const btn = Array.from(document.querySelectorAll("nav button[data-thread-id]"))
-              .find(b => b.getAttribute("data-thread-id") === mtid);
-            const labelEl = btn && btn.querySelector(".Se0jFd");
-            if (labelEl && labelEl.textContent.trim()) return labelEl.textContent.trim();
-          }
-          const q = u.searchParams.get("q");
-          if (q && q.trim()) return q.trim();
-        } catch (_) {}
-        const main = Array.from(document.querySelectorAll("div[role='main'], main"))
-          .find(el => (el.textContent || "").trim().length > 0);
-        const firstPrompt = main && Array.from(main.querySelectorAll(".ilZyRc span[jsname='y5v2y'], .ilZyRc"))
-          .find(el => !el.closest("nav") && (el.textContent || "").trim().length > 0);
-        if (firstPrompt && firstPrompt.textContent.trim()) {
-          return firstPrompt.textContent.trim().split(/\r?\n/)[0].slice(0, 80);
-        }
-        return (document.title || "Google AI Mode").replace(/\s*-\s*Google.*$/i, "").trim();
-      },
+      getTitle: (extractedMessages) => inferGoogleAiTitle(location.href, extractedMessages),
       extractMessages: (domToMd) => {
-        const mains = Array.from(document.querySelectorAll("div[role='main'], main"));
-        const mainArea = mains.find(el => {
-          const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
-          return (el.textContent || "").trim().length > 0 && rect.width > 0 && rect.height > 0;
-        }) || mains.find(el => (el.textContent || "").trim().length > 0);
-        if (!mainArea) return [];
+        // 1) Prefer explicit turn containers in DOM order (preserves user file-only / image-only / text+file turns)
+        const nodes = queryFirst([
+          "[data-attrid='aim_turn'], [data-scope-id='turn'], [data-aim-turn]",
+          "[data-aim-user-turn], [data-aim-model-turn]",
+          "[role='main'] [role='listitem']"
+        ]);
+        if (nodes.length >= 1) {
+          const extracted = extractAlternating(nodes, (el, idx) => {
+            const attrRole = (el.getAttribute("data-role") || el.getAttribute("data-turn-role") || "").toLowerCase();
+            if (attrRole === "user" || el.hasAttribute("data-aim-user-turn")) return "user";
+            if (attrRole === "assistant" || attrRole === "model" || el.hasAttribute("data-aim-model-turn")) return "assistant";
+            const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
+            if (cls.includes("user") || cls.includes("query")) return "user";
+            if (cls.includes("model") || cls.includes("response") || cls.includes("answer")) return "assistant";
+            return idx % 2 === 0 ? "user" : "assistant";
+          }, domToMd);
+          if (extracted.length > 0) return extracted;
+        }
 
-        const hasAimc = mainArea.querySelectorAll("[data-subtree='aimc']").length > 0;
-        const selector = hasAimc ? ".ilZyRc, [data-subtree='aimc']" : ".ilZyRc, [data-scope-id='turn']";
-        const nodes = Array.from(mainArea.querySelectorAll(selector));
+        // 2) Fallback: separate user query / uploaded file cards from AI response inside [role='main'] / #rcnt
+        const mainArea = document.querySelector("[role='main']") || document.querySelector("#rcnt") || document.body;
+        const fullRes = domToMd(mainArea);
         const msgs = [];
 
-        for (const el of nodes) {
-          if (el.closest("nav")) continue;
-          if (el.matches(".ilZyRc")) {
-            const promptNode = el.querySelector("span[jsname='y5v2y']") || el.querySelector(".sUKAcb");
-            const quoteNode = el.querySelector(".i0TXVb");
-            let markdown = "";
-            let images = [];
-            if (promptNode) {
-              const res = domToMd(promptNode);
-              markdown = res.markdown;
-              images = res.images;
-              if (quoteNode) {
-                const qText = (quoteNode.textContent || "").trim();
-                if (qText) {
-                  const quoted = qText.split(/\r?\n/).map(l => `> ${l}`).join("\n");
-                  markdown = markdown ? `${quoted}\n\n${markdown}` : quoted;
-                }
-              }
-            } else {
-              const res = domToMd(el);
-              markdown = res.markdown;
-              images = res.images;
-            }
-            if (markdown || images.length) {
-              msgs.push({
-                role: "user",
-                content: markdown,
-                attachments: images.map(img => ({ original_url: img.original_url, alt: img.alt }))
-              });
-            }
-          } else {
-            if (el.parentElement && el.parentElement.closest(hasAimc ? "[data-subtree='aimc']" : "[data-scope-id='turn']")) continue;
-            const { markdown, images } = domToMd(el);
-            if (markdown || images.length) {
-              msgs.push({
-                role: "assistant",
-                content: markdown,
-                attachments: images.map(img => ({ original_url: img.original_url, alt: img.alt }))
-              });
-            }
+        let qText = "";
+        try {
+          qText = (new URL(location.href).searchParams.get("q") || "").trim();
+        } catch (_) {}
+        if (!qText) {
+          const qEl = document.querySelector("[data-aim-query], [role='heading'][aria-level='2']");
+          if (qEl) qText = (qEl.textContent || "").trim();
+        }
+
+        const userAttachments = [];
+        for (const f of fullRes.files || []) {
+          userAttachments.push({
+            kind: "file",
+            filename: f.filename,
+            file_type: f.file_type,
+            original_url: f.original_url || "",
+            preview_url: f.preview_url || "",
+            alt: f.filename
+          });
+        }
+        // If there is no text query and images exist, attach images to user turn as well as preserving markdown
+        if (!qText && (fullRes.images || []).length && !userAttachments.length) {
+          for (const img of fullRes.images) {
+            userAttachments.push({
+              kind: "image",
+              original_url: img.original_url,
+              alt: img.alt || "uploaded_image",
+              filename: img.alt || "uploaded_image"
+            });
           }
         }
 
-        if (msgs.length > 0 && !msgs.some(m => m.role === "user")) {
-          try {
-            const q = new URL(location.href).searchParams.get("q");
-            if (q && q.trim()) {
-              msgs.unshift({ role: "user", content: q.trim(), attachments: [] });
-            }
-          } catch (_) {}
+        if (qText || userAttachments.length) {
+          msgs.push({
+            role: "user",
+            content: qText,
+            attachments: userAttachments
+          });
         }
+
+        const respImages = (fullRes.images || []).map(img => ({
+          kind: "image",
+          original_url: img.original_url,
+          alt: img.alt || "image",
+          filename: img.alt || "image"
+        }));
+        if (fullRes.markdown || respImages.length) {
+          msgs.push({
+            role: "assistant",
+            content: fullRes.markdown,
+            attachments: respImages
+          });
+        }
+
         return msgs;
       }
     },
@@ -321,8 +397,8 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { ADAPTERS, getAdapterForUrl };
+    module.exports = { ADAPTERS, getAdapterForUrl, detectGoogleAccountId, inferGoogleAiTitle, buildMessageFromNode };
   } else {
-    root.AIArchiveAdapters = { ADAPTERS, getAdapterForUrl };
+    root.AIArchiveAdapters = { ADAPTERS, getAdapterForUrl, detectGoogleAccountId, inferGoogleAiTitle, buildMessageFromNode };
   }
 })(typeof window !== "undefined" ? window : globalThis);

@@ -1,8 +1,0 @@
-.venv/
-AI_Archive/
-__pycache__/
-*.pyc
-*.pyo
-corpus_etl/Corpus_Output/
-corpus_etl/raw_exports/*
-!corpus_etl/raw_exports/PUT_EXPORTS_HERE.txt

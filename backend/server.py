@@ -26,6 +26,7 @@ class AttachmentPayload(BaseModel):
 
 class MessagePayload(BaseModel):
     role: str = "assistant"
+    speaker: str = ""
     content: str = ""
     created_at: str = ""
     attachments: List[AttachmentPayload] = Field(default_factory=list)
@@ -33,6 +34,7 @@ class MessagePayload(BaseModel):
 
 class IngestRequest(BaseModel):
     platform: str
+    account_id: str = "default"
     external_id: str = ""
     title: str = "Untitled Conversation"
     url: str = ""
@@ -68,7 +70,6 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
     app.state.storage = storage
     app.state.watcher_mgr = watcher_mgr
 
-    # Allow Chrome extension origins (chrome-extension://*) and local UI
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -108,6 +109,7 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
         msgs = [
             {
                 "role": m.role,
+                "speaker": m.speaker,
                 "content": m.content,
                 "created_at": m.created_at,
                 "attachments": [(a.model_dump() if hasattr(a, "model_dump") else a.dict()) for a in m.attachments],
@@ -116,6 +118,7 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
         ]
         result = storage.upsert_conversation(
             platform=payload.platform,
+            account_id=payload.account_id,
             external_id=payload.external_id,
             title=payload.title,
             messages=msgs,
@@ -129,11 +132,18 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
     @app.get("/api/conversations")
     def list_conversations(
         platform: str = Query(default=""),
+        account_id: str = Query(default=""),
         q: str = Query(default=""),
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> Dict[str, Any]:
-        items, total = storage.list_conversations(platform=platform, query=q, limit=limit, offset=offset)
+        items, total = storage.list_conversations(
+            platform=platform,
+            query=q,
+            account_id=account_id,
+            limit=limit,
+            offset=offset,
+        )
         return {"items": items, "total": total, "limit": limit, "offset": offset}
 
     @app.get("/api/conversations/{conv_id}")
@@ -145,7 +155,6 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
 
     @app.get("/api/assets/{asset_path:path}")
     def serve_asset(asset_path: str) -> FileResponse:
-        # Prevent path traversal outside _assets/
         clean = asset_path.lstrip("/")
         if clean.startswith("_assets/"):
             clean = clean[len("_assets/") :]
@@ -195,12 +204,21 @@ def create_app(config_path: Path | None = None, start_watchers: bool = True) -> 
     async def import_official_export(
         file: UploadFile = File(...),
         platform: str = Form(default="auto"),
+        account_id: str = Form(default="default"),
+        self_names: str = Form(default=""),
     ) -> Dict[str, Any]:
         raw = await file.read()
         if not raw:
-            raise HTTPException(status_code=400, detail="Empty file")
+            raise HTTPException(status_code=400, detail="上傳的檔案為空。")
         try:
-            summary = import_archive_bytes(storage, file.filename or "export.json", raw, platform_hint=platform)
+            summary = import_archive_bytes(
+                storage,
+                file.filename or "export.json",
+                raw,
+                platform_hint=platform,
+                account_id=account_id,
+                self_names_raw=self_names,
+            )
             return {"status": "ok", "summary": summary}
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc))

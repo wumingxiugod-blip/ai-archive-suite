@@ -1,4 +1,4 @@
-"""Dual-track storage engine: SQLite (with FTS5) + Markdown/JSON + SHA-256 deduplicated assets."""
+"""Dual-track storage engine: SQLite (with FTS5 + account isolation) + Markdown/JSON + SHA-256 deduplicated assets."""
 
 from __future__ import annotations
 
@@ -10,10 +10,9 @@ import mimetypes
 import re
 import sqlite3
 import threading
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from PIL import Image
@@ -36,6 +35,11 @@ PLATFORM_LABELS = {
     "deepseek": "DeepSeek",
     "kimi": "Kimi",
     "copilot": "Copilot",
+    "instagram": "Instagram",
+    "facebook": "Facebook",
+    "messenger": "Messenger",
+    "discord": "Discord",
+    "line": "LINE",
 }
 
 
@@ -49,6 +53,15 @@ def sanitize_filename(name: str, max_len: int = 48) -> str:
     if not cleaned:
         cleaned = "untitled"
     return cleaned[:max_len]
+
+
+def sanitize_account_id(account_id: str | None) -> str:
+    raw = (account_id or "").strip()
+    if not raw:
+        return "default"
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", raw)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._ ")
+    return (cleaned or "default")[:40]
 
 
 def short_hash(value: str, length: int = 8) -> str:
@@ -67,7 +80,7 @@ def _guess_extension(mime: str, filename: str = "") -> str:
 
 
 class ArchiveStorage:
-    """Thread-safe SQLite + Markdown + deduplicated asset storage."""
+    """Thread-safe SQLite + Markdown + deduplicated asset storage with per-account isolation."""
 
     def __init__(
         self,
@@ -89,17 +102,12 @@ class ArchiveStorage:
 
         self._init_db()
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
+    def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA foreign_keys=ON;")
-            with conn:
-                yield conn
-        finally:
-            conn.close()
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        return conn
 
     def _init_db(self) -> None:
         with self._lock, self._connect() as conn:
@@ -108,6 +116,7 @@ class ArchiveStorage:
                 CREATE TABLE IF NOT EXISTS conversations (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     platform TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT 'default',
                     external_id TEXT NOT NULL,
                     title TEXT NOT NULL,
                     url TEXT DEFAULT '',
@@ -117,7 +126,7 @@ class ArchiveStorage:
                     message_count INTEGER DEFAULT 0,
                     folder_relpath TEXT NOT NULL,
                     content_hash TEXT NOT NULL,
-                    UNIQUE(platform, external_id)
+                    UNIQUE(platform, account_id, external_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS messages (
@@ -145,15 +154,112 @@ class ArchiveStorage:
                     size_bytes INTEGER DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
+                """
+            )
+            self._migrate_conversations_if_needed(conn)
+            self._ensure_fts_table(conn)
 
-                CREATE VIRTUAL TABLE IF NOT EXISTS conversations_fts USING fts5(
-                    conversation_id UNINDEXED,
-                    platform,
-                    title,
-                    full_text,
-                    tokenize='unicode61'
+    def _migrate_conversations_if_needed(self, conn: sqlite3.Connection) -> None:
+        """Safely migrate legacy archive.db (UNIQUE(platform, external_id) without account_id)."""
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()}
+        table_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations'"
+        ).fetchone()
+        table_sql = (table_sql_row["sql"] or "") if table_sql_row else ""
+        normalized_sql = re.sub(r"\s+", "", table_sql).lower()
+
+        needs_rebuild = ("account_id" not in cols) or ("unique(platform,account_id,external_id)" not in normalized_sql)
+        if not needs_rebuild:
+            return
+
+        # Rebuild table preserving existing row IDs and foreign keys to messages
+        conn.execute("PRAGMA foreign_keys=OFF;")
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                """
+                CREATE TABLE conversations_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    platform TEXT NOT NULL,
+                    account_id TEXT NOT NULL DEFAULT 'default',
+                    external_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    url TEXT DEFAULT '',
+                    source_type TEXT DEFAULT 'web',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    message_count INTEGER DEFAULT 0,
+                    folder_relpath TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    UNIQUE(platform, account_id, external_id)
                 );
                 """
+            )
+            if "account_id" in cols:
+                conn.execute(
+                    """
+                    INSERT INTO conversations_new
+                    (id, platform, account_id, external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash)
+                    SELECT id, platform, COALESCE(NULLIF(account_id, ''), 'default'), external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash
+                    FROM conversations;
+                    """
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO conversations_new
+                    (id, platform, account_id, external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash)
+                    SELECT id, platform, 'default', external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash
+                    FROM conversations;
+                    """
+                )
+            conn.execute("DROP TABLE conversations;")
+            conn.execute("ALTER TABLE conversations_new RENAME TO conversations;")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_conv_platform_acct ON conversations(platform, account_id);")
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON;")
+
+    def _ensure_fts_table(self, conn: sqlite3.Connection) -> None:
+        """Ensure conversations_fts exists and includes account_id; rebuild cleanly if schema changed."""
+        fts_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts'"
+        ).fetchone()
+        fts_sql = (fts_row["sql"] or "") if fts_row else ""
+
+        if fts_row and "account_id" in fts_sql:
+            return
+
+        if fts_row:
+            conn.execute("DROP TABLE conversations_fts;")
+
+        conn.execute(
+            """
+            CREATE VIRTUAL TABLE conversations_fts USING fts5(
+                conversation_id UNINDEXED,
+                platform,
+                account_id,
+                title,
+                full_text,
+                tokenize='unicode61'
+            );
+            """
+        )
+
+        # Populate FTS5 from existing conversations & messages
+        convs = conn.execute("SELECT id, platform, account_id, title FROM conversations").fetchall()
+        for c in convs:
+            msgs = conn.execute(
+                "SELECT content_md FROM messages WHERE conversation_id = ? ORDER BY seq ASC",
+                (c["id"],),
+            ).fetchall()
+            full_text = "\n\n".join(m["content_md"] for m in msgs)
+            conn.execute(
+                "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)",
+                (c["id"], c["platform"], c["account_id"], c["title"], full_text),
             )
 
     def store_asset_bytes(
@@ -186,7 +292,7 @@ class ArchiveStorage:
                 }
 
         stored_bytes = raw_bytes
-        stored_mime = mime or "application/octet-stream"
+        stored_mime = mime or mimetypes.guess_type(filename)[0] or "application/octet-stream"
         ext = _guess_extension(stored_mime, filename)
         width, height = 0, 0
 
@@ -231,7 +337,7 @@ class ArchiveStorage:
                 (sha256, relpath, original_mime, stored_mime, width, height, size_bytes, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (digest, relpath, mime, stored_mime, width, height, len(stored_bytes), now),
+                (digest, relpath, mime or stored_mime, stored_mime, width, height, len(stored_bytes), now),
             )
 
         return {
@@ -280,18 +386,40 @@ class ArchiveStorage:
         source_type: str = "web",
         created_at: str = "",
         updated_at: str = "",
+        account_id: str = "default",
     ) -> Dict[str, Any]:
-        """Insert or update a conversation, localize attachments, update FTS5, and write Markdown/JSON."""
+        """Insert or update a conversation with per-account isolation, localized assets, FTS5, and Markdown/JSON."""
         platform_key = re.sub(r"[^a-z0-9_]+", "_", platform.lower()).strip("_") or "unknown"
-        ext_id = (external_id or "").strip() or short_hash(f"{platform_key}:{title}:{url}", 16)
+        acct_key = sanitize_account_id(account_id)
+        ext_id = (external_id or "").strip() or short_hash(f"{platform_key}:{acct_key}:{title}:{url}", 16)
         clean_title = (title or "Untitled Conversation").strip() or "Untitled Conversation"
         now = utc_now_iso()
         c_at = created_at or now
         u_at = updated_at or now
 
+        # Determine folder depth beforehand so inline relative asset links are exact
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id, folder_relpath, content_hash, created_at FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?",
+                (platform_key, acct_key, ext_id),
+            ).fetchone()
+
+        if existing:
+            target_folder_relpath = existing["folder_relpath"]
+        else:
+            date_prefix = c_at[:10] if len(c_at) >= 10 else now[:10]
+            folder_name = f"{date_prefix}_{sanitize_filename(clean_title)}_{short_hash(ext_id, 6)}"
+            if acct_key == "default":
+                target_folder_relpath = f"{platform_key}/{folder_name}"
+            else:
+                target_folder_relpath = f"{platform_key}/{acct_key}/{folder_name}"
+
+        rel_prefix = "../" * len(Path(target_folder_relpath).parts)
+
         normalized_msgs: List[Dict[str, Any]] = []
-        for idx, msg in enumerate(messages):
+        for msg in messages:
             role = str(msg.get("role") or "assistant").strip().lower()
+            speaker = str(msg.get("speaker") or "").strip()
             content_md = str(msg.get("content") or msg.get("content_md") or "").strip()
             m_created = str(msg.get("created_at") or "")
             stored_attachments: List[Dict[str, Any]] = []
@@ -309,7 +437,7 @@ class ArchiveStorage:
                 elif att.get("raw_bytes"):
                     meta = self.store_asset_bytes(
                         att["raw_bytes"],
-                        mime=att.get("mime", "image/png"),
+                        mime=att.get("mime", ""),
                         filename=att.get("filename", ""),
                         alt=att.get("alt", ""),
                     )
@@ -330,10 +458,9 @@ class ArchiveStorage:
                         "alt": att.get("alt", "image"),
                     }
                 if meta:
-                    # Replace inline placeholder if present, e.g. [[ASSET:0]] or original URL
                     orig_url = att.get("original_url", "")
                     if orig_url and orig_url in content_md:
-                        content_md = content_md.replace(orig_url, f"../../{meta['relpath']}")
+                        content_md = content_md.replace(orig_url, f"{rel_prefix}{meta['relpath']}")
                     stored_attachments.append(meta)
 
             if not content_md and not stored_attachments:
@@ -343,6 +470,7 @@ class ArchiveStorage:
                 json.dumps(
                     {
                         "role": role,
+                        "speaker": speaker,
                         "content_md": content_md,
                         "attachments": [a.get("sha256") or a.get("relpath") for a in stored_attachments],
                     },
@@ -355,6 +483,7 @@ class ArchiveStorage:
                 {
                     "seq": len(normalized_msgs),
                     "role": role,
+                    "speaker": speaker,
                     "content_md": content_md,
                     "created_at": m_created,
                     "attachments": stored_attachments,
@@ -369,6 +498,7 @@ class ArchiveStorage:
             json.dumps(
                 {
                     "title": clean_title,
+                    "account_id": acct_key,
                     "msgs": [m["msg_hash"] for m in normalized_msgs],
                 },
                 ensure_ascii=False,
@@ -378,8 +508,8 @@ class ArchiveStorage:
 
         with self._lock, self._connect() as conn:
             existing = conn.execute(
-                "SELECT id, folder_relpath, content_hash, created_at FROM conversations WHERE platform = ? AND external_id = ?",
-                (platform_key, ext_id),
+                "SELECT id, folder_relpath, content_hash, created_at FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?",
+                (platform_key, acct_key, ext_id),
             ).fetchone()
 
             if existing and existing["content_hash"] == content_hash:
@@ -387,6 +517,7 @@ class ArchiveStorage:
                     "status": "unchanged",
                     "conversation_id": existing["id"],
                     "platform": platform_key,
+                    "account_id": acct_key,
                     "folder_relpath": existing["folder_relpath"],
                     "message_count": len(normalized_msgs),
                 }
@@ -407,17 +538,16 @@ class ArchiveStorage:
                 conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conv_id,))
                 status = "updated"
             else:
-                date_prefix = (c_at[:10] if len(c_at) >= 10 else now[:10])
-                folder_name = f"{date_prefix}_{sanitize_filename(clean_title)}_{short_hash(ext_id, 6)}"
-                folder_relpath = f"{platform_key}/{folder_name}"
+                folder_relpath = target_folder_relpath
                 cur = conn.execute(
                     """
                     INSERT INTO conversations
-                    (platform, external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (platform, account_id, external_id, title, url, source_type, created_at, updated_at, message_count, folder_relpath, content_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         platform_key,
+                        acct_key,
                         ext_id,
                         clean_title,
                         url,
@@ -453,13 +583,14 @@ class ArchiveStorage:
             full_text = "\n\n".join(m["content_md"] for m in normalized_msgs)
             conn.execute("DELETE FROM conversations_fts WHERE conversation_id = ?", (conv_id,))
             conn.execute(
-                "INSERT INTO conversations_fts (conversation_id, platform, title, full_text) VALUES (?, ?, ?, ?)",
-                (conv_id, platform_key, clean_title, full_text),
+                "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)",
+                (conv_id, platform_key, acct_key, clean_title, full_text),
             )
 
         self._write_files(
             folder_relpath=folder_relpath,
             platform=platform_key,
+            account_id=acct_key,
             external_id=ext_id,
             title=clean_title,
             url=url,
@@ -473,6 +604,7 @@ class ArchiveStorage:
             "status": status,
             "conversation_id": conv_id,
             "platform": platform_key,
+            "account_id": acct_key,
             "folder_relpath": folder_relpath,
             "message_count": len(normalized_msgs),
         }
@@ -481,6 +613,7 @@ class ArchiveStorage:
         self,
         folder_relpath: str,
         platform: str,
+        account_id: str,
         external_id: str,
         title: str,
         url: str,
@@ -491,12 +624,13 @@ class ArchiveStorage:
     ) -> None:
         conv_dir = self.archive_dir / folder_relpath
         conv_dir.mkdir(parents=True, exist_ok=True)
+        rel_prefix = "../" * len(Path(folder_relpath).parts)
 
-        # Build Markdown with YAML frontmatter
         safe_yaml_title = title.replace('"', '\\"')
         lines = [
             "---",
             f'platform: "{platform}"',
+            f'account_id: "{account_id}"',
             f'external_id: "{external_id}"',
             f'title: "{safe_yaml_title}"',
             f'url: "{url}"',
@@ -506,7 +640,7 @@ class ArchiveStorage:
             f"message_count: {len(messages)}",
             "---",
             "",
-            f"# {title}",
+            f"# {title}" + (f" ({account_id})" if account_id != "default" else ""),
             "",
         ]
 
@@ -518,7 +652,7 @@ class ArchiveStorage:
         }
 
         for m in messages:
-            label = role_display.get(m["role"], m["role"].title())
+            label = m.get("speaker") or role_display.get(m["role"], m["role"].title())
             ts = f" · `{m['created_at']}`" if m.get("created_at") else ""
             lines.append(f"## {label}{ts}")
             lines.append("")
@@ -529,7 +663,7 @@ class ArchiveStorage:
                 rel = att.get("relpath", "")
                 if not rel:
                     continue
-                md_path = f"../../{rel}"
+                md_path = f"{rel_prefix}{rel}"
                 if md_path in m["content_md"]:
                     continue
                 alt = att.get("alt") or "attachment"
@@ -544,6 +678,7 @@ class ArchiveStorage:
         if self.save_raw_json:
             payload = {
                 "platform": platform,
+                "account_id": account_id,
                 "external_id": external_id,
                 "title": title,
                 "url": url,
@@ -561,43 +696,80 @@ class ArchiveStorage:
         self,
         platform: str = "",
         query: str = "",
+        account_id: str = "",
         limit: int = 50,
         offset: int = 0,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """List or full-text search conversations."""
+        """List or full-text search conversations with optional platform & account_id filters."""
         with self._lock, self._connect() as conn:
             params: List[Any] = []
             if query.strip():
-                # Escape double quotes and wrap terms for safe FTS5 match
-                terms = [f'"{t.replace(chr(34), "")}"' for t in query.strip().split() if t.strip()]
-                fts_query = " AND ".join(terms)
-                where = "WHERE conversations_fts MATCH ?"
-                params.append(fts_query)
-                if platform:
-                    where += " AND c.platform = ?"
-                    params.append(platform)
+                q_str = query.strip()
+                has_cjk = bool(re.search(r"[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff]", q_str))
+                rows = []
+                total = 0
+                if not has_cjk:
+                    terms = [f'"{t.replace(chr(34), "")}"' for t in q_str.split() if t.strip()]
+                    fts_query = " AND ".join(terms)
+                    where = "WHERE conversations_fts MATCH ?"
+                    fts_params: List[Any] = [fts_query]
+                    if platform:
+                        where += " AND c.platform = ?"
+                        fts_params.append(platform)
+                    if account_id:
+                        where += " AND c.account_id = ?"
+                        fts_params.append(account_id)
 
-                count_sql = f"""
-                    SELECT COUNT(*) FROM conversations_fts
-                    JOIN conversations c ON c.id = conversations_fts.conversation_id
-                    {where}
-                """
-                total = conn.execute(count_sql, params).fetchone()[0]
+                    count_sql = f"""
+                        SELECT COUNT(*) FROM conversations_fts
+                        JOIN conversations c ON c.id = conversations_fts.conversation_id
+                        {where}
+                    """
+                    total = conn.execute(count_sql, fts_params).fetchone()[0]
+                    if total > 0:
+                        sql = f"""
+                            SELECT c.*, snippet(conversations_fts, 4, '<mark>', '</mark>', '…', 24) AS snippet
+                            FROM conversations_fts
+                            JOIN conversations c ON c.id = conversations_fts.conversation_id
+                            {where}
+                            ORDER BY c.updated_at DESC
+                            LIMIT ? OFFSET ?
+                        """
+                        rows = conn.execute(sql, fts_params + [limit, offset]).fetchall()
 
-                sql = f"""
-                    SELECT c.*, snippet(conversations_fts, 3, '<mark>', '</mark>', '…', 24) AS snippet
-                    FROM conversations_fts
-                    JOIN conversations c ON c.id = conversations_fts.conversation_id
-                    {where}
-                    ORDER BY c.updated_at DESC
-                    LIMIT ? OFFSET ?
-                """
-                rows = conn.execute(sql, params + [limit, offset]).fetchall()
+                if has_cjk or total == 0:
+                    # Substring-accurate CJK / fallback search across title, account_id, and messages
+                    like_pat = f"%{q_str}%"
+                    like_clauses = [
+                        "(c.title LIKE ? OR c.account_id LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ?))"
+                    ]
+                    like_params: List[Any] = [like_pat, like_pat, like_pat]
+                    if platform:
+                        like_clauses.append("c.platform = ?")
+                        like_params.append(platform)
+                    if account_id:
+                        like_clauses.append("c.account_id = ?")
+                        like_params.append(account_id)
+                    like_where = "WHERE " + " AND ".join(like_clauses)
+                    total = conn.execute(f"SELECT COUNT(*) FROM conversations c {like_where}", like_params).fetchone()[0]
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.*, '' AS snippet FROM conversations c
+                        {like_where}
+                        ORDER BY c.updated_at DESC
+                        LIMIT ? OFFSET ?
+                        """,
+                        like_params + [limit, offset],
+                    ).fetchall()
             else:
-                where = ""
+                clauses = []
                 if platform:
-                    where = "WHERE platform = ?"
+                    clauses.append("platform = ?")
                     params.append(platform)
+                if account_id:
+                    clauses.append("account_id = ?")
+                    params.append(account_id)
+                where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
                 total = conn.execute(f"SELECT COUNT(*) FROM conversations {where}", params).fetchone()[0]
                 rows = conn.execute(
                     f"""
@@ -639,6 +811,9 @@ class ArchiveStorage:
             by_platform_rows = conn.execute(
                 "SELECT platform, COUNT(*) AS cnt, SUM(message_count) AS msgs FROM conversations GROUP BY platform ORDER BY cnt DESC"
             ).fetchall()
+            account_rows = conn.execute(
+                "SELECT DISTINCT account_id FROM conversations ORDER BY account_id ASC"
+            ).fetchall()
 
         return {
             "total_conversations": total_convs,
@@ -647,4 +822,5 @@ class ArchiveStorage:
             "assets_size_bytes": asset_row["total_bytes"],
             "archive_dir": str(self.archive_dir),
             "by_platform": [dict(r) for r in by_platform_rows],
+            "accounts": [r["account_id"] for r in account_rows],
         }
