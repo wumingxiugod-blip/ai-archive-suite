@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AI Archive Suite — 本機全平台對話資料庫</title>
+  <meta name="description" content="AI Archive Suite — 本機全平台對話資料庫，支援多平台 AI 與通訊軟體官方備份匯入、多帳號隔離與全文檢索。" />
+  <meta property="og:title" content="AI Archive Suite — 本機全平台對話資料庫" />
+  <meta property="og:description" content="AI Archive Suite — 本機全平台對話資料庫，支援多平台 AI 與通訊軟體官方備份匯入、多帳號隔離與全文檢索。" />
   <style>
     :root {
       --bg: #0f172a;
@@ -188,6 +191,7 @@
     <div class="toolbar">
       <button id="btnScanDesktop">掃描桌面端 AI</button>
       <button id="btnOpenImport">匯入官方備份</button>
+      <button id="btnOpenExport">匯出語料 JSONL</button>
       <button id="btnOpenSettings">儲存設定</button>
       <button class="primary" id="btnRefresh">重新整理</button>
     </div>
@@ -233,7 +237,7 @@
     <div class="modal">
       <h3>匯入官方備份檔</h3>
       <p style="font-size:12px;color:var(--muted);margin-top:0;">
-        支援 ChatGPT、Claude、DeepSeek、Gemini Takeout、Meta (IG/FB/Messenger)、Discord (官方 ZIP / DiscordChatExporter JSON)、LINE (.txt)。
+        支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Gemini Takeout (JSON/HTML)、Meta (IG/FB/Messenger)、Discord (ZIP/JSON)、LINE (.txt)、Chrome History、AI Archive raw.json。
       </p>
       <div class="field">
         <label>平台格式</label>
@@ -241,11 +245,14 @@
           <option value="auto">自動偵測（推薦）</option>
           <option value="chatgpt">ChatGPT (JSON / ZIP)</option>
           <option value="claude">Claude (JSON / ZIP)</option>
-          <option value="deepseek">DeepSeek (JSON / ZIP)</option>
-          <option value="gemini">Google Takeout - Gemini (JSON / ZIP)</option>
+          <option value="deepseek">DeepSeek v2 / v3 (JSON / ZIP)</option>
+          <option value="grok">Grok (JSON / ZIP)</option>
+          <option value="qwen">Qwen (JSON / ZIP)</option>
+          <option value="gemini">Google Takeout - Gemini / AI Mode (JSON / HTML / ZIP)</option>
           <option value="meta">Meta — IG / FB / Messenger (JSON / ZIP)</option>
           <option value="discord">Discord (官方資料包 ZIP / Exporter JSON)</option>
           <option value="line">LINE 官方匯出 (.txt / ZIP)</option>
+          <option value="ai_archive">AI Archive Suite (raw.json)</option>
         </select>
       </div>
       <div class="field">
@@ -258,7 +265,7 @@
       </div>
       <div class="field">
         <label>選擇檔案</label>
-        <input type="file" id="importFile" accept=".json,.zip,.txt" />
+        <input type="file" id="importFile" accept=".json,.zip,.txt,.html,.htm" />
       </div>
       <div class="import-result" id="importResultBox"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
@@ -295,6 +302,31 @@
     </div>
   </div>
 
+  <!-- Corpus Export Modal -->
+  <div class="modal-backdrop" id="exportModal">
+    <div class="modal">
+      <h3>匯出數位分身語料 (Corpus ETL JSONL)</h3>
+      <p style="font-size:12px;color:var(--muted);margin-top:0;" id="exportStatsHint">
+        整合自 Corpus ETL：支援匯出純本人發言語料（自動附帶上一句 prompt_context）或全平台標準化語料。
+      </p>
+      <div class="field">
+        <label>匯出模式</label>
+        <select id="exportMode">
+          <option value="self_only">純本人發言 (corpus_self_only.jsonl)</option>
+          <option value="all">全部跨平台訊息 (corpus_all.jsonl)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>僅匯出目前篩選條件（平台／帳號）</label>
+        <input type="checkbox" id="exportUseCurrentFilter" />
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button onclick="closeModals()">關閉</button>
+        <button class="primary" id="btnDoExport">下載 JSONL</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -304,7 +336,7 @@
       ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
       ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"],
       ["instagram", "IG"], ["messenger", "Messenger"], ["facebook", "FB"],
-      ["discord", "Discord"], ["line", "LINE"]
+      ["discord", "Discord"], ["line", "LINE"], ["youtube", "YouTube"], ["chrome", "Chrome"]
     ];
     let currentPlatform = "";
     let currentAccount = "";
@@ -489,6 +521,30 @@
       box.className = "import-result";
       box.textContent = "";
       document.getElementById("importModal").classList.add("open");
+    };
+    document.getElementById("btnOpenExport").onclick = async () => {
+      try {
+        const res = await fetch("/api/stats");
+        const data = await res.json();
+        document.getElementById("exportStatsHint").textContent =
+          `目前資料庫累計 ${data.total_messages || 0} 則訊息（其中本人發言 ${data.total_self_messages || 0} 則，共 ${(data.total_self_chars || 0).toLocaleString()} 字）。`;
+      } catch (_) {}
+      document.getElementById("exportModal").classList.add("open");
+    };
+    document.getElementById("btnDoExport").onclick = () => {
+      const mode = document.getElementById("exportMode").value;
+      const useFilter = document.getElementById("exportUseCurrentFilter").checked;
+      const params = new URLSearchParams({ mode });
+      if (useFilter && currentPlatform) params.set("platform", currentPlatform);
+      if (useFilter && currentAccount) params.set("account_id", currentAccount);
+      const link = document.createElement("a");
+      link.href = "/api/export/corpus?" + params.toString();
+      link.download = mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      closeModals();
+      showToast("已開始下載語料 JSONL！");
     };
     document.getElementById("btnOpenSettings").onclick = () => document.getElementById("settingsModal").classList.add("open");
 

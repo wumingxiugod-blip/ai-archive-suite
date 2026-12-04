@@ -1,0 +1,1677 @@
+import path from "node:path";
+import AdmZip from "adm-zip";
+import type { IZipEntry } from "adm-zip";
+import {
+  ArchiveStorage,
+  guessMimeFromFilename,
+  sanitizeAccountId,
+  sniffMimeFromBytes,
+} from "./storage.ts";
+import type { AttachmentInput, MessageInput } from "./storage.ts";
+
+const LINE_DATE_RE =
+  /^(?:(?<y>\d{4})[./-](?<m>\d{1,2})[./-](?<d>\d{1,2})\s*(?:[\(（][^\)）]+[\)）]|Sun|Mon|Tue|Wed|Thu|Fri|Sat)?|(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),\s*(?<m2>\d{1,2})\/(?<d2>\d{1,2})\/(?<y2>\d{4}))\s*$/;
+
+const LINE_MSG_RE =
+  /^(?<ampm_zh>上午|下午)?\s*(?<hh>\d{1,2}):(?<mm>\d{2})(?:\s*(?<ampm_en>AM|PM|am|pm))?\t(?<sender>[^\t]+)\t(?<body>.*)$/;
+
+export interface ImportSummary {
+  platform: string;
+  account_id: string;
+  platforms_detected: string[];
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+}
+
+function tsIso(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "";
+  if (typeof val === "object" && !Array.isArray(val)) {
+    const obj = val as Record<string, unknown>;
+    if ("$numberLong" in obj) return tsIso(obj.$numberLong);
+    if ("$date" in obj) return tsIso(obj.$date);
+    return "";
+  }
+  if (typeof val === "number") {
+    if (!Number.isFinite(val) || val <= 0) return "";
+    const ms = val > 1e12 ? val : val * 1000;
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  const s = String(val).trim();
+  if (/^\d+$/.test(s)) {
+    return tsIso(Number(s));
+  }
+  return s;
+}
+
+export function fixMetaMojibake<T>(value: T): T {
+  if (typeof value === "string") {
+    try {
+      const bytes = Buffer.from(value, "latin1");
+      const decoded = bytes.toString("utf8");
+      if (!decoded.includes("\ufffd")) {
+        return decoded as unknown as T;
+      }
+      return value;
+    } catch {
+      return value;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.map((v) => fixMetaMojibake(v)) as unknown as T;
+  }
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = fixMetaMojibake(v);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function parseSelfNames(raw: string): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(/[,，;\n]+/)
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean)
+  );
+}
+
+function isSelf(name: string, selfNames: Set<string>): boolean {
+  return Boolean(name && selfNames.has(name.trim().toLowerCase()));
+}
+
+function isLineTxt(head: string, filename: string): boolean {
+  if (filename.toLowerCase().includes("[line]")) return true;
+  return ["的聊天紀錄", "Chat history with", "儲存日期：", "Saved on:"].some((m) =>
+    head.includes(m)
+  );
+}
+
+function isMetaJson(data: unknown): data is Record<string, unknown> {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    !Array.isArray(data) &&
+    Array.isArray((data as Record<string, unknown>).messages) &&
+    "participants" in (data as Record<string, unknown>)
+  );
+}
+
+function isDiscordExporterJson(data: unknown): data is Record<string, unknown> {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    !Array.isArray(data) &&
+    "channel" in (data as Record<string, unknown>) &&
+    Array.isArray((data as Record<string, unknown>).messages)
+  );
+}
+
+function isChromeHistoryJson(data: unknown): data is { "Browser History": Array<Record<string, unknown>> } {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    !Array.isArray(data) &&
+    Array.isArray((data as Record<string, unknown>)["Browser History"])
+  );
+}
+
+function isZipBuffer(rawBytes: Buffer): boolean {
+  return (
+    rawBytes.length >= 4 &&
+    rawBytes[0] === 0x50 &&
+    rawBytes[1] === 0x4b &&
+    (rawBytes[2] === 0x03 || rawBytes[2] === 0x05 || rawBytes[2] === 0x07)
+  );
+}
+
+function bumpSummary(summary: ImportSummary, status: string): void {
+  if (status === "created") summary.created += 1;
+  else if (status === "updated") summary.updated += 1;
+  else if (status === "unchanged") summary.unchanged += 1;
+  else summary.skipped += 1;
+}
+
+function walkActiveBranch<T extends Record<string, unknown>>(
+  nodesById: Map<string, T>,
+  leafId: unknown,
+  parentKey: string
+): T[] {
+  if (leafId === null || leafId === undefined || leafId === "") return [];
+  const chain: T[] = [];
+  const seen = new Set<string>();
+  let cur: string | null = String(leafId);
+  while (cur && !seen.has(cur)) {
+    const node: T | undefined = nodesById.get(cur);
+    if (!node) break;
+    seen.add(cur);
+    chain.push(node);
+    const parentVal: unknown = node[parentKey];
+    cur =
+      parentVal !== null && parentVal !== undefined && parentVal !== ""
+        ? String(parentVal)
+        : null;
+  }
+  chain.reverse();
+  return chain;
+}
+
+function parseCsvRows(text: string): Array<Record<string, string>> {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(field);
+      field = "";
+      if (row.some((c) => c.length > 0)) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    if (row.some((c) => c.length > 0)) rows.push(row);
+  }
+  if (rows.length < 2) return [];
+
+  const headers = rows[0].map((h) => h.replace(/^\uFEFF/, "").trim());
+  return rows.slice(1).map((cols) => {
+    const obj: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      obj[h] = cols[idx] ?? "";
+    });
+    return obj;
+  });
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
+}
+
+function htmlFragmentToMarkdown(frag: string): string {
+  let s = frag || "";
+  s = s.replace(/<br\s*\/?>/gi, "\n");
+  s = s.replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n");
+  s = s.replace(/<li[^>]*>/gi, "- ");
+  s = s.replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => {
+    const cleanText = decodeHtmlEntities(text.replace(/<[^>]+>/g, "")).trim();
+    return cleanText ? `[${cleanText}](${href})` : href;
+  });
+  s = s.replace(/<[^>]+>/g, "");
+  s = decodeHtmlEntities(s);
+  return s.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function detectAiFormat(data: unknown): string {
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    const obj = data as Record<string, unknown>;
+    if (
+      Array.isArray(obj.conversations) &&
+      obj.conversations.length > 0 &&
+      typeof obj.conversations[0] === "object" &&
+      obj.conversations[0] !== null &&
+      "conversation" in (obj.conversations[0] as Record<string, unknown>) &&
+      "responses" in (obj.conversations[0] as Record<string, unknown>)
+    ) {
+      return "grok";
+    }
+    if (
+      Array.isArray(obj.data) &&
+      "success" in obj &&
+      obj.data.length > 0 &&
+      typeof obj.data[0] === "object" &&
+      obj.data[0] !== null &&
+      "chat" in (obj.data[0] as Record<string, unknown>) &&
+      typeof ((obj.data[0] as Record<string, unknown>).chat as Record<string, unknown> | undefined)
+        ?.history === "object"
+    ) {
+      return "qwen";
+    }
+    if (
+      "id" in obj &&
+      Array.isArray(obj.messages) &&
+      ("current_message_id" in obj || "inserted_at" in obj)
+    ) {
+      const msgs = obj.messages;
+      if (
+        msgs.length === 0 ||
+        (typeof msgs[0] === "object" &&
+          msgs[0] !== null &&
+          "fragments" in (msgs[0] as Record<string, unknown>))
+      ) {
+        return "deepseek_v3";
+      }
+    }
+    if (
+      "platform" in obj &&
+      "external_id" in obj &&
+      "source_type" in obj &&
+      Array.isArray(obj.messages)
+    ) {
+      return "ai_archive";
+    }
+    return "unknown";
+  }
+
+  if (Array.isArray(data) && data.length > 0 && typeof data[0] === "object" && data[0] !== null) {
+    const first = data[0] as Record<string, unknown>;
+    if ("mapping" in first && ("current_node" in first || "title" in first)) {
+      if ("gizmo_id" in first || "conversation_id" in first || "create_time" in first) {
+        return "chatgpt";
+      }
+      return "deepseek";
+    }
+    if ("chat_messages" in first && "uuid" in first) {
+      return "claude";
+    }
+    if ("header" in first && String(first.header || "").includes("Gemini")) {
+      return "gemini";
+    }
+    if (
+      "products" in first &&
+      Array.isArray(first.products) &&
+      first.products.some((p) => String(p).includes("Gemini"))
+    ) {
+      return "gemini";
+    }
+    if (
+      "chat" in first &&
+      typeof (first.chat as Record<string, unknown> | undefined)?.history === "object"
+    ) {
+      return "qwen";
+    }
+  }
+  return "unknown";
+}
+
+function readZipMedia(
+  uri: string,
+  entryMap?: Map<string, IZipEntry>
+): AttachmentInput | null {
+  if (!entryMap) return null;
+  let target = entryMap.get(uri);
+  if (!target) {
+    for (const [name, entry] of entryMap.entries()) {
+      if (name.endsWith(uri)) {
+        target = entry;
+        break;
+      }
+    }
+  }
+  if (!target) return null;
+  const raw = target.getData();
+  const fname = path.posix.basename(target.entryName);
+  const guessed = guessMimeFromFilename(fname);
+  const sniffed = guessed === "application/octet-stream" ? sniffMimeFromBytes(raw) : null;
+  return {
+    raw_bytes: raw,
+    mime: sniffed ? sniffed.mime : guessed,
+    filename: sniffed && !fname.includes(".") ? `${fname}${sniffed.ext}` : fname,
+    alt: fname,
+  };
+}
+
+function extractDeepSeekFragments(
+  fragments: unknown[],
+  fallbackContent: unknown,
+  entryMap?: Map<string, IZipEntry>
+): { text: string; roleOverride: string | null; attachments: AttachmentInput[] } {
+  let roleOverride: string | null = null;
+  const parts: string[] = [];
+  const attachments: AttachmentInput[] = [];
+
+  for (const rawFrag of fragments || []) {
+    if (!rawFrag || typeof rawFrag !== "object") continue;
+    const f = rawFrag as Record<string, unknown>;
+    const ftype = String(f.type || "").toUpperCase();
+    const content = String(f.content || "").trim();
+
+    if (ftype === "REQUEST") {
+      roleOverride = "user";
+      if (content) parts.push(content);
+    } else if (ftype === "THINK") {
+      if (content) {
+        parts.push(`<details><summary>Thinking</summary>\n\n${content}\n\n</details>`);
+      }
+    } else if (ftype === "FILE") {
+      const files = Array.isArray(f.files) ? f.files : [];
+      for (const rawFi of files) {
+        if (!rawFi || typeof rawFi !== "object") continue;
+        const fi = rawFi as Record<string, unknown>;
+        const fname = String(fi.file_name || "").trim();
+        const expPath = String(fi.export_path || "").trim();
+        let stored = false;
+        if (expPath && entryMap) {
+          const loaded = readZipMedia(expPath, entryMap);
+          if (loaded) {
+            if (fname) {
+              loaded.filename = fname;
+              loaded.alt = fname;
+            }
+            attachments.push(loaded);
+            stored = true;
+          }
+        }
+        if (fname && !stored) {
+          parts.push(`[附件: ${fname}]`);
+        }
+      }
+    } else if (content) {
+      parts.push(content);
+    }
+  }
+
+  if (parts.length === 0 && fallbackContent) {
+    parts.push(String(fallbackContent).trim());
+  }
+
+  return { text: parts.join("\n\n").trim(), roleOverride, attachments };
+}
+
+function importMetaJson(
+  storage: ArchiveStorage,
+  rawData: Record<string, unknown>,
+  sourcePath: string,
+  accountId: string,
+  selfNames: Set<string>,
+  summary: ImportSummary,
+  entryMap?: Map<string, IZipEntry>,
+  platformOverride = "auto"
+): string | null {
+  if (!Array.isArray(rawData.messages)) return null;
+  const data = fixMetaMojibake(rawData);
+  const pathLower = sourcePath.toLowerCase().replace(/\\/g, "/");
+
+  let platform: string;
+  if (["instagram", "facebook", "messenger"].includes(platformOverride)) {
+    platform = platformOverride;
+  } else if (pathLower.includes("instagram") || pathLower.includes("your_instagram_activity")) {
+    platform = "instagram";
+  } else if (
+    pathLower.includes("facebook") &&
+    !pathLower.includes("messenger") &&
+    !pathLower.includes("inbox")
+  ) {
+    platform = "facebook";
+  } else {
+    platform = "messenger";
+  }
+
+  const parentDir = path.posix.basename(path.posix.dirname(sourcePath.replace(/\\/g, "/")));
+  const roomName = String(
+    data.title || (parentDir !== "." ? parentDir : "") || `${platform} Chat`
+  ).trim();
+  const threadPath = String(data.thread_path || (parentDir !== "." ? parentDir : "") || roomName);
+  const rawMsgs = [...(data.messages as unknown[])].reverse();
+
+  const messages: MessageInput[] = [];
+  let firstTs = "";
+  let lastTs = "";
+
+  for (const item of rawMsgs) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const sender = String(m.sender_name || "Unknown").trim();
+    const role = isSelf(sender, selfNames) ? "user" : "assistant";
+    const ts = tsIso(m.timestamp_ms);
+    if (ts && !firstTs) firstTs = ts;
+    if (ts) lastTs = ts;
+
+    const parts: string[] = [];
+    if (m.content) parts.push(String(m.content).trim());
+    if (m.share && typeof m.share === "object") {
+      const share = m.share as Record<string, unknown>;
+      const slink = String(share.link || share.share_text || "");
+      if (slink) parts.push(`[分享] ${slink}`);
+    }
+    if (m.is_unsent) parts.push("[已收回訊息]");
+
+    const attachments: AttachmentInput[] = [];
+    for (const field of ["photos", "videos", "audio_files", "gifs"]) {
+      const list = m[field];
+      if (!Array.isArray(list)) continue;
+      for (const media of list) {
+        if (!media || typeof media !== "object") continue;
+        const uri = String((media as Record<string, unknown>).uri || "").replace(/^\/+/, "");
+        if (!uri) continue;
+        const loaded = readZipMedia(uri, entryMap);
+        if (loaded) {
+          attachments.push(loaded);
+        } else {
+          parts.push(`[媒體: ${path.posix.basename(uri)}]`);
+        }
+      }
+    }
+
+    const text = parts.filter(Boolean).join("\n").trim();
+    if (text || attachments.length > 0) {
+      messages.push({
+        role,
+        speaker: sender,
+        content: text,
+        created_at: ts,
+        attachments,
+      });
+    }
+  }
+
+  if (messages.length === 0) {
+    summary.skipped += 1;
+    return platform;
+  }
+
+  const res = storage.upsertConversation({
+    platform,
+    account_id: accountId,
+    external_id: threadPath,
+    title: roomName,
+    messages,
+    source_type: "import",
+    created_at: firstTs,
+    updated_at: lastTs || firstTs,
+  });
+  bumpSummary(summary, res.status);
+  return platform;
+}
+
+function importDiscordPackageZip(
+  storage: ArchiveStorage,
+  entries: IZipEntry[],
+  accountId: string,
+  summary: ImportSummary
+): void {
+  let indexMap: Record<string, string> = {};
+  const idxEntry = entries.find((e) => e.entryName.toLowerCase().endsWith("messages/index.json"));
+  if (idxEntry) {
+    try {
+      indexMap = JSON.parse(idxEntry.getData().toString("utf8"));
+    } catch {
+      indexMap = {};
+    }
+  }
+
+  for (const entry of entries) {
+    const low = entry.entryName.toLowerCase();
+    if (!(low.endsWith("/messages.csv") || low.endsWith("/messages.json"))) continue;
+
+    const chFolder = path.posix.basename(path.posix.dirname(entry.entryName));
+    const chId = chFolder.replace(/^c+/, "");
+    const roomName = String(indexMap[chId] || chFolder);
+
+    let rows: Array<Record<string, unknown>> = [];
+    if (low.endsWith(".csv")) {
+      const text = entry.getData().toString("utf8").replace(/^\uFEFF/, "");
+      rows = parseCsvRows(text);
+    } else {
+      try {
+        const parsed = JSON.parse(entry.getData().toString("utf8"));
+        if (Array.isArray(parsed)) {
+          rows = parsed.filter((r): r is Record<string, unknown> =>
+            Boolean(r && typeof r === "object")
+          );
+        }
+      } catch {
+        continue;
+      }
+    }
+    rows.reverse();
+
+    const messages: MessageInput[] = [];
+    let firstTs = "";
+    let lastTs = "";
+    for (const row of rows) {
+      let content = String(row.Contents || "").trim();
+      const atts = String(row.Attachments || "").trim();
+      if (atts) content = `${content}\n[附件: ${atts}]`.trim();
+      if (!content) continue;
+      const ts = tsIso(row.Timestamp);
+      if (ts && !firstTs) firstTs = ts;
+      if (ts) lastTs = ts;
+      messages.push({ role: "user", speaker: "Me", content, created_at: ts });
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "discord",
+      account_id: accountId,
+      external_id: `ch_${chId}`,
+      title: roomName,
+      messages,
+      source_type: "import",
+      created_at: firstTs,
+      updated_at: lastTs || firstTs,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function importDiscordExporterJson(
+  storage: ArchiveStorage,
+  data: Record<string, unknown>,
+  accountId: string,
+  selfNames: Set<string>,
+  summary: ImportSummary
+): void {
+  if (!isDiscordExporterJson(data)) {
+    throw new Error("不是有效的 DiscordChatExporter JSON 檔案。");
+  }
+  const ch = (data.channel as Record<string, unknown>) || {};
+  const guild = (data.guild as Record<string, unknown>) || {};
+  const chId = String(ch.id || "unknown");
+  const chName = String(ch.name || chId);
+  const guildName = String(guild.name || "");
+  const title =
+    guildName && guildName !== "Direct Messages" ? `${guildName} / #${chName}` : chName;
+
+  const messages: MessageInput[] = [];
+  let firstTs = "";
+  let lastTs = "";
+  for (const item of (data.messages as unknown[]) || []) {
+    if (!item || typeof item !== "object") continue;
+    const m = item as Record<string, unknown>;
+    const author = (m.author as Record<string, unknown>) || {};
+    const name = String(author.nickname || author.name || "Unknown");
+    const role =
+      isSelf(name, selfNames) || isSelf(String(author.name || ""), selfNames)
+        ? "user"
+        : "assistant";
+    let content = String(m.content || "").trim();
+    const atts = Array.isArray(m.attachments) ? m.attachments : [];
+    if (atts.length > 0) {
+      const notes = atts
+        .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+        .map((a) => `[附件: ${String(a.fileName || a.url || "")}]`);
+      content = `${content}\n${notes.join("\n")}`.trim();
+    }
+    if (!content) continue;
+    const ts = tsIso(m.timestamp);
+    if (ts && !firstTs) firstTs = ts;
+    if (ts) lastTs = ts;
+    messages.push({ role, speaker: name, content, created_at: ts });
+  }
+
+  if (messages.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const res = storage.upsertConversation({
+    platform: "discord",
+    account_id: accountId,
+    external_id: `ch_${chId}`,
+    title,
+    messages,
+    source_type: "import",
+    created_at: firstTs,
+    updated_at: lastTs || firstTs,
+  });
+  bumpSummary(summary, res.status);
+}
+
+function lineTo24h(hh: number, ampmZh?: string, ampmEn?: string): number {
+  if (ampmZh === "下午" || (ampmEn && ampmEn.toUpperCase() === "PM")) {
+    return hh === 12 ? 12 : hh + 12;
+  }
+  if (ampmZh === "上午" || (ampmEn && ampmEn.toUpperCase() === "AM")) {
+    return hh === 12 ? 0 : hh;
+  }
+  return hh;
+}
+
+function importLineText(
+  storage: ArchiveStorage,
+  text: string,
+  filename: string,
+  accountId: string,
+  selfNames: Set<string>,
+  summary: ImportSummary
+): void {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (lines.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const stem = path.parse(filename).name;
+  let roomName = stem;
+  const mZh = /\[LINE\]\s*與(.+?)的聊天/.exec(`${lines[0]} ${stem}`);
+  if (mZh) {
+    roomName = mZh[1].trim();
+  } else {
+    const mEn = /Chat history with (.+)/.exec(lines[0]);
+    if (mEn) roomName = mEn[1].trim();
+  }
+
+  let currentDate = "";
+  const messages: MessageInput[] = [];
+  let firstTs = "";
+  let lastTs = "";
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r?\n$/, "");
+    const dm = LINE_DATE_RE.exec(line.trim());
+    if (dm?.groups) {
+      const y = Number(dm.groups.y || dm.groups.y2);
+      const mo = Number(dm.groups.m || dm.groups.m2);
+      const d = Number(dm.groups.d || dm.groups.d2);
+      currentDate = `${String(y).padStart(4, "0")}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      continue;
+    }
+
+    const mm = LINE_MSG_RE.exec(line);
+    if (mm?.groups) {
+      const hh = lineTo24h(Number(mm.groups.hh), mm.groups.ampm_zh, mm.groups.ampm_en);
+      const mi = Number(mm.groups.mm);
+      const ts = currentDate
+        ? `${currentDate}T${String(hh).padStart(2, "0")}:${String(mi).padStart(2, "0")}:00+08:00`
+        : "";
+      if (ts && !firstTs) firstTs = ts;
+      if (ts) lastTs = ts;
+      const sender = mm.groups.sender.trim();
+      let body = mm.groups.body || "";
+      if (body.startsWith('"') && body.endsWith('"') && body.length >= 2) {
+        body = body.slice(1, -1);
+      } else if (body.startsWith('"')) {
+        body = body.slice(1);
+      }
+      const role = isSelf(sender, selfNames) ? "user" : "assistant";
+      messages.push({ role, speaker: sender, content: body.trim(), created_at: ts });
+    } else if (
+      messages.length > 0 &&
+      line.trim() &&
+      !line.startsWith("儲存日期") &&
+      !line.startsWith("Saved on")
+    ) {
+      const cont = line.endsWith('"') ? line.slice(0, -1) : line;
+      const last = messages[messages.length - 1];
+      last.content = `${last.content || ""}\n${cont}`.trim();
+    }
+  }
+
+  if (messages.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const res = storage.upsertConversation({
+    platform: "line",
+    account_id: accountId,
+    external_id: `line_${roomName}`,
+    title: roomName,
+    messages,
+    source_type: "import",
+    created_at: firstTs,
+    updated_at: lastTs || firstTs,
+  });
+  bumpSummary(summary, res.status);
+}
+
+function importChatGpt(
+  storage: ArchiveStorage,
+  items: unknown[],
+  accountId: string,
+  summary: ImportSummary,
+  zipFilesByBase?: Map<string, IZipEntry>
+): void {
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const conv = item as Record<string, unknown>;
+    const mapping = (conv.mapping as Record<string, Record<string, unknown>>) || {};
+    const convId = String(conv.id || conv.conversation_id || "");
+    const title = String(conv.title || "ChatGPT Conversation");
+    const createdAt = tsIso(conv.create_time);
+    const updatedAt = tsIso(conv.update_time || conv.create_time);
+
+    const nodesById = new Map<string, Record<string, unknown>>(Object.entries(mapping));
+    const chain = walkActiveBranch(nodesById, conv.current_node, "parent");
+    const nodes = chain.length > 0 ? chain : Object.values(mapping);
+
+    const messages: MessageInput[] = [];
+    for (const node of nodes) {
+      const msg = node.message as Record<string, unknown> | undefined;
+      if (!msg || typeof msg !== "object") continue;
+      const author = (msg.author as Record<string, unknown>) || {};
+      const role = String(author.role || "assistant").toLowerCase();
+      if (role === "system") continue;
+
+      const contentObj = (msg.content as Record<string, unknown>) || {};
+      const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
+      const textChunks: string[] = [];
+      const attachments: AttachmentInput[] = [];
+
+      for (const part of parts) {
+        if (typeof part === "string" && part.trim()) {
+          textChunks.push(part);
+        } else if (part && typeof part === "object") {
+          const p = part as Record<string, unknown>;
+          if (p.text) textChunks.push(String(p.text));
+          const assetPtr = String(p.asset_pointer || "");
+          if (assetPtr && zipFilesByBase) {
+            const fileId = assetPtr.split("://").pop() || "";
+            if (fileId) {
+              for (const [fname, zentry] of zipFilesByBase.entries()) {
+                if (fname.includes(fileId)) {
+                  const rawImg = zentry.getData();
+                  attachments.push({
+                    raw_bytes: rawImg,
+                    mime: guessMimeFromFilename(fname),
+                    filename: fname,
+                  });
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const text = textChunks.join("\n\n").trim();
+      if (text || attachments.length > 0) {
+        messages.push({
+          role: role === "user" ? "user" : "assistant",
+          content: text,
+          created_at: tsIso(msg.create_time),
+          attachments,
+        });
+      }
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "chatgpt",
+      account_id: accountId,
+      external_id: convId,
+      title,
+      messages,
+      url: convId ? `https://chatgpt.com/c/${convId}` : "",
+      source_type: "import",
+      created_at: createdAt,
+      updated_at: updatedAt,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function importClaude(
+  storage: ArchiveStorage,
+  items: unknown[],
+  accountId: string,
+  summary: ImportSummary
+): void {
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const conv = item as Record<string, unknown>;
+    const cid = String(conv.uuid || "");
+    const title = String(conv.name || "Claude Conversation");
+    const messages: MessageInput[] = [];
+
+    for (const rawMsg of (conv.chat_messages as unknown[]) || []) {
+      if (!rawMsg || typeof rawMsg !== "object") continue;
+      const m = rawMsg as Record<string, unknown>;
+      const sender = String(m.sender || "assistant").toLowerCase();
+      const role = sender === "human" || sender === "user" ? "user" : "assistant";
+      let text = String(m.text || "");
+      if (!text && Array.isArray(m.content)) {
+        text = m.content
+          .filter((c): c is Record<string, unknown> =>
+            Boolean(c && typeof c === "object" && (c as Record<string, unknown>).text)
+          )
+          .map((c) => String(c.text))
+          .join("\n\n");
+      }
+      if (text.trim()) {
+        messages.push({
+          role,
+          content: text.trim(),
+          created_at: String(m.created_at || ""),
+        });
+      }
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "claude",
+      account_id: accountId,
+      external_id: cid,
+      title,
+      messages,
+      url: cid ? `https://claude.ai/chat/${cid}` : "",
+      source_type: "import",
+      created_at: String(conv.created_at || ""),
+      updated_at: String(conv.updated_at || conv.created_at || ""),
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function importDeepSeek(
+  storage: ArchiveStorage,
+  items: unknown[],
+  accountId: string,
+  summary: ImportSummary
+): void {
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const conv = item as Record<string, unknown>;
+    const cid = String(conv.id || "");
+    const title = String(conv.title || "DeepSeek Conversation");
+    const mapping = (conv.mapping as Record<string, Record<string, unknown>>) || {};
+    const messages: MessageInput[] = [];
+    const visited = new Set<string>();
+
+    const walk = (nid: string) => {
+      if (!nid || visited.has(nid) || !mapping[nid]) return;
+      visited.add(nid);
+      const node = mapping[nid];
+      const msg = node.message as Record<string, unknown> | undefined;
+      if (msg && typeof msg === "object") {
+        const { text, roleOverride } = extractDeepSeekFragments(
+          Array.isArray(msg.fragments) ? msg.fragments : [],
+          msg.content
+        );
+        if (text) {
+          messages.push({
+            role: roleOverride || "assistant",
+            content: text,
+            created_at: String(msg.inserted_at || ""),
+          });
+        }
+      }
+      for (const child of (node.children as string[]) || []) {
+        walk(child);
+      }
+    };
+
+    if ("root" in mapping) {
+      walk("root");
+    } else {
+      for (const k of Object.keys(mapping)) walk(k);
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "deepseek",
+      account_id: accountId,
+      external_id: cid,
+      title,
+      messages,
+      url: cid ? `https://chat.deepseek.com/a/chat/s/${cid}` : "",
+      source_type: "import",
+      created_at: String(conv.inserted_at || ""),
+      updated_at: String(conv.updated_at || conv.inserted_at || ""),
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function importDeepSeekV3(
+  storage: ArchiveStorage,
+  conv: Record<string, unknown>,
+  accountId: string,
+  summary: ImportSummary,
+  entryMap?: Map<string, IZipEntry>
+): void {
+  const cid = String(conv.id || "");
+  const title = String(conv.title || "DeepSeek Conversation");
+  const rawMsgs = Array.isArray(conv.messages)
+    ? conv.messages.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+    : [];
+  if (rawMsgs.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const m of rawMsgs) {
+    if (m.id !== null && m.id !== undefined) byId.set(String(m.id), m);
+  }
+  const chain = walkActiveBranch(byId, conv.current_message_id, "parent_id");
+  const ordered = chain.length > 0 ? chain : rawMsgs;
+
+  const messages: MessageInput[] = [];
+  for (const m of ordered) {
+    const rawRole = String(m.role || "ASSISTANT").toUpperCase();
+    const { text, roleOverride, attachments } = extractDeepSeekFragments(
+      Array.isArray(m.fragments) ? m.fragments : [],
+      m.content,
+      entryMap
+    );
+    const role = rawRole === "USER" ? "user" : roleOverride || "assistant";
+    if (text || attachments.length > 0) {
+      messages.push({
+        role,
+        content: text,
+        created_at: tsIso(m.inserted_at || conv.inserted_at),
+        attachments,
+      });
+    }
+  }
+
+  if (messages.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const res = storage.upsertConversation({
+    platform: "deepseek",
+    account_id: accountId,
+    external_id: cid,
+    title,
+    messages,
+    url: cid ? `https://chat.deepseek.com/a/chat/s/${cid}` : "",
+    source_type: "import",
+    created_at: tsIso(conv.inserted_at),
+    updated_at: tsIso(conv.updated_at || conv.inserted_at),
+  });
+  bumpSummary(summary, res.status);
+}
+
+function importGrok(
+  storage: ArchiveStorage,
+  data: Record<string, unknown>,
+  accountId: string,
+  summary: ImportSummary,
+  entryMap?: Map<string, IZipEntry>
+): void {
+  const assetMap = new Map<string, IZipEntry>();
+  if (entryMap) {
+    for (const [zp, entry] of entryMap.entries()) {
+      if (zp.includes("prod-mc-asset-server")) {
+        const assetId = path.posix.basename(path.posix.dirname(zp));
+        if (assetId) assetMap.set(assetId, entry);
+      }
+    }
+  }
+
+  const conversations = Array.isArray(data.conversations) ? data.conversations : [];
+  for (const rawEntry of conversations) {
+    if (!rawEntry || typeof rawEntry !== "object") continue;
+    const entry = rawEntry as Record<string, unknown>;
+    const conv = (entry.conversation as Record<string, unknown>) || {};
+    const cid = String(conv.id || "");
+    const title = String(conv.title || "Grok Conversation");
+
+    const rawResps = Array.isArray(entry.responses) ? entry.responses : [];
+    const resps = rawResps
+      .filter((r): r is Record<string, unknown> => Boolean(r && typeof r === "object"))
+      .map((r) =>
+        r.response && typeof r.response === "object" ? (r.response as Record<string, unknown>) : r
+      );
+
+    if (resps.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const r of resps) {
+      if (r._id !== null && r._id !== undefined) byId.set(String(r._id), r);
+    }
+    let chain = walkActiveBranch(byId, conv.leaf_response_id, "parent_response_id");
+    if (chain.length === 0) {
+      chain = [...resps].sort((a, b) => tsIso(a.create_time).localeCompare(tsIso(b.create_time)));
+    }
+
+    const messages: MessageInput[] = [];
+    let firstTs = tsIso(conv.create_time);
+    let lastTs = tsIso(conv.modify_time || conv.create_time);
+
+    for (const resp of chain) {
+      const sender = String(resp.sender || "assistant").toLowerCase();
+      const role = sender === "human" || sender === "user" ? "user" : "assistant";
+      const text = String(resp.message || "").trim();
+      const ts = tsIso(resp.create_time || conv.create_time);
+      if (ts && !firstTs) firstTs = ts;
+      if (ts) lastTs = ts;
+
+      const attachments: AttachmentInput[] = [];
+      const fileAtts = Array.isArray(resp.file_attachments) ? resp.file_attachments : [];
+      for (const attId of fileAtts) {
+        const zentry = assetMap.get(String(attId));
+        if (zentry) {
+          const raw = zentry.getData();
+          const sniffed = sniffMimeFromBytes(raw);
+          attachments.push({
+            raw_bytes: raw,
+            mime: sniffed?.mime || guessMimeFromFilename(String(attId)),
+            filename: sniffed ? `${String(attId)}${sniffed.ext}` : String(attId),
+            alt: String(attId),
+          });
+        }
+      }
+
+      if (text || attachments.length > 0) {
+        messages.push({ role, content: text, created_at: ts, attachments });
+      }
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "grok",
+      account_id: accountId,
+      external_id: cid,
+      title,
+      messages,
+      url: cid ? `https://grok.com/chat/${cid}` : "",
+      source_type: "import",
+      created_at: firstTs,
+      updated_at: lastTs || firstTs,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function extractQwenContent(msg: Record<string, unknown>, role: string): string {
+  if (role === "user") {
+    let text = String(msg.content || "").trim();
+    const attTags: string[] = [];
+    const files = Array.isArray(msg.files) ? msg.files : [];
+    for (const rawFi of files) {
+      if (!rawFi || typeof rawFi !== "object") continue;
+      const fi = rawFi as Record<string, unknown>;
+      const nestedFile = (fi.file as Record<string, unknown>) || {};
+      const fname = String(fi.name || nestedFile.filename || "").trim();
+      if (fname && !text.includes(fname)) {
+        attTags.push(`[附件: ${fname}]`);
+      }
+    }
+    if (attTags.length > 0) {
+      text = `${text}\n\n${attTags.join("\n")}`.trim();
+    }
+    return text;
+  }
+
+  const thinkChunks: string[] = [];
+  const answerChunks: string[] = [];
+  const rawReasoning = String(msg.reasoning_content || "").trim();
+  if (rawReasoning) thinkChunks.push(rawReasoning);
+
+  const contentList = Array.isArray(msg.content_list) ? msg.content_list : [];
+  for (const rawItem of contentList) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    const item = rawItem as Record<string, unknown>;
+    const phase = String(item.phase || "");
+    const content = String(item.content || "").trim();
+
+    if (phase === "thinking_summary") {
+      const extra = (item.extra as Record<string, unknown>) || {};
+      const st = (extra.summary_thought as Record<string, unknown>) || {};
+      const thoughts = st.content;
+      if (Array.isArray(thoughts)) {
+        for (const th of thoughts) {
+          const s = String(th || "").trim();
+          if (s) thinkChunks.push(s);
+        }
+      } else if (content) {
+        thinkChunks.push(content);
+      }
+    } else if (phase === "think") {
+      if (content) thinkChunks.push(content);
+    } else if (phase === "answer" || phase === "ResearchPlanning" || phase === "ResearchNotice") {
+      if (content) answerChunks.push(content);
+    } else if (phase === "image_gen") {
+      if (content) answerChunks.push(`[生成圖片](${content})`);
+    }
+  }
+
+  if (answerChunks.length === 0) {
+    const fallback = String(msg.content || "").trim();
+    if (fallback) answerChunks.push(fallback);
+  }
+
+  const parts: string[] = [];
+  if (thinkChunks.length > 0) {
+    parts.push(`<details><summary>Thinking</summary>\n\n${thinkChunks.join("\n\n").trim()}\n\n</details>`);
+  }
+  if (answerChunks.length > 0) {
+    parts.push(answerChunks.join("\n\n").trim());
+  }
+  return parts.join("\n\n").trim();
+}
+
+function importQwen(
+  storage: ArchiveStorage,
+  data: unknown,
+  accountId: string,
+  summary: ImportSummary
+): void {
+  const convs =
+    typeof data === "object" && data !== null && !Array.isArray(data)
+      ? (data as Record<string, unknown>).data
+      : data;
+  if (!Array.isArray(convs)) return;
+
+  for (const rawConv of convs) {
+    if (!rawConv || typeof rawConv !== "object") continue;
+    const conv = rawConv as Record<string, unknown>;
+    const cid = String(conv.id || "");
+    const title = String(conv.title || "Qwen Conversation");
+    const chat = (conv.chat as Record<string, unknown>) || {};
+    const hist = (chat.history as Record<string, unknown>) || {};
+    const msgsObj = hist.messages as Record<string, Record<string, unknown>> | undefined;
+    if (!msgsObj || typeof msgsObj !== "object") continue;
+
+    const byId = new Map<string, Record<string, unknown>>(Object.entries(msgsObj));
+    const curId = hist.currentId ?? conv.currentId;
+    let chain = walkActiveBranch(byId, curId, "parentId");
+    if (chain.length === 0) {
+      chain = Object.values(msgsObj)
+        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+        .sort((a, b) => Number(a.timestamp || 0) - Number(b.timestamp || 0));
+    }
+
+    const messages: MessageInput[] = [];
+    let firstTs = tsIso(conv.created_at);
+    let lastTs = tsIso(conv.updated_at || conv.created_at);
+
+    for (const m of chain) {
+      const rawRole = String(m.role || "assistant").toLowerCase();
+      if (rawRole === "system") continue;
+      const role = rawRole === "user" || rawRole === "human" ? "user" : "assistant";
+      const text = extractQwenContent(m, role);
+      if (!text) continue;
+      const ts = tsIso(m.timestamp || conv.created_at);
+      if (ts && !firstTs) firstTs = ts;
+      if (ts) lastTs = ts;
+      messages.push({ role, content: text, created_at: ts });
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "qwen",
+      account_id: accountId,
+      external_id: cid,
+      title,
+      messages,
+      url: cid ? `https://chat.qwen.ai/c/${cid}` : "",
+      source_type: "import",
+      created_at: firstTs,
+      updated_at: lastTs || firstTs,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function importAiArchiveRaw(
+  storage: ArchiveStorage,
+  data: Record<string, unknown>,
+  accountId: string,
+  summary: ImportSummary
+): string {
+  const platform = String(data.platform || "unknown").toLowerCase();
+  const extId = String(data.external_id || "");
+  const title = String(data.title || `${platform} Conversation`);
+  const rawMsgs = Array.isArray(data.messages) ? data.messages : [];
+  const messages: MessageInput[] = rawMsgs
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+    .map((m) => ({
+      role: String(m.role || "assistant").toLowerCase(),
+      speaker: String(m.speaker || ""),
+      content: String(m.content_md || m.content || "").trim(),
+      created_at: tsIso(m.created_at),
+      attachments: Array.isArray(m.attachments) ? (m.attachments as AttachmentInput[]) : [],
+    }))
+    .filter((m) => Boolean(m.content) || (m.attachments && m.attachments.length > 0));
+
+  if (messages.length === 0) {
+    summary.skipped += 1;
+    return platform;
+  }
+
+  const res = storage.upsertConversation({
+    platform,
+    account_id: String(data.account_id || accountId || "default"),
+    external_id: extId,
+    title,
+    messages,
+    url: String(data.url || ""),
+    source_type: String(data.source_type || "import"),
+    created_at: tsIso(data.created_at),
+    updated_at: tsIso(data.updated_at || data.created_at),
+  });
+  bumpSummary(summary, res.status);
+  return platform;
+}
+
+function importGeminiTakeout(
+  storage: ArchiveStorage,
+  items: unknown[],
+  accountId: string,
+  summary: ImportSummary
+): void {
+  items.forEach((rawEntry, idx) => {
+    if (!rawEntry || typeof rawEntry !== "object") return;
+    const entry = rawEntry as Record<string, unknown>;
+    let prompt = String(entry.title || "").trim();
+    if (prompt.startsWith("Prompted ")) {
+      prompt = prompt.slice("Prompted ".length).trim();
+    }
+    const ts = String(entry.time || "");
+    const safeHtml = Array.isArray(entry.safeHtmlItem) ? entry.safeHtmlItem : [];
+    const respParts = safeHtml
+      .filter((x): x is Record<string, unknown> =>
+        Boolean(x && typeof x === "object" && (x as Record<string, unknown>).html)
+      )
+      .map((x) => htmlFragmentToMarkdown(String(x.html)));
+    const resp = respParts.join("\n\n").trim();
+
+    const messages: MessageInput[] = [];
+    if (prompt) messages.push({ role: "user", content: prompt, created_at: ts });
+    if (resp) messages.push({ role: "assistant", content: resp, created_at: ts });
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      return;
+    }
+
+    const res = storage.upsertConversation({
+      platform: "gemini",
+      account_id: accountId,
+      external_id: `takeout_${ts}_${idx}`,
+      title: prompt ? prompt.split(/\r?\n/)[0].slice(0, 60) : `Gemini Activity ${idx}`,
+      messages,
+      source_type: "import",
+      created_at: ts,
+      updated_at: ts,
+    });
+    bumpSummary(summary, res.status);
+  });
+}
+
+function importTakeoutHtml(
+  storage: ArchiveStorage,
+  htmlText: string,
+  sourcePath: string,
+  accountId: string,
+  summary: ImportSummary
+): string | null {
+  const lowPath = sourcePath.toLowerCase();
+  let platform = "gemini";
+  if (lowPath.includes("ai mode") || lowPath.includes("ai 模式") || lowPath.includes("ai_mode")) {
+    platform = "google_ai";
+  } else if (lowPath.includes("youtube")) {
+    platform = "youtube";
+  } else if (!lowPath.includes("gemini")) {
+    platform = "google_activity";
+  }
+
+  const cells = htmlText.split(/<div class="outer-cell[^"]*">/i).slice(1);
+  if (cells.length === 0) return null;
+
+  let importedAny = false;
+  cells.forEach((cell, idx) => {
+    const contentMatches = Array.from(
+      cell.matchAll(/<div class="content-cell[^"]*">([\s\S]*?)<\/div>/gi)
+    );
+    if (contentMatches.length === 0) return;
+
+    const mainMd = htmlFragmentToMarkdown(contentMatches[0][1]);
+    if (!mainMd) return;
+
+    const lines = mainMd.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (lines.length === 0) return;
+
+    let prompt = lines[0]
+      .replace(/^(Prompted|已輸入提示詞|Searched for|已搜尋)\s*/i, "")
+      .trim();
+    const rest = lines.slice(1).join("\n\n").trim();
+
+    if (!prompt && !rest) return;
+
+    const messages: MessageInput[] = [];
+    if (prompt) {
+      messages.push({ role: "user", content: prompt, created_at: "" });
+    }
+    if (rest && (platform === "gemini" || platform === "google_ai")) {
+      messages.push({ role: "assistant", content: rest, created_at: "" });
+    }
+
+    const res = storage.upsertConversation({
+      platform,
+      account_id: accountId,
+      external_id: `takeout_html_${path.posix.basename(sourcePath)}_${idx}`,
+      title: (prompt || rest).slice(0, 60),
+      messages,
+      source_type: "import",
+    });
+    bumpSummary(summary, res.status);
+    importedAny = true;
+  });
+
+  return importedAny ? platform : null;
+}
+
+function importChromeHistoryJson(
+  storage: ArchiveStorage,
+  data: { "Browser History": Array<Record<string, unknown>> },
+  accountId: string,
+  summary: ImportSummary
+): void {
+  const entries = data["Browser History"] || [];
+  if (entries.length === 0) {
+    summary.skipped += 1;
+    return;
+  }
+
+  const byDay = new Map<string, MessageInput[]>();
+  for (const item of entries) {
+    if (!item || typeof item !== "object") continue;
+    const title = String(item.title || "").trim();
+    const url = String(item.url || "").trim();
+    if (!title && !url) continue;
+    const usec = Number(item.time_usec || 0);
+    const ts = usec > 0 ? tsIso(Math.floor(usec / 1000)) : "";
+    const day = ts ? ts.slice(0, 10) : "undated";
+    const list = byDay.get(day) || [];
+    list.push({
+      role: "assistant",
+      speaker: "Chrome",
+      content: title ? `[${title}](${url})` : url,
+      created_at: ts,
+    });
+    byDay.set(day, list);
+  }
+
+  for (const [day, messages] of byDay.entries()) {
+    const res = storage.upsertConversation({
+      platform: "chrome",
+      account_id: accountId,
+      external_id: `chrome_history_${day}`,
+      title: `Chrome 瀏覽紀錄 (${day})`,
+      messages,
+      source_type: "import",
+      created_at: messages[0]?.created_at || "",
+      updated_at: messages[messages.length - 1]?.created_at || "",
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function dispatchAiJson(
+  storage: ArchiveStorage,
+  data: unknown,
+  platformHint: string,
+  accountId: string,
+  summary: ImportSummary,
+  zipFilesByBase?: Map<string, IZipEntry>,
+  entryMap?: Map<string, IZipEntry>
+): string | null {
+  const autoDetected = detectAiFormat(data);
+  const detected =
+    ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(platformHint)
+      ? platformHint === "deepseek" && autoDetected === "deepseek_v3"
+        ? "deepseek_v3"
+        : platformHint
+      : autoDetected;
+
+  if (detected === "grok" && data && typeof data === "object" && !Array.isArray(data)) {
+    importGrok(storage, data as Record<string, unknown>, accountId, summary, entryMap);
+    return "grok";
+  }
+  if (detected === "qwen") {
+    importQwen(storage, data, accountId, summary);
+    return "qwen";
+  }
+  if (detected === "deepseek_v3" && data && typeof data === "object" && !Array.isArray(data)) {
+    importDeepSeekV3(storage, data as Record<string, unknown>, accountId, summary, entryMap);
+    return "deepseek";
+  }
+  if (detected === "ai_archive" && data && typeof data === "object" && !Array.isArray(data)) {
+    return importAiArchiveRaw(storage, data as Record<string, unknown>, accountId, summary);
+  }
+
+  if (!Array.isArray(data)) return null;
+  if (detected === "chatgpt") {
+    importChatGpt(storage, data, accountId, summary, zipFilesByBase);
+    return "chatgpt";
+  }
+  if (detected === "claude") {
+    importClaude(storage, data, accountId, summary);
+    return "claude";
+  }
+  if (detected === "deepseek") {
+    importDeepSeek(storage, data, accountId, summary);
+    return "deepseek";
+  }
+  if (detected === "gemini") {
+    importGeminiTakeout(storage, data, accountId, summary);
+    return "gemini";
+  }
+  return null;
+}
+
+export function importArchiveBytes(
+  storage: ArchiveStorage,
+  filename: string,
+  rawBytes: Buffer,
+  platformHint = "auto",
+  accountId = "default",
+  selfNamesRaw = ""
+): ImportSummary {
+  const nameLower = (filename || "").toLowerCase();
+  const acct = sanitizeAccountId(accountId);
+  const selfNames = parseSelfNames(selfNamesRaw);
+  const summary: ImportSummary = {
+    platform: platformHint,
+    account_id: acct,
+    platforms_detected: [],
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    skipped: 0,
+  };
+  const detectedSet = new Set<string>();
+
+  if (nameLower.endsWith(".zip") || isZipBuffer(rawBytes)) {
+    const zip = new AdmZip(rawBytes);
+    const entries = zip.getEntries().filter((e) => !e.isDirectory);
+    const entryMap = new Map<string, IZipEntry>();
+    const zipFilesByBase = new Map<string, IZipEntry>();
+    for (const e of entries) {
+      entryMap.set(e.entryName, e);
+      zipFilesByBase.set(path.posix.basename(e.entryName), e);
+    }
+
+    const isDiscordPkg =
+      platformHint === "discord" ||
+      entries.some(
+        (e) =>
+          e.entryName.toLowerCase().endsWith("messages/index.json") ||
+          e.entryName.toLowerCase().includes("/messages.csv")
+      );
+    if (isDiscordPkg) {
+      const before = summary.created + summary.updated + summary.unchanged;
+      importDiscordPackageZip(storage, entries, acct, summary);
+      if (summary.created + summary.updated + summary.unchanged > before) {
+        detectedSet.add("discord");
+      }
+    }
+
+    for (const entry of entries) {
+      const base = path.posix.basename(entry.entryName);
+      const low = entry.entryName.toLowerCase();
+      if (!low.endsWith(".json") || base.startsWith(".")) continue;
+      if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
+
+      let data: unknown;
+      try {
+        data = JSON.parse(entry.getData().toString("utf8"));
+      } catch {
+        continue;
+      }
+
+      if (isMetaJson(data)) {
+        const plat = importMetaJson(storage, data, entry.entryName, acct, selfNames, summary, entryMap);
+        if (plat) detectedSet.add(plat);
+      } else if (isDiscordExporterJson(data)) {
+        importDiscordExporterJson(storage, data, acct, selfNames, summary);
+        detectedSet.add("discord");
+      } else if (isChromeHistoryJson(data)) {
+        importChromeHistoryJson(storage, data, acct, summary);
+        detectedSet.add("chrome");
+      } else {
+        const det = detectAiFormat(data);
+        if (
+          det !== "unknown" ||
+          ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
+            platformHint
+          )
+        ) {
+          const used = dispatchAiJson(
+            storage,
+            data,
+            platformHint,
+            acct,
+            summary,
+            zipFilesByBase,
+            entryMap
+          );
+          if (used) detectedSet.add(used);
+        }
+      }
+    }
+
+    for (const entry of entries) {
+      const base = path.posix.basename(entry.entryName);
+      const low = entry.entryName.toLowerCase();
+      if (base.startsWith(".")) continue;
+
+      if (low.endsWith(".txt")) {
+        const text = entry.getData().toString("utf8");
+        if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
+          importLineText(storage, text, base, acct, selfNames, summary);
+          detectedSet.add("line");
+        }
+      } else if (low.endsWith(".html") || low.endsWith(".htm")) {
+        const htmlText = entry.getData().toString("utf8");
+        if (htmlText.includes("outer-cell")) {
+          const plat = importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
+          if (plat) detectedSet.add(plat);
+        }
+      }
+    }
+
+    if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
+      throw new Error(
+        "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、Meta IG/FB/Messenger、Discord、LINE、Chrome）。"
+      );
+    }
+  } else if (nameLower.endsWith(".html") || nameLower.endsWith(".htm")) {
+    const htmlText = rawBytes.toString("utf8");
+    const plat = importTakeoutHtml(storage, htmlText, filename, acct, summary);
+    if (!plat) {
+      throw new Error("無法辨識的 HTML 格式。目前 HTML 支援 Google Takeout (Gemini / AI Mode / 我的活動) 匯出檔。");
+    }
+    detectedSet.add(plat);
+  } else if (nameLower.endsWith(".txt")) {
+    const text = rawBytes.toString("utf8");
+    if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
+      importLineText(storage, text, filename, acct, selfNames, summary);
+      detectedSet.add("line");
+    } else {
+      throw new Error("無法辨識的 TXT 格式。目前 TXT 僅支援 LINE 官方匯出聊天紀錄。");
+    }
+  } else {
+    let data: unknown;
+    try {
+      data = JSON.parse(rawBytes.toString("utf8"));
+    } catch (err) {
+      throw new Error(`JSON 解析失敗：${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    if (
+      ["meta", "instagram", "facebook", "messenger"].includes(platformHint) ||
+      isMetaJson(data)
+    ) {
+      const plat = importMetaJson(
+        storage,
+        data as Record<string, unknown>,
+        filename,
+        acct,
+        selfNames,
+        summary,
+        undefined,
+        platformHint
+      );
+      if (plat) detectedSet.add(plat);
+    } else if (platformHint === "discord" || isDiscordExporterJson(data)) {
+      importDiscordExporterJson(storage, data as Record<string, unknown>, acct, selfNames, summary);
+      detectedSet.add("discord");
+    } else if (isChromeHistoryJson(data)) {
+      importChromeHistoryJson(storage, data, acct, summary);
+      detectedSet.add("chrome");
+    } else {
+      const used = dispatchAiJson(storage, data, platformHint, acct, summary);
+      if (!used) {
+        throw new Error(
+          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger)、DiscordChatExporter、Chrome History。"
+        );
+      }
+      detectedSet.add(used);
+    }
+  }
+
+  summary.platforms_detected = Array.from(detectedSet).sort();
+  if (detectedSet.size > 0) {
+    summary.platform = summary.platforms_detected.join(", ");
+  }
+  return summary;
+}
