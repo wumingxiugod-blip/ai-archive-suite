@@ -339,7 +339,7 @@
       </div>
       <div class="import-result" id="importResultBox"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-        <button onclick="closeModals()">關閉</button>
+        <button type="button" data-close-modal="1">關閉</button>
         <button class="primary" id="btnDoImport">開始匯入</button>
       </div>
     </div>
@@ -348,7 +348,7 @@
   <!-- Settings Modal -->
   <div class="modal-backdrop" id="settingsModal">
     <div class="modal">
-      <h3>儲存與壓縮設定</h3>
+      <h3>儲存與安全設定</h3>
       <div class="field">
         <label>圖片自動轉存 WebP（省 60-80% 空間）</label>
         <input type="checkbox" id="setWebp" />
@@ -366,6 +366,10 @@
         <input type="number" id="setPollSec" min="10" max="600" value="30" style="width:80px;" />
       </div>
       <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="setAllowedExtIds">允許自動配對 Token 的擴充 ID（逗號分隔；留空將自動鎖定首次連線的擴充）</label>
+        <input type="text" id="setAllowedExtIds" placeholder="例：abcdefghijklmnop（留空啟用首次自動鎖定）" style="width:100%;font-family:monospace;font-size:12px;" />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
         <label for="setApiTokenDisplay">本機 API Token（供擴充或腳本驗證）</label>
         <div style="display:flex;gap:8px;align-items:center;">
           <input type="text" id="setApiTokenDisplay" readonly style="flex:1;width:auto;min-width:0;font-family:monospace;font-size:12px;" />
@@ -373,7 +377,7 @@
         </div>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
-        <button onclick="closeModals()">取消</button>
+        <button type="button" data-close-modal="1">取消</button>
         <button class="primary" id="btnSaveSettings">儲存設定</button>
       </div>
     </div>
@@ -398,7 +402,7 @@
         <input type="checkbox" id="exportUseCurrentFilter" />
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
-        <button onclick="closeModals()">關閉</button>
+        <button type="button" data-close-modal="1">關閉</button>
         <button class="primary" id="btnDoExport">下載 JSONL</button>
       </div>
     </div>
@@ -434,7 +438,7 @@
         <span id="eventsCountInfo" style="font-size:12px;color:var(--muted);"></span>
         <div style="display:flex;gap:8px;">
           <button id="btnLoadMoreEvents" style="display:none;">載入更多紀錄</button>
-          <button onclick="closeModals()">關閉</button>
+          <button type="button" data-close-modal="1">關閉</button>
         </div>
       </div>
     </div>
@@ -491,6 +495,100 @@
       return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
     }
 
+    function decodeBasicEntities(s) {
+      return String(s || "")
+        .replace(/&#39;/g, "'")
+        .replace(/&quot;/g, '"')
+        .replace(/&gt;/g, ">")
+        .replace(/&lt;/g, "<")
+        .replace(/&amp;/g, "&");
+    }
+
+    function isSafeHttpUrl(url) {
+      const raw = String(url || "").trim();
+      if (!raw) return false;
+      try {
+        const parsed = new URL(raw);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // Safe DOM snippet renderer: only permits <mark>...</mark> highlight tags, never innerHTML
+    function buildSafeSnippetElement(snippetStr) {
+      const container = document.createElement("div");
+      container.className = "conv-snippet";
+      const src = String(snippetStr || "");
+      const markRe = /<mark>([\s\S]*?)<\/mark>/g;
+      let lastIdx = 0;
+      let match;
+      while ((match = markRe.exec(src)) !== null) {
+        if (match.index > lastIdx) {
+          container.appendChild(document.createTextNode(decodeBasicEntities(src.slice(lastIdx, match.index))));
+        }
+        const markEl = document.createElement("mark");
+        markEl.textContent = decodeBasicEntities(match[1]);
+        container.appendChild(markEl);
+        lastIdx = match.index + match[0].length;
+      }
+      if (lastIdx < src.length) {
+        container.appendChild(document.createTextNode(decodeBasicEntities(src.slice(lastIdx))));
+      }
+      return container;
+    }
+
+    let activeAssetObjectUrls = [];
+    function revokeAssetObjectUrls() {
+      activeAssetObjectUrls.forEach((u) => {
+        try { URL.revokeObjectURL(u); } catch (_) {}
+      });
+      activeAssetObjectUrls = [];
+    }
+
+    async function downloadWithAuth(url, filename) {
+      const res = await fetch(url, { headers: authHeaders() });
+      if (!res.ok) {
+        showToast(`下載失敗 (HTTP ${res.status})`);
+        return;
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = objUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+    }
+
+    function hydrateAuthenticatedAssets(container) {
+      const imgs = container.querySelectorAll("img[data-asset-path]");
+      imgs.forEach(async (img) => {
+        const assetPath = img.getAttribute("data-asset-path");
+        if (!assetPath) return;
+        try {
+          const res = await fetch(`/api/assets/${encodeURI(assetPath)}`, { headers: authHeaders() });
+          if (!res.ok) return;
+          const blob = await res.blob();
+          const objUrl = URL.createObjectURL(blob);
+          activeAssetObjectUrls.push(objUrl);
+          img.src = objUrl;
+        } catch (_) {}
+      });
+      const dlBtns = container.querySelectorAll("button[data-asset-download]");
+      dlBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const assetPath = btn.getAttribute("data-asset-download") || "";
+          const fname = btn.getAttribute("data-asset-name") || "attachment";
+          if (assetPath) {
+            downloadWithAuth(`/api/assets/${encodeURI(assetPath)}`, fname);
+          }
+        });
+      });
+    }
+
     function renderMarkdown(md) {
       let text = String(md || "");
       const codeBlocks = [];
@@ -502,7 +600,7 @@
 
       text = escapeHtml(text);
       text = text.replace(/!\[([^\]]*)\]\((?:(?:\.\.\/)+)?(_assets\/[^)]+)\)/g, (_, alt, path) => {
-        return `<img src="/api/assets/${encodeURI(path)}" alt="${alt}" loading="lazy" />`;
+        return `<img data-asset-path="${path}" alt="${alt}" loading="lazy" />`;
       });
       text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
       text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
@@ -535,7 +633,8 @@
     }
 
     async function loadStats() {
-      const res = await fetch("/api/stats");
+      const res = await fetch("/api/stats", { headers: authHeaders() });
+      if (!res.ok) return;
       const data = await res.json();
       const delHint = (data.deleted_conversations || data.deleted_messages)
         ? ` · 已刪 ${data.deleted_conversations || 0} 篇 / ${data.deleted_messages || 0} 則`
@@ -560,6 +659,12 @@
         document.getElementById("setWebpQuality").value = data.settings.webp_quality || 88;
         document.getElementById("setRawJson").checked = !!data.settings.save_raw_json;
         document.getElementById("setPollSec").value = data.settings.desktop_poll_interval_sec || 30;
+        const extInput = document.getElementById("setAllowedExtIds");
+        if (extInput) {
+          extInput.value = Array.isArray(data.settings.allowed_extension_ids)
+            ? data.settings.allowed_extension_ids.join(", ")
+            : "";
+        }
       }
     }
 
@@ -569,7 +674,8 @@
       if (currentAccount) params.set("account_id", currentAccount);
       if (currentQuery) params.set("q", currentQuery);
       if (includeDeleted) params.set("include_deleted", "true");
-      const res = await fetch("/api/conversations?" + params.toString());
+      const res = await fetch("/api/conversations?" + params.toString(), { headers: authHeaders() });
+      if (!res.ok) return;
       const data = await res.json();
       const list = document.getElementById("convList");
       list.innerHTML = "";
@@ -590,23 +696,29 @@
             <span>${escapeHtml(item.platform)}${acctBadge} · ${item.message_count} 則</span>
             <span>${escapeHtml((item.updated_at || "").slice(0, 16).replace("T", " "))}</span>
           </div>
-          ${item.snippet ? `<div class="conv-snippet">${item.snippet}</div>` : ""}
         `;
+        if (item.snippet) {
+          div.appendChild(buildSafeSnippetElement(item.snippet));
+        }
         div.onclick = () => openConversation(item.id);
         list.appendChild(div);
       });
     }
 
     async function openConversation(id) {
-      const res = await fetch(`/api/conversations/${id}`);
+      const res = await fetch(`/api/conversations/${id}`, { headers: authHeaders() });
+      if (!res.ok) return;
       const conv = await res.json();
       currentConv = conv;
+      revokeAssetObjectUrls();
       document.getElementById("readerHeader").style.display = "flex";
       document.getElementById("readerTitle").textContent = conv.title;
       document.getElementById("btnDeleteConv").style.display = conv.is_deleted ? "none" : "inline-block";
       document.getElementById("btnRestoreConv").style.display = conv.is_deleted ? "inline-block" : "none";
 
-      const linkHtml = conv.url ? ` · <a href="${escapeHtml(conv.url)}" target="_blank" rel="noopener">開啟原連結</a>` : "";
+      const linkHtml = isSafeHttpUrl(conv.url)
+        ? ` · <a href="${escapeHtml(conv.url)}" target="_blank" rel="noopener noreferrer">開啟原連結</a>`
+        : "";
       const delStatusHtml = conv.is_deleted
         ? ` · <span class="del-pill">於 ${escapeHtml(fmtTs(conv.deleted_at))} 軟刪除</span>`
         : "";
@@ -626,9 +738,9 @@
         (m.attachments || []).forEach(a => {
           if (a.relpath && !(m.content_md || "").includes(a.relpath)) {
             if (String(a.mime || "").startsWith("image/")) {
-              attHtml += `<img src="/api/assets/${encodeURI(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
+              attHtml += `<img data-asset-path="${escapeHtml(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
             } else {
-              attHtml += `<div style="margin-top:6px;"><a href="/api/assets/${encodeURI(a.relpath)}" target="_blank" style="color:#60a5fa;">📎 ${escapeHtml(a.alt || a.relpath)}</a></div>`;
+              attHtml += `<div style="margin-top:6px;"><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'attachment')}" style="font-size:12px;">📎 下載 ${escapeHtml(a.alt || a.relpath)}</button></div>`;
             }
           }
         });
@@ -684,6 +796,7 @@
         });
       }
 
+      hydrateAuthenticatedAssets(body);
       loadConversations();
     }
 
@@ -700,7 +813,8 @@
       });
       if (eventType) params.set("event_type", eventType);
       if (onlyConv && currentConv) params.set("conversation_id", String(currentConv.id));
-      const res = await fetch("/api/events?" + params.toString());
+      const res = await fetch("/api/events?" + params.toString(), { headers: authHeaders() });
+      if (!res.ok) return;
       const data = await res.json();
       const box = document.getElementById("eventsList");
       const countInfo = document.getElementById("eventsCountInfo");
@@ -756,6 +870,10 @@
       document.querySelectorAll(".modal-backdrop").forEach(m => m.classList.remove("open"));
     }
 
+    document.querySelectorAll("[data-close-modal]").forEach(btn => {
+      btn.addEventListener("click", closeModals);
+    });
+
     document.getElementById("searchInput").addEventListener("input", (e) => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(() => {
@@ -786,18 +904,16 @@
       document.getElementById("eventsModal").classList.add("open");
       loadEventsModal(false);
     };
-    document.getElementById("btnDownloadEvents").onclick = () => {
+    document.getElementById("btnDownloadEvents").onclick = async () => {
       const eventType = document.getElementById("eventsTypeFilter").value;
       const onlyConv = document.getElementById("eventsOnlyCurrentConv").checked;
       const params = new URLSearchParams();
       if (eventType) params.set("event_type", eventType);
       if (onlyConv && currentConv) params.set("conversation_id", String(currentConv.id));
-      const link = document.createElement("a");
-      link.href = "/api/export/events" + (params.toString() ? "?" + params.toString() : "");
-      link.download = "audit_events.jsonl";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      await downloadWithAuth(
+        "/api/export/events" + (params.toString() ? "?" + params.toString() : ""),
+        "audit_events.jsonl"
+      );
       showToast("已開始下載時間軸紀錄 JSONL！");
     };
     document.getElementById("btnDeleteConv").onclick = async () => {
@@ -846,25 +962,23 @@
     };
     document.getElementById("btnOpenExport").onclick = async () => {
       try {
-        const res = await fetch("/api/stats");
+        const res = await fetch("/api/stats", { headers: authHeaders() });
         const data = await res.json();
         document.getElementById("exportStatsHint").textContent =
           `目前資料庫累計 ${data.total_messages || 0} 則訊息（其中本人發言 ${data.total_self_messages || 0} 則，共 ${(data.total_self_chars || 0).toLocaleString()} 字）。`;
       } catch (_) {}
       document.getElementById("exportModal").classList.add("open");
     };
-    document.getElementById("btnDoExport").onclick = () => {
+    document.getElementById("btnDoExport").onclick = async () => {
       const mode = document.getElementById("exportMode").value;
       const useFilter = document.getElementById("exportUseCurrentFilter").checked;
       const params = new URLSearchParams({ mode });
       if (useFilter && currentPlatform) params.set("platform", currentPlatform);
       if (useFilter && currentAccount) params.set("account_id", currentAccount);
-      const link = document.createElement("a");
-      link.href = "/api/export/corpus?" + params.toString();
-      link.download = mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl";
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      await downloadWithAuth(
+        "/api/export/corpus?" + params.toString(),
+        mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl"
+      );
       closeModals();
       showToast("已開始下載語料 JSONL！");
     };
@@ -920,11 +1034,16 @@
     };
 
     document.getElementById("btnSaveSettings").onclick = async () => {
+      const rawExtIds = (document.getElementById("setAllowedExtIds")?.value || "")
+        .split(/[\s,]+/)
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
       const payload = {
         convert_images_to_webp: document.getElementById("setWebp").checked,
         webp_quality: parseInt(document.getElementById("setWebpQuality").value, 10) || 88,
         save_raw_json: document.getElementById("setRawJson").checked,
-        desktop_poll_interval_sec: parseInt(document.getElementById("setPollSec").value, 10) || 30
+        desktop_poll_interval_sec: parseInt(document.getElementById("setPollSec").value, 10) || 30,
+        allowed_extension_ids: rawExtIds
       };
       const res = await fetch("/api/settings", {
         method: "POST",
@@ -933,6 +1052,7 @@
       });
       if (res.ok) {
         closeModals();
+        loadStats();
         showToast("設定已儲存！");
       }
     };

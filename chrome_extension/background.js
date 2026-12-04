@@ -3,7 +3,7 @@
  * - Relays conversation payloads & sidebar reconciliation to local AI Archive Suite daemon
  * - Auto-bootstraps local X-Archive-Token via extension-only /api/auth/token (or uses manual override)
  * - Auto-fallback between http://127.0.0.1:18765 and http://127.0.0.1:3000
- * - Preserves chronological distinct snapshots in offline queue (up to 200 items) so edits/deletes are never lost
+ * - Preserves chronological distinct snapshots in offline queue (up to 500 items with smart compaction) so edits/deletes are never lost
  */
 
 const DEFAULT_API_BASE = "http://127.0.0.1:18765";

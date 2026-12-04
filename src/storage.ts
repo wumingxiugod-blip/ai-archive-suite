@@ -322,6 +322,81 @@ export function shortHash(value: string, length = 8): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, length);
 }
 
+const SNIPPET_MARK_START = "\uE000";
+const SNIPPET_MARK_END = "\uE001";
+
+export function stripSnippetSentinels(text: string): string {
+  return String(text || "").replace(/[\uE000\uE001]/g, "");
+}
+
+export function escapeHtmlText(text: string): string {
+  return String(text || "").replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case "&":
+        return "&amp;";
+      case "<":
+        return "&lt;";
+      case ">":
+        return "&gt;";
+      case '"':
+        return "&quot;";
+      case "'":
+        return "&#39;";
+      default:
+        return ch;
+    }
+  });
+}
+
+export function renderSafeSnippetHtml(rawSentinelSnippet: string): string {
+  if (!rawSentinelSnippet) return "";
+  const escaped = escapeHtmlText(rawSentinelSnippet);
+  return escaped
+    .split(SNIPPET_MARK_START)
+    .join("<mark>")
+    .split(SNIPPET_MARK_END)
+    .join("</mark>");
+}
+
+export function escapeSqlLike(value: string): string {
+  return String(value || "").replace(/[\\%_]/g, "\\$&");
+}
+
+export function buildSafeLikeSnippet(text: string, query: string): string {
+  const cleanText = stripSnippetSentinels(String(text || "")).replace(/\s+/g, " ").trim();
+  const cleanQuery = stripSnippetSentinels(String(query || "")).trim();
+  if (!cleanText || !cleanQuery) return "";
+  const lowerText = cleanText.toLowerCase();
+  const lowerQuery = cleanQuery.toLowerCase();
+  const idx = lowerText.indexOf(lowerQuery);
+  if (idx < 0) return "";
+  const contextRadius = 48;
+  const start = Math.max(0, idx - contextRadius);
+  const end = Math.min(cleanText.length, idx + cleanQuery.length + contextRadius);
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < cleanText.length ? "…" : "";
+  const before = cleanText.slice(start, idx);
+  const match = cleanText.slice(idx, idx + cleanQuery.length);
+  const after = cleanText.slice(idx + cleanQuery.length, end);
+  return renderSafeSnippetHtml(
+    `${prefix}${before}${SNIPPET_MARK_START}${match}${SNIPPET_MARK_END}${after}${suffix}`
+  );
+}
+
+export function sanitizeExternalUrl(url?: string | null): string {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.href;
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
 export function guessMimeFromFilename(filename: string): string {
   const ext = path.extname(filename || "").toLowerCase();
   return EXT_TO_MIME[ext] || "application/octet-stream";
@@ -617,22 +692,47 @@ export class ArchiveStorage {
       .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts'")
       .get() as Record<string, unknown> | undefined;
     const ftsSql = ftsRow ? String(ftsRow.sql || "") : "";
-    if (ftsRow && ftsSql.includes("account_id")) return;
+    const needsMainRebuild = !ftsRow || !ftsSql.includes("account_id");
 
-    if (ftsRow) {
-      this.db.exec("DROP TABLE conversations_fts;");
+    const trigramRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts_trigram'")
+      .get() as Record<string, unknown> | undefined;
+    const trigramSql = trigramRow ? String(trigramRow.sql || "") : "";
+    const needsTrigramRebuild = !trigramRow || !trigramSql.includes("trigram");
+
+    if (!needsMainRebuild && !needsTrigramRebuild) return;
+
+    if (needsMainRebuild) {
+      if (ftsRow) {
+        this.db.exec("DROP TABLE conversations_fts;");
+      }
+      this.db.exec(`
+        CREATE VIRTUAL TABLE conversations_fts USING fts5(
+          conversation_id UNINDEXED,
+          platform,
+          account_id,
+          title,
+          full_text,
+          tokenize='unicode61'
+        );
+      `);
     }
 
-    this.db.exec(`
-      CREATE VIRTUAL TABLE conversations_fts USING fts5(
-        conversation_id UNINDEXED,
-        platform,
-        account_id,
-        title,
-        full_text,
-        tokenize='unicode61'
-      );
-    `);
+    if (needsTrigramRebuild) {
+      if (trigramRow) {
+        this.db.exec("DROP TABLE conversations_fts_trigram;");
+      }
+      this.db.exec(`
+        CREATE VIRTUAL TABLE conversations_fts_trigram USING fts5(
+          conversation_id UNINDEXED,
+          platform,
+          account_id,
+          title,
+          full_text,
+          tokenize='trigram'
+        );
+      `);
+    }
 
     const convs = this.db
       .prepare("SELECT id, platform, account_id, title FROM conversations")
@@ -640,19 +740,28 @@ export class ArchiveStorage {
     const getMsgs = this.db.prepare(
       "SELECT content_md FROM messages WHERE conversation_id = ? ORDER BY is_deleted ASC, seq ASC"
     );
-    const insFts = this.db.prepare(
-      "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
-    );
+    const insFts = needsMainRebuild
+      ? this.db.prepare(
+          "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+        )
+      : null;
+    const insTrigram = needsTrigramRebuild
+      ? this.db.prepare(
+          "INSERT INTO conversations_fts_trigram (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+        )
+      : null;
     for (const c of convs) {
       const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
-      const fullText = msgs.map((m) => String(m.content_md || "")).join("\n\n");
-      insFts.run(
-        Number(c.id),
-        String(c.platform),
-        String(c.account_id),
-        String(c.title),
-        fullText
+      const safeTitle = stripSnippetSentinels(String(c.title || ""));
+      const fullText = stripSnippetSentinels(
+        msgs.map((m) => String(m.content_md || "")).join("\n\n")
       );
+      if (insFts) {
+        insFts.run(Number(c.id), String(c.platform), String(c.account_id), safeTitle, fullText);
+      }
+      if (insTrigram) {
+        insTrigram.run(Number(c.id), String(c.platform), String(c.account_id), safeTitle, fullText);
+      }
     }
   }
 
@@ -841,7 +950,7 @@ export class ArchiveStorage {
       "unknown";
     const acctKey = sanitizeAccountId(params.account_id);
     const cleanTitle = (params.title || "Untitled Conversation").trim() || "Untitled Conversation";
-    const url = params.url || "";
+    const url = sanitizeExternalUrl(params.url);
     const sourceType = params.source_type || "web";
     const extId =
       (params.external_id || "").trim() ||
@@ -1597,16 +1706,23 @@ export class ArchiveStorage {
     activeMsgs: StoredMessage[],
     deletedMsgs: DeletedMessageRecord[]
   ): void {
-    const fullText = [
-      ...activeMsgs.map((m) => m.content_md),
-      ...deletedMsgs.map((m) => m.content_md),
-    ].join("\n\n");
+    const safeTitle = stripSnippetSentinels(title);
+    const fullText = stripSnippetSentinels(
+      [...activeMsgs.map((m) => m.content_md), ...deletedMsgs.map((m) => m.content_md)].join("\n\n")
+    );
     this.db.prepare("DELETE FROM conversations_fts WHERE conversation_id = ?").run(convId);
     this.db
       .prepare(
         "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
       )
-      .run(convId, platform, accountId, title, fullText);
+      .run(convId, platform, accountId, safeTitle, fullText);
+
+    this.db.prepare("DELETE FROM conversations_fts_trigram WHERE conversation_id = ?").run(convId);
+    this.db
+      .prepare(
+        "INSERT INTO conversations_fts_trigram (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+      )
+      .run(convId, platform, accountId, safeTitle, fullText);
   }
 
   private writeFiles(conv: {
@@ -1970,11 +2086,11 @@ export class ArchiveStorage {
 
     if (query) {
       const hasCjk = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff]/.test(query);
-      if (!hasCjk) {
-        const terms = query
-          .split(/\s+/)
-          .filter(Boolean)
-          .map((t) => `"${t.replace(/"/g, "")}"`);
+      const hasLikeSpecial = /[%_\\]/.test(query);
+      const rawTerms = query.split(/\s+/).filter(Boolean);
+
+      if (!hasCjk && !hasLikeSpecial && rawTerms.length > 0) {
+        const terms = rawTerms.map((t) => `"${t.replace(/"/g, "")}"`).filter((t) => t !== '""');
         if (terms.length > 0) {
           const ftsQuery = terms.join(" AND ");
           const clauses = ["conversations_fts MATCH ?"];
@@ -1998,22 +2114,64 @@ export class ArchiveStorage {
           if (total > 0) {
             rows = this.db
               .prepare(
-                `SELECT c.*, snippet(conversations_fts, 4, '<mark>', '</mark>', '…', 24) AS snippet
+                `SELECT c.*, snippet(conversations_fts, 4, ?, ?, '…', 24) AS raw_snippet
                  FROM conversations_fts
                  JOIN conversations c ON c.id = conversations_fts.conversation_id
                  ${where}
-                 ORDER BY c.updated_at DESC, c.id DESC
+                 ORDER BY bm25(conversations_fts) ASC, c.updated_at DESC, c.id DESC
                  LIMIT ? OFFSET ?`
               )
-              .all(...params, limit, offset) as Array<Record<string, unknown>>;
+              .all(SNIPPET_MARK_START, SNIPPET_MARK_END, ...params, limit, offset) as Array<
+              Record<string, unknown>
+            >;
+          }
+        }
+      } else if (hasCjk && !hasLikeSpecial && rawTerms.length > 0 && rawTerms.every((t) => t.length >= 3)) {
+        // Fast FTS5 trigram index for CJK queries >= 3 characters with BM25 ranking & safe snippets
+        const terms = rawTerms.map((t) => `"${t.replace(/"/g, "")}"`).filter((t) => t !== '""');
+        if (terms.length > 0) {
+          const ftsQuery = terms.join(" AND ");
+          const clauses = ["conversations_fts_trigram MATCH ?"];
+          const params: Array<string | number> = [ftsQuery];
+          if (!includeDeleted) clauses.push("c.is_deleted = 0");
+          if (platform) {
+            clauses.push("c.platform = ?");
+            params.push(platform);
+          }
+          if (accountId) {
+            clauses.push("c.account_id = ?");
+            params.push(accountId);
+          }
+          const where = `WHERE ${clauses.join(" AND ")}`;
+          const cntRow = this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM conversations_fts_trigram JOIN conversations c ON c.id = conversations_fts_trigram.conversation_id ${where}`
+            )
+            .get(...params) as Record<string, unknown>;
+          total = Number(cntRow?.cnt || 0);
+          if (total > 0) {
+            rows = this.db
+              .prepare(
+                `SELECT c.*, snippet(conversations_fts_trigram, 4, ?, ?, '…', 24) AS raw_snippet
+                 FROM conversations_fts_trigram
+                 JOIN conversations c ON c.id = conversations_fts_trigram.conversation_id
+                 ${where}
+                 ORDER BY bm25(conversations_fts_trigram) ASC, c.updated_at DESC, c.id DESC
+                 LIMIT ? OFFSET ?`
+              )
+              .all(SNIPPET_MARK_START, SNIPPET_MARK_END, ...params, limit, offset) as Array<
+              Record<string, unknown>
+            >;
           }
         }
       }
 
-      if (hasCjk || total === 0) {
-        const likePat = `%${query}%`;
+      if (total === 0) {
+        // Escaped LIKE fallback for 1-2 char CJK, literal wildcard chars (%, _), or punctuation queries
+        const escapedQuery = escapeSqlLike(query);
+        const likePat = `%${escapedQuery}%`;
         const clauses = [
-          "(c.title LIKE ? OR c.account_id LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ?))",
+          "(c.title LIKE ? ESCAPE '\\' OR c.account_id LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ? ESCAPE '\\'))",
         ];
         const params: Array<string | number> = [likePat, likePat, likePat];
         if (!includeDeleted) clauses.push("c.is_deleted = 0");
@@ -2030,11 +2188,20 @@ export class ArchiveStorage {
           .prepare(`SELECT COUNT(*) AS cnt FROM conversations c ${where}`)
           .get(...params) as Record<string, unknown>;
         total = Number(cntRow?.cnt || 0);
-        rows = this.db
-          .prepare(
-            `SELECT c.*, '' AS snippet FROM conversations c ${where} ORDER BY c.updated_at DESC, c.id DESC LIMIT ? OFFSET ?`
-          )
-          .all(...params, limit, offset) as Array<Record<string, unknown>>;
+        if (total > 0) {
+          rows = this.db
+            .prepare(
+              `SELECT c.*,
+                      (SELECT m.content_md FROM messages m
+                       WHERE m.conversation_id = c.id AND m.content_md LIKE ? ESCAPE '\\'
+                       ORDER BY m.is_deleted ASC, m.seq ASC LIMIT 1) AS like_match_text
+               FROM conversations c
+               ${where}
+               ORDER BY (CASE WHEN c.title LIKE ? ESCAPE '\\' THEN 0 ELSE 1 END) ASC, c.updated_at DESC, c.id DESC
+               LIMIT ? OFFSET ?`
+            )
+            .all(likePat, ...params, likePat, limit, offset) as Array<Record<string, unknown>>;
+        }
       }
     } else {
       const clauses: string[] = [];
@@ -2055,30 +2222,38 @@ export class ArchiveStorage {
       total = Number(cntRow?.cnt || 0);
       rows = this.db
         .prepare(
-          `SELECT *, '' AS snippet FROM conversations ${where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`
+          `SELECT *, '' AS raw_snippet FROM conversations ${where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`
         )
         .all(...params, limit, offset) as Array<Record<string, unknown>>;
     }
 
-    const items: ConversationSummary[] = rows.map((r) => ({
-      id: Number(r.id),
-      platform: String(r.platform),
-      account_id: String(r.account_id || "default"),
-      external_id: String(r.external_id),
-      title: String(r.title),
-      url: String(r.url || ""),
-      source_type: String(r.source_type || "web"),
-      created_at: String(r.created_at),
-      updated_at: String(r.updated_at),
-      last_seen_at: String(r.last_seen_at || r.updated_at || ""),
-      is_deleted: Number(r.is_deleted || 0) === 1,
-      deleted_at: String(r.deleted_at || ""),
-      message_count: Number(r.message_count || 0),
-      deleted_message_count: Number(r.deleted_message_count || 0),
-      folder_relpath: String(r.folder_relpath),
-      content_hash: String(r.content_hash),
-      snippet: String(r.snippet || ""),
-    }));
+    const items: ConversationSummary[] = rows.map((r) => {
+      let safeSnippet = "";
+      if (typeof r.raw_snippet === "string" && r.raw_snippet) {
+        safeSnippet = renderSafeSnippetHtml(r.raw_snippet);
+      } else if (typeof r.like_match_text === "string" && r.like_match_text && query) {
+        safeSnippet = buildSafeLikeSnippet(r.like_match_text, query);
+      }
+      return {
+        id: Number(r.id),
+        platform: String(r.platform),
+        account_id: String(r.account_id || "default"),
+        external_id: String(r.external_id),
+        title: String(r.title),
+        url: sanitizeExternalUrl(String(r.url || "")),
+        source_type: String(r.source_type || "web"),
+        created_at: String(r.created_at),
+        updated_at: String(r.updated_at),
+        last_seen_at: String(r.last_seen_at || r.updated_at || ""),
+        is_deleted: Number(r.is_deleted || 0) === 1,
+        deleted_at: String(r.deleted_at || ""),
+        message_count: Number(r.message_count || 0),
+        deleted_message_count: Number(r.deleted_message_count || 0),
+        folder_relpath: String(r.folder_relpath),
+        content_hash: String(r.content_hash),
+        snippet: safeSnippet,
+      };
+    });
 
     return { items, total };
   }
@@ -2121,7 +2296,7 @@ export class ArchiveStorage {
       account_id: String(conv.account_id || "default"),
       external_id: String(conv.external_id),
       title: String(conv.title),
-      url: String(conv.url || ""),
+      url: sanitizeExternalUrl(String(conv.url || "")),
       source_type: String(conv.source_type || "web"),
       created_at: String(conv.created_at),
       updated_at: String(conv.updated_at),

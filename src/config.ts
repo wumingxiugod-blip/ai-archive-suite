@@ -25,6 +25,8 @@ export interface AppConfig {
   desktop_poll_interval_sec: number;
   api_token: string;
   require_api_token: boolean;
+  allowed_extension_ids: string[];
+  auto_pin_first_extension: boolean;
   desktop_paths: DesktopPathsConfig;
 }
 
@@ -72,6 +74,8 @@ export function createDefaultConfig(): AppConfig {
     desktop_poll_interval_sec: 30,
     api_token: generateApiToken(),
     require_api_token: true,
+    allowed_extension_ids: [],
+    auto_pin_first_extension: true,
     desktop_paths: getDefaultDesktopPaths(),
   };
 }
@@ -111,6 +115,22 @@ export function loadConfig(configPath: string = DEFAULT_CONFIG_PATH): AppConfig 
       }
       if (typeof raw.require_api_token === "boolean") {
         cfg.require_api_token = raw.require_api_token;
+      } else {
+        needsSave = true;
+      }
+      if (Array.isArray(raw.allowed_extension_ids)) {
+        cfg.allowed_extension_ids = Array.from(
+          new Set(
+            raw.allowed_extension_ids
+              .map((id) => String(id || "").trim().toLowerCase())
+              .filter((id) => /^[a-z0-9_-]{8,64}$/.test(id))
+          )
+        );
+      } else {
+        needsSave = true;
+      }
+      if (typeof raw.auto_pin_first_extension === "boolean") {
+        cfg.auto_pin_first_extension = raw.auto_pin_first_extension;
       } else {
         needsSave = true;
       }

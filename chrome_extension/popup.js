@@ -11,6 +11,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   const btnBatchGoogleAi = document.getElementById("btnBatchGoogleAi");
   const statusMsg = document.getElementById("statusMsg");
   const batchLog = document.getElementById("batchLog");
+  const extIdDisplay = document.getElementById("extIdDisplay");
+  if (extIdDisplay && chrome.runtime && chrome.runtime.id) {
+    extIdDisplay.textContent = chrome.runtime.id;
+  }
 
   let activePlatform = null;
   let resolvedApiBase = "http://127.0.0.1:18765";

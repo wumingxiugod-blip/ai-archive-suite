@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Archive Suite Connector",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "自動即時備份 10 大網頁版 AI 對話（含 Google AI Studio、圖片、程式碼、刪除偵測與全平台精確時間戳）至本機 AI Archive Suite 後台。",
   "permissions": [
     "storage",
@@ -18,9 +18,9 @@
     "https://claude.ai/*",
     "https://gemini.google.com/*",
     "https://aistudio.google.com/*",
-    "https://www.google.com/*",
+    "https://www.google.com/search*",
     "https://grok.com/*",
-    "https://x.com/*",
+    "https://x.com/i/grok*",
     "https://chat.deepseek.com/*",
     "https://chat.qwen.ai/*",
     "https://tongyi.aliyun.com/*",

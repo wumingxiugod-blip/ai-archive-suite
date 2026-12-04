@@ -63,7 +63,7 @@ function Start-ArchiveDaemon {
     $proc.BeginErrorReadLine()
   } catch {
     [System.Windows.Forms.MessageBox]::Show(
-      "無法啟動 AI Archive Suite 後台，請確認已安裝 Node.js 22+ 與執行過 npm install。",
+      "無法啟動 AI Archive Suite 後台，請確認已安裝 Node.js 22.13+ 與執行過 npm install。",
       "AI Archive Suite",
       [System.Windows.Forms.MessageBoxButtons]::OK,
       [System.Windows.Forms.MessageBoxIcon]::Error

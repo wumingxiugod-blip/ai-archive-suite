@@ -16,7 +16,27 @@ import { DesktopWatcherManager } from "./src/watchers.ts";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const APP_VERSION = "2.2.0";
+export const APP_VERSION = "2.3.0";
+export const MIN_NODE_MAJOR = 22;
+export const MIN_NODE_MINOR = 13;
+
+export function checkMinimumNodeVersion(versionStr: string = process.versions.node): {
+  ok: boolean;
+  current: string;
+  required: string;
+} {
+  const clean = String(versionStr || "").replace(/^v/i, "");
+  const parts = clean.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const major = parts[0] || 0;
+  const minor = parts[1] || 0;
+  const ok =
+    major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
+  return {
+    ok,
+    current: clean,
+    required: `${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0`,
+  };
+}
 
 function safeTokenEquals(a: string, b: string): boolean {
   if (!a || !b) return false;
@@ -24,6 +44,63 @@ function safeTokenEquals(a: string, b: string): boolean {
   const bufB = Buffer.from(b, "utf8");
   if (bufA.length !== bufB.length) return false;
   return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function parseExtensionOrigin(
+  origin: string | undefined
+): { scheme: "chrome-extension" | "moz-extension"; id: string } | null {
+  const raw = String(origin || "").trim();
+  const m = /^(chrome-extension|moz-extension):\/\/([a-z0-9_-]{8,64})$/i.exec(raw);
+  if (!m) return null;
+  return {
+    scheme: m[1].toLowerCase() as "chrome-extension" | "moz-extension",
+    id: m[2].toLowerCase(),
+  };
+}
+
+export function isAllowedHostHeader(
+  hostHeader: string | undefined,
+  expectedPort: number
+): boolean {
+  const raw = String(hostHeader || "").trim().toLowerCase();
+  if (!raw) return false;
+  // Match loopback hosts only: 127.0.0.1, localhost, [::1] with optional :port
+  const m = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/.exec(raw);
+  if (!m) return false;
+  const reqPort = m[2] ? Number.parseInt(m[2], 10) : 80;
+  if (!Number.isFinite(reqPort) || reqPort < 1 || reqPort > 65535) return false;
+  if (expectedPort > 0) {
+    return reqPort === expectedPort;
+  }
+  return true;
+}
+
+function sanitizeHttpAttachments(raw: unknown): AttachmentInput[] {
+  if (!Array.isArray(raw)) return [];
+  const safe: AttachmentInput[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    // Never accept local_path or raw_bytes from untrusted HTTP payloads (blocks local file read)
+    const entry: AttachmentInput = {};
+    if (typeof obj.data_url === "string" && obj.data_url.startsWith("data:")) {
+      entry.data_url = obj.data_url;
+    }
+    if (typeof obj.mime === "string") entry.mime = obj.mime.slice(0, 120);
+    if (typeof obj.filename === "string") entry.filename = obj.filename.slice(0, 200);
+    if (typeof obj.alt === "string") entry.alt = obj.alt.slice(0, 500);
+    if (typeof obj.original_url === "string") entry.original_url = obj.original_url.slice(0, 2000);
+    if (typeof obj.relpath === "string" && obj.relpath.startsWith("_assets/") && !obj.relpath.includes("..")) {
+      entry.relpath = obj.relpath;
+    }
+    if (typeof obj.sha256 === "string" && /^[a-f0-9]{64}$/i.test(obj.sha256)) {
+      entry.sha256 = obj.sha256.toLowerCase();
+    }
+    if (entry.data_url || entry.relpath) {
+      safe.push(entry);
+    }
+  }
+  return safe;
 }
 
 export function createArchiveApp(options: {
@@ -39,38 +116,88 @@ export function createArchiveApp(options: {
   const isCloudPreview = host === "0.0.0.0";
 
   const app = express();
+  app.disable("x-powered-by");
+
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: 100 * 1024 * 1024 },
   });
 
-  function isAllowedOrigin(origin: string | undefined): boolean {
+  // 1. Baseline security headers on every response
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+    if (!isCloudPreview) {
+      res.setHeader("X-Frame-Options", "SAMEORIGIN");
+    }
+    next();
+  });
+
+  // 2. Host header validation in local mode to block DNS rebinding attacks
+  if (!isCloudPreview) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const reqHost = req.header("host");
+      if (!isAllowedHostHeader(reqHost, port)) {
+        res.status(403).json({
+          detail: "Forbidden: invalid Host header (DNS rebinding protection).",
+        });
+        return;
+      }
+      next();
+    });
+  }
+
+  function isExtensionAllowed(extId: string): boolean {
+    const allowlist = Array.isArray(config.allowed_extension_ids)
+      ? config.allowed_extension_ids
+      : [];
+    if (allowlist.length === 0) return true;
+    return allowlist.includes(extId);
+  }
+
+  function isAllowedOrigin(origin: string | undefined, req: Request): boolean {
     if (!origin) return true;
-    if (
-      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin) ||
-      origin.startsWith("chrome-extension://") ||
-      origin.startsWith("moz-extension://")
-    ) {
+    if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
       return true;
     }
+    const ext = parseExtensionOrigin(origin);
+    if (ext) {
+      return isExtensionAllowed(ext.id);
+    }
     if (isCloudPreview) {
-      return true;
+      // In cloud preview mode, allow only exact same-host origins (never wildcard *)
+      try {
+        const originHost = new URL(origin).host.toLowerCase();
+        const forwardedHost = String(req.header("x-forwarded-host") || req.header("host") || "")
+          .split(",")[0]
+          .trim()
+          .toLowerCase();
+        if (forwardedHost && originHost === forwardedHost) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
     }
     return false;
   }
 
-  app.use(
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const reqOrigin = req.header("origin");
+    if (reqOrigin && !isAllowedOrigin(reqOrigin, req)) {
+      res.status(403).json({
+        detail: `Forbidden: origin '${reqOrigin}' is not allowed.`,
+      });
+      return;
+    }
     cors({
       origin: (origin, callback) => {
-        if (isAllowedOrigin(origin)) {
-          callback(null, true);
-        } else {
-          callback(new Error(`CORS blocked for origin: ${origin}`));
-        }
+        callback(null, isAllowedOrigin(origin, req));
       },
       allowedHeaders: ["Content-Type", "X-Archive-Token", "Authorization"],
-    })
-  );
+    })(req, res, next);
+  });
 
   app.use(express.json({ limit: "50mb" }));
 
@@ -102,45 +229,85 @@ export function createArchiveApp(options: {
       res.type("html").send("<h1>AI Archive Suite Daemon Running</h1>");
       return;
     }
-    // Inject same-origin API token into Dashboard HTML (unreadable by cross-origin sites)
+    // Inject same-origin API token + per-request CSP nonce into Dashboard HTML
     const rawHtml = fs.readFileSync(webIndexPath, "utf8");
-    const safeToken = config.api_token.replace(/"/g, "");
-    const injected = rawHtml.replace(
-      "</head>",
-      `  <meta name="ai-archive-token" content="${safeToken}" />\n</head>`
-    );
+    const safeToken = config.api_token.replace(/[^a-zA-Z0-9_-]/g, "");
+    const cspNonce = crypto.randomBytes(16).toString("base64");
+    const injected = rawHtml
+      .replace(
+        "</head>",
+        `  <meta name="ai-archive-token" content="${safeToken}" />\n</head>`
+      )
+      .replace("<script>", `<script nonce="${cspNonce}">`);
+
+    const cspDirectives = [
+      "default-src 'self'",
+      `script-src 'nonce-${cspNonce}'`,
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+    ];
+    if (!isCloudPreview) {
+      cspDirectives.push("frame-ancestors 'self'");
+    }
+    res.setHeader("Content-Security-Policy", cspDirectives.join("; "));
     res.setHeader("Cache-Control", "no-store");
     res.type("html").send(injected);
   });
 
+  // Minimal health check (never leaks local filesystem paths without auth)
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
       status: "ok",
       version: APP_VERSION,
       host,
       port,
-      archive_dir: storage.archive_dir,
-      db_path: storage.db_path,
       webp_enabled: storage.convert_images_to_webp,
       auth_required: config.require_api_token,
     });
   });
 
-  // Extension-only bootstrap endpoint: browsers guarantee arbitrary websites cannot spoof chrome-extension:// Origin
+  // Extension-only bootstrap endpoint with allowlist + TOFU first-extension pinning
   app.get("/api/auth/token", (req: Request, res: Response) => {
     const origin = (req.header("origin") || "").trim();
-    const isExtOrigin =
-      origin.startsWith("chrome-extension://") || origin.startsWith("moz-extension://");
-    if (!isExtOrigin) {
+    const ext = parseExtensionOrigin(origin);
+    if (!ext) {
       res.status(403).json({
-        detail: "Token bootstrap is restricted to browser extension origins. Copy token from Dashboard Settings or config.json.",
+        detail:
+          "Token bootstrap is restricted to browser extension origins. Copy token from Dashboard Settings or config.json.",
       });
       return;
     }
+
+    const allowlist = Array.isArray(config.allowed_extension_ids)
+      ? config.allowed_extension_ids
+      : [];
+
+    if (allowlist.length > 0 && !allowlist.includes(ext.id)) {
+      res.status(403).json({
+        detail: `Extension ID '${ext.id}' is not authorized. Add it to allowed_extension_ids in Dashboard Settings or config.json.`,
+      });
+      return;
+    }
+
+    // Trust-On-First-Use: automatically pin the first connecting extension so other installed extensions are blocked
+    if (allowlist.length === 0 && config.auto_pin_first_extension !== false) {
+      config.allowed_extension_ids = [ext.id];
+      try {
+        saveConfig(config, configPath);
+      } catch {
+        // Non-fatal if running in read-only test dir
+      }
+    }
+
     res.setHeader("Cache-Control", "no-store");
     res.json({
       api_token: config.api_token,
       auth_required: config.require_api_token,
+      pinned_extension_id: ext.id,
     });
   });
 
@@ -166,7 +333,7 @@ export function createArchiveApp(options: {
               ? m.timestamp_source
               : undefined,
           platform_msg_id: typeof m.platform_msg_id === "string" ? m.platform_msg_id : undefined,
-          attachments: Array.isArray(m.attachments) ? (m.attachments as AttachmentInput[]) : [],
+          attachments: sanitizeHttpAttachments(m.attachments),
         }));
 
       const result = await storage.upsertConversation({
@@ -221,7 +388,7 @@ export function createArchiveApp(options: {
     res.json(result);
   });
 
-  app.get("/api/conversations", (req: Request, res: Response) => {
+  app.get("/api/conversations", requireApiToken, (req: Request, res: Response) => {
     const platform = typeof req.query.platform === "string" ? req.query.platform : "";
     const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
     const q = typeof req.query.q === "string" ? req.query.q : "";
@@ -244,7 +411,7 @@ export function createArchiveApp(options: {
     res.json({ items, total, limit, offset });
   });
 
-  app.get("/api/conversations/:conv_id", (req: Request, res: Response) => {
+  app.get("/api/conversations/:conv_id", requireApiToken, (req: Request, res: Response) => {
     const convId = Number.parseInt(String(req.params.conv_id), 10);
     if (!Number.isFinite(convId)) {
       res.status(422).json({ detail: "Invalid conversation ID" });
@@ -291,18 +458,27 @@ export function createArchiveApp(options: {
     res.json({ status: "restored", conversation: conv });
   });
 
-  app.get(/^\/api\/assets\/(.+)$/, (req: Request, res: Response) => {
-    const assetPath = decodeURIComponent(req.params[0] || "");
+  app.get(/^\/api\/assets\/(.+)$/, requireApiToken, (req: Request, res: Response) => {
+    let assetPath = "";
+    try {
+      assetPath = decodeURIComponent(req.params[0] || "");
+    } catch {
+      res.status(400).json({ detail: "Malformed asset path" });
+      return;
+    }
     const resolved = storage.resolveAssetFile(assetPath);
     if (!resolved) {
       res.status(404).json({ detail: "Asset not found" });
       return;
     }
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Cache-Control", "private, max-age=3600");
     res.setHeader("Content-Type", resolved.mime);
     res.sendFile(resolved.filePath);
   });
 
-  app.get("/api/stats", (_req: Request, res: Response) => {
+  app.get("/api/stats", requireApiToken, (_req: Request, res: Response) => {
     const stats = storage.getStats();
     res.json({
       ...stats,
@@ -316,6 +492,8 @@ export function createArchiveApp(options: {
         desktop_watch_enabled: config.desktop_watch_enabled,
         desktop_poll_interval_sec: config.desktop_poll_interval_sec,
         require_api_token: config.require_api_token,
+        allowed_extension_ids: config.allowed_extension_ids || [],
+        auto_pin_first_extension: config.auto_pin_first_extension !== false,
         desktop_paths: config.desktop_paths,
       },
     });
@@ -354,6 +532,18 @@ export function createArchiveApp(options: {
       }
       config.desktop_poll_interval_sec = sec;
     }
+    if (Array.isArray(body.allowed_extension_ids)) {
+      config.allowed_extension_ids = Array.from(
+        new Set(
+          body.allowed_extension_ids
+            .map((id) => String(id || "").trim().toLowerCase())
+            .filter((id) => /^[a-z0-9_-]{8,64}$/.test(id))
+        )
+      );
+    }
+    if (typeof body.auto_pin_first_extension === "boolean") {
+      config.auto_pin_first_extension = body.auto_pin_first_extension;
+    }
     if (body.desktop_paths && typeof body.desktop_paths === "object") {
       const dp = body.desktop_paths as Record<string, unknown>;
       if (typeof dp.cursor === "string") config.desktop_paths.cursor = dp.cursor;
@@ -379,6 +569,8 @@ export function createArchiveApp(options: {
         desktop_watch_enabled: config.desktop_watch_enabled,
         desktop_poll_interval_sec: config.desktop_poll_interval_sec,
         require_api_token: config.require_api_token,
+        allowed_extension_ids: config.allowed_extension_ids || [],
+        auto_pin_first_extension: config.auto_pin_first_extension !== false,
         desktop_paths: config.desktop_paths,
       },
     });
@@ -421,7 +613,7 @@ export function createArchiveApp(options: {
     }
   });
 
-  app.get("/api/export/corpus", (req: Request, res: Response) => {
+  app.get("/api/export/corpus", requireApiToken, (req: Request, res: Response) => {
     const mode = req.query.mode === "self_only" ? "self_only" : "all";
     const platform = typeof req.query.platform === "string" ? req.query.platform : "";
     const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
@@ -438,7 +630,7 @@ export function createArchiveApp(options: {
     res.send(exported.content);
   });
 
-  app.get("/api/events", (req: Request, res: Response) => {
+  app.get("/api/events", requireApiToken, (req: Request, res: Response) => {
     const rawConvId = req.query.conversation_id
       ? Number.parseInt(String(req.query.conversation_id), 10)
       : NaN;
@@ -459,7 +651,7 @@ export function createArchiveApp(options: {
     res.json(result);
   });
 
-  app.get("/api/export/events", (req: Request, res: Response) => {
+  app.get("/api/export/events", requireApiToken, (req: Request, res: Response) => {
     const rawConvId = req.query.conversation_id
       ? Number.parseInt(String(req.query.conversation_id), 10)
       : NaN;
@@ -487,9 +679,23 @@ const isDirectEntry =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
 
 if (isDirectEntry) {
+  const nodeCheck = checkMinimumNodeVersion();
+  if (!nodeCheck.ok) {
+    console.error(
+      `[ERROR] AI Archive Suite requires Node.js >= ${nodeCheck.required} (unflagged node:sqlite). Current version: v${nodeCheck.current}.`
+    );
+    process.exit(1);
+  }
+
   const config = loadConfig(DEFAULT_CONFIG_PATH);
   const HOST = process.env.HOST || config.host || "127.0.0.1";
   const PORT = Number(process.env.PORT || config.port || 18765);
+
+  if (HOST === "0.0.0.0") {
+    console.warn(
+      "[WARN] Running in 0.0.0.0 preview/dev mode. Do NOT use `npm run dev` with real private archive data on untrusted networks; use `npm start` (127.0.0.1:18765) for local archiving."
+    );
+  }
 
   const storage = new ArchiveStorage({
     archive_dir: config.archive_dir,

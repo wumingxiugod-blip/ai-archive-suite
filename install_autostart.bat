@@ -8,6 +8,13 @@ set TARGET_VBS=%~dp0start_tray.vbs
 if /I "%~1"=="--uninstall" goto :uninstall
 if /I "%~1"=="--headless" set TARGET_VBS=%~dp0start_background.vbs
 
+if not exist "%TARGET_VBS%" (
+  echo [ERROR] 找不到啟動腳本：%TARGET_VBS%
+  echo 請確認已完整下載專案檔案（含 start_tray.vbs 與 start_background.vbs）。
+  pause
+  exit /b 1
+)
+
 echo ====================================================================
 echo   AI Archive Suite — 登錄 Windows 開機自啟 + 系統匣常駐 (Task Scheduler)
 echo ====================================================================

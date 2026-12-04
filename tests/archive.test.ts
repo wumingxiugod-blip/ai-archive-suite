@@ -4,12 +4,13 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import sharp from "sharp";
-import { createArchiveApp } from "../server.ts";
+import { checkMinimumNodeVersion, createArchiveApp, isAllowedHostHeader } from "../server.ts";
 import { createDefaultConfig, loadConfig, PROJECT_ROOT, saveConfig } from "../src/config.ts";
 import { importArchiveBytes } from "../src/importers.ts";
-import { ArchiveStorage } from "../src/storage.ts";
+import { ArchiveStorage, sanitizeExternalUrl } from "../src/storage.ts";
 import { DesktopWatcherManager } from "../src/watchers.ts";
 
 const require = createRequire(import.meta.url);
@@ -1040,5 +1041,249 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       gaiIds[1],
       registry.resolveStableGoogleAiId("https://www.google.com/search?udm=50&q=Quantum+Computing&ved=99999", null, null)
     );
+  });
+
+  it("v2.3 Security (Stored XSS + URL sanitization + CJK trigram & escaped LIKE search)", async () => {
+    const dir = makeTempDir("ai-archive-v23-xss-cjk-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
+
+    // 1) Ingest malicious HTML/XSS payload + javascript: URL + sentinel forgery attempt
+    const xssRes = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-xss-1",
+      title: "XSS Payload <script>alert(1)</script>",
+      url: "javascript:alert(document.cookie)",
+      source_type: "web",
+      messages: [
+        {
+          role: "assistant",
+          content: 'Dangerous output: <img src=x onerror="fetch(/api/stats)"> and \uE000<svg onload=alert(1)>\uE001 keyword_xss_probe',
+        },
+      ],
+    });
+    const xssConv = storage.getConversation(xssRes.conversation_id!)!;
+    assert.equal(xssConv.url, "", "javascript: URL must be stripped");
+    assert.equal(sanitizeExternalUrl("data:text/html,<script>alert(1)</script>"), "");
+    assert.equal(sanitizeExternalUrl("https://chatgpt.com/c/abc"), "https://chatgpt.com/c/abc");
+
+    // Search via FTS5 -> snippet MUST escape <img ...> and <svg ...>, allowing ONLY <mark> tags
+    const xssSearch = storage.listConversations({ query: "onerror" });
+    assert.equal(xssSearch.total, 1);
+    const snippet = xssSearch.items[0].snippet;
+    assert.ok(snippet.includes("<mark>onerror</mark>"), "Matched term should be highlighted with <mark>");
+    assert.ok(snippet.includes("&lt;img"), "HTML tags in message content MUST be escaped");
+    assert.equal(/<(?!\/?mark\b)[^>]+>/i.test(snippet), false, "No HTML tags other than <mark> may appear in snippet");
+
+    // 2) CJK trigram FTS5 (>= 3 chars) returns highlighted snippet; 1-2 char CJK & % / _ LIKE escaping
+    await storage.upsertConversation({
+      platform: "claude",
+      external_id: "conv-cjk-1",
+      title: "本機資料庫封存設計",
+      url: "https://claude.ai/chat/cjk-1",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "這套系統使用本機資料庫儲存所有備份，折扣 50% 與欄位 user_id 測試。" },
+      ],
+    });
+    await storage.upsertConversation({
+      platform: "claude",
+      external_id: "conv-cjk-2",
+      title: "普通數字對話",
+      url: "https://claude.ai/chat/cjk-2",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "這裡只有數字 500 與 userXid，沒有百分號或底線。" },
+      ],
+    });
+
+    // 3-char CJK hits trigram FTS5 with highlighted snippet
+    const cjk3 = storage.listConversations({ query: "資料庫" });
+    assert.equal(cjk3.total, 1);
+    assert.ok(cjk3.items[0].snippet.includes("<mark>資料庫</mark>"));
+
+    // 2-char CJK hits escaped LIKE fallback and still builds highlighted snippet
+    const cjk2 = storage.listConversations({ query: "備份" });
+    assert.equal(cjk2.total, 1);
+    assert.ok(cjk2.items[0].snippet.includes("<mark>備份</mark>"));
+
+    // Literal '%' and '_' must NOT act as SQL LIKE wildcards
+    const pctSearch = storage.listConversations({ query: "50%" });
+    assert.equal(pctSearch.total, 1, "50% must match ONLY literal 50%, not 500");
+    assert.equal(pctSearch.items[0].external_id, "conv-cjk-1");
+    assert.ok(pctSearch.items[0].snippet.includes("<mark>50%</mark>"));
+
+    const underSearch = storage.listConversations({ query: "user_id" });
+    assert.equal(underSearch.total, 1, "user_id must match ONLY literal user_id, not userXid");
+    assert.equal(underSearch.items[0].external_id, "conv-cjk-1");
+
+    storage.close();
+  });
+
+  it("v2.3 Security (Host DNS rebinding + Full Read Auth + CSP Nonce + Extension ID Pinning + Attachment Guard + Packaging)", async () => {
+    // 1) Host header validator unit checks
+    assert.equal(isAllowedHostHeader("127.0.0.1:18765", 18765), true);
+    assert.equal(isAllowedHostHeader("localhost:18765", 18765), true);
+    assert.equal(isAllowedHostHeader("[::1]:18765", 18765), true);
+    assert.equal(isAllowedHostHeader("127.0.0.1:9999", 18765), false);
+    assert.equal(isAllowedHostHeader("evil.attacker.com:18765", 18765), false);
+    assert.equal(isAllowedHostHeader("127.0.0.1.evil.com:18765", 18765), false);
+
+    // 2) Node version check (>= 22.13.0)
+    assert.equal(checkMinimumNodeVersion("22.12.9").ok, false);
+    assert.equal(checkMinimumNodeVersion("22.13.0").ok, true);
+    assert.equal(checkMinimumNodeVersion("23.0.0").ok, true);
+
+    // 3) Live server checks
+    const rootDir = makeTempDir("ai-archive-v23-sec-");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = path.join(rootDir, "archive");
+    cfg.require_api_token = true;
+    cfg.desktop_watch_enabled = false;
+    cfg.allowed_extension_ids = [];
+    cfg.auto_pin_first_extension = true;
+    const cfgPath = path.join(rootDir, "config.json");
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: cfg.archive_dir });
+    const assetMeta = await storage.storeAssetBytes(Buffer.from("<svg><script>alert(1)</script></svg>"), "image/svg+xml", "bad.svg", "bad");
+    assert.ok(assetMeta);
+
+    const watcherMgr = new DesktopWatcherManager(cfg, storage);
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      watcherMgr,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // A) DNS rebinding Host header rejected with 403
+      const rebindStatus = await new Promise<number>((resolve, reject) => {
+        const req = http.request(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/health",
+            method: "GET",
+            headers: { Host: `evil.rebind.test:${port}` },
+          },
+          (res) => {
+            res.resume();
+            resolve(res.statusCode || 0);
+          }
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      assert.equal(rebindStatus, 403, "Non-loopback Host header must be rejected with 403");
+
+      // B) /api/health does NOT leak local archive_dir / db_path
+      const healthRes = await fetch(`${base}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = (await healthRes.json()) as Record<string, unknown>;
+      assert.equal("archive_dir" in healthJson, false);
+      assert.equal("db_path" in healthJson, false);
+
+      // C) ALL read endpoints require X-Archive-Token (401 without token)
+      for (const ep of [
+        "/api/conversations",
+        "/api/stats",
+        "/api/events",
+        "/api/export/corpus",
+        "/api/export/events",
+        `/api/assets/${assetMeta!.relpath}`,
+      ]) {
+        const r = await fetch(`${base}${ep}`);
+        assert.equal(r.status, 401, `Unauthenticated GET ${ep} must return 401`);
+      }
+
+      // D) Authenticated /api/assets/* returns sandbox CSP + nosniff
+      const assetRes = await fetch(`${base}/api/assets/${assetMeta!.relpath}`, {
+        headers: { "X-Archive-Token": cfg.api_token },
+      });
+      assert.equal(assetRes.status, 200);
+      assert.ok((assetRes.headers.get("content-security-policy") || "").includes("sandbox"));
+      assert.equal(assetRes.headers.get("x-content-type-options"), "nosniff");
+
+      // E) Dashboard HTML emits strict nonce CSP and zero inline onclick handlers
+      const htmlRes = await fetch(`${base}/`);
+      const csp = htmlRes.headers.get("content-security-policy") || "";
+      const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+      assert.ok(nonceMatch, "Dashboard must emit strict script-src nonce CSP");
+      assert.equal(csp.includes("unsafe-inline'"), true); // style-src only
+      assert.equal(/script-src[^;]*unsafe-inline/.test(csp), false, "script-src must NOT allow unsafe-inline");
+      const htmlText = await htmlRes.text();
+      assert.ok(htmlText.includes(`<script nonce="${nonceMatch![1]}">`));
+      assert.equal(htmlText.includes('onclick="'), false, "No inline onclick attributes allowed under strict CSP");
+
+      // F) Extension ID TOFU auto-pinning: first extension succeeds & gets pinned; second extension blocked with 403
+      const ext1 = await fetch(`${base}/api/auth/token`, {
+        headers: { Origin: "chrome-extension://firstext11111111" },
+      });
+      assert.equal(ext1.status, 200);
+      const ext1Json = (await ext1.json()) as { api_token: string; pinned_extension_id: string };
+      assert.equal(ext1Json.api_token, cfg.api_token);
+      assert.equal(ext1Json.pinned_extension_id, "firstext11111111");
+
+      const ext2 = await fetch(`${base}/api/auth/token`, {
+        headers: { Origin: "chrome-extension://otherext22222222" },
+      });
+      assert.equal(ext2.status, 403, "Second unauthorized extension must be blocked after TOFU pinning");
+
+      // G) HTTP /api/ingest MUST strip local_path from attachments (blocks arbitrary local file read)
+      const secretFile = path.join(rootDir, "local-secret.txt");
+      fs.writeFileSync(secretFile, "TOP_SECRET_LOCAL_CONTENT", "utf8");
+      const ingestLocalPath = await fetch(`${base}/api/ingest`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Archive-Token": cfg.api_token,
+        },
+        body: JSON.stringify({
+          platform: "chatgpt",
+          external_id: "conv-localpath-attempt",
+          title: "Local Path Probe",
+          messages: [
+            {
+              role: "user",
+              content: "Attempt local_path read",
+              attachments: [{ local_path: secretFile, filename: "stolen.txt" }],
+            },
+          ],
+        }),
+      });
+      assert.equal(ingestLocalPath.status, 200);
+      const ingested = (await ingestLocalPath.json()) as { conversation_id: number };
+      const savedConv = storage.getConversation(ingested.conversation_id)!;
+      assert.equal(savedConv.messages[0].attachments.length, 0, "local_path attachment must be stripped on HTTP ingest");
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+
+    // 4) Packaging & scripts hygiene checks
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "start_background.vbs")), true);
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, ".env.example")), false);
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
+    assert.equal(pkg.engines?.node, ">=22.13.0");
+    assert.equal("@types/node" in (pkg.dependencies || {}), false);
+    assert.equal("typescript" in (pkg.dependencies || {}), false);
+    assert.equal("@types/node" in (pkg.devDependencies || {}), true);
+    assert.equal("typescript" in (pkg.devDependencies || {}), true);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(PROJECT_ROOT, "chrome_extension", "manifest.json"), "utf8")
+    );
+    assert.equal(manifest.host_permissions.includes("https://www.google.com/*"), false);
+    assert.equal(manifest.host_permissions.includes("https://x.com/*"), false);
+    assert.equal(manifest.host_permissions.includes("https://www.google.com/search*"), true);
+    assert.equal(manifest.host_permissions.includes("https://x.com/i/grok*"), true);
   });
 });
