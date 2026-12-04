@@ -94,7 +94,7 @@
       font-size: 13px;
     }
     .search-box input { flex: 1; }
-    .chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 84px; overflow-y: auto; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 140px; overflow-y: auto; padding-bottom: 2px; }
     .chip {
       font-size: 11px; padding: 3px 8px; border-radius: 999px;
       background: var(--panel); border: 1px solid var(--border); color: var(--muted);
@@ -359,6 +359,13 @@
         <label>桌面端背景掃描間隔（秒）</label>
         <input type="number" id="setPollSec" min="10" max="600" value="30" style="width:80px;" />
       </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="setApiTokenDisplay">本機 API Token（供擴充或腳本驗證）</label>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <input type="text" id="setApiTokenDisplay" readonly style="flex:1;width:auto;min-width:0;font-family:monospace;font-size:12px;" />
+          <button type="button" id="btnCopyApiToken" style="padding:6px 12px;white-space:nowrap;flex-shrink:0;">複製</button>
+        </div>
+      </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
         <button onclick="closeModals()">取消</button>
         <button class="primary" id="btnSaveSettings">儲存設定</button>
@@ -395,8 +402,9 @@
   <div class="modal-backdrop" id="eventsModal">
     <div class="modal events-modal">
       <h3>傳送與刪除時間軸紀錄 (Audit Log)</h3>
-      <p style="font-size:12px;color:var(--muted);margin-top:0;">
-        自動記錄每則訊息的首次偵測／傳送時間，以及訊息修改、訊息刪除與對話軟刪除／還原的精準時間點。
+      <p style="font-size:12px;color:var(--muted);margin-top:0;line-height:1.5;">
+        自動記錄每則訊息的傳送／首次偵測時間，以及修改、刪除與對話軟刪除／還原紀錄。<br/>
+        <strong>時間誠實說明：</strong><code>deleted_at</code> 為偵測到消失的時間點（實際刪除發生於「最後看到 ～ 偵測消失」區間內）；標記「自動紀錄」者代表首次側錄時間，可透過官方匯入或平台 API 時間補齊。
       </p>
       <div class="search-row" style="align-items:center;">
         <select id="eventsTypeFilter" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
@@ -427,12 +435,18 @@
   <script>
     const PLATFORMS = [
       ["", "全部"], ["chatgpt", "ChatGPT"], ["claude", "Claude"], ["gemini", "Gemini"],
-      ["google_ai", "Google AI"], ["grok", "Grok"], ["deepseek", "DeepSeek"],
+      ["google_ai", "Google AI"], ["aistudio", "AI Studio"], ["grok", "Grok"], ["deepseek", "DeepSeek"],
       ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
       ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"],
       ["instagram", "IG"], ["messenger", "Messenger"], ["facebook", "FB"],
       ["discord", "Discord"], ["line", "LINE"], ["youtube", "YouTube"], ["chrome", "Chrome"]
     ];
+    const API_TOKEN = (document.querySelector('meta[name="ai-archive-token"]') || {}).content || "";
+    function authHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      if (API_TOKEN) h["X-Archive-Token"] = API_TOKEN;
+      return h;
+    }
     let currentPlatform = "";
     let currentAccount = "";
     let currentQuery = "";
@@ -638,9 +652,12 @@
         conv.deleted_messages.forEach(dm => {
           const card = document.createElement("div");
           card.className = "msg deleted";
+          const seenWindow = dm.last_seen_at
+            ? `最後看到 ${fmtTs(dm.last_seen_at)} ～ 偵測刪除 ${fmtTs(dm.deleted_at)}`
+            : `偵測刪除於 ${fmtTs(dm.deleted_at)}`;
           card.innerHTML = `
             <div class="msg-role">
-              <span>${escapeHtml(dm.speaker || dm.role)} <span class="del-pill">刪除於 ${escapeHtml(fmtTs(dm.deleted_at))}</span></span>
+              <span>${escapeHtml(dm.speaker || dm.role)} <span class="del-pill">${escapeHtml(seenWindow)}</span></span>
               <span>原傳送：${escapeHtml(fmtTs(dm.created_at || dm.first_seen_at))}</span>
             </div>
             <div class="msg-body">${renderMarkdown(dm.content_md)}</div>
@@ -671,12 +688,17 @@
         const row = document.createElement("div");
         row.className = "event-row";
         let detailHtml = "";
+        const intervalNote = (ev.last_seen_at && (ev.event_type === "message_deleted" || ev.event_type === "conversation_deleted"))
+          ? `<div style="color:#fca5a5;margin-top:3px;font-size:11px;">消失區間：最後看到 ${escapeHtml(fmtTs(ev.last_seen_at))} ～ 偵測消失 ${escapeHtml(fmtTs(ev.occurred_at))}</div>`
+          : "";
         if (ev.event_type === "message_edited") {
           detailHtml = `<div class="event-diff">原內容：${escapeHtml((ev.previous_content || "").slice(0, 200))}\n新內容：${escapeHtml((ev.new_content || "").slice(0, 200))}</div>`;
         } else if (ev.event_type === "message_deleted" && ev.previous_content) {
-          detailHtml = `<div class="event-diff">被刪除內容：${escapeHtml(ev.previous_content.slice(0, 260))}</div>`;
+          detailHtml = `${intervalNote}<div class="event-diff">被刪除內容：${escapeHtml(ev.previous_content.slice(0, 260))}</div>`;
         } else if (ev.content_preview) {
-          detailHtml = `<div style="color:var(--muted);margin-top:4px;">${escapeHtml(ev.content_preview)}</div>`;
+          detailHtml = `${intervalNote}<div style="color:var(--muted);margin-top:4px;">${escapeHtml(ev.content_preview)}</div>`;
+        } else {
+          detailHtml = intervalNote;
         }
         row.innerHTML = `
           <div class="event-head">
@@ -735,7 +757,10 @@
     };
     document.getElementById("btnDeleteConv").onclick = async () => {
       if (!currentConv) return;
-      const res = await fetch(`/api/conversations/${currentConv.id}`, { method: "DELETE" });
+      const res = await fetch(`/api/conversations/${currentConv.id}`, {
+        method: "DELETE",
+        headers: authHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         currentConv = data.conversation;
@@ -746,7 +771,10 @@
     };
     document.getElementById("btnRestoreConv").onclick = async () => {
       if (!currentConv) return;
-      const res = await fetch(`/api/conversations/${currentConv.id}/restore`, { method: "POST" });
+      const res = await fetch(`/api/conversations/${currentConv.id}/restore`, {
+        method: "POST",
+        headers: authHeaders()
+      });
       if (res.ok) {
         const data = await res.json();
         currentConv = data.conversation;
@@ -759,7 +787,7 @@
     document.getElementById("btnRefresh").onclick = () => { loadStats(); loadConversations(); showToast("已更新清單"); };
     document.getElementById("btnScanDesktop").onclick = async () => {
       showToast("正在掃描桌面端 AI...");
-      const res = await fetch("/api/desktop/scan", { method: "POST" });
+      const res = await fetch("/api/desktop/scan", { method: "POST", headers: authHeaders() });
       await res.json();
       loadStats();
       loadConversations();
@@ -795,7 +823,15 @@
       closeModals();
       showToast("已開始下載語料 JSONL！");
     };
-    document.getElementById("btnOpenSettings").onclick = () => document.getElementById("settingsModal").classList.add("open");
+    document.getElementById("btnOpenSettings").onclick = () => {
+      const tokenEl = document.getElementById("setApiTokenDisplay");
+      if (tokenEl) tokenEl.value = API_TOKEN || "(未啟用)";
+      document.getElementById("settingsModal").classList.add("open");
+    };
+    document.getElementById("btnCopyApiToken").onclick = () => {
+      if (!API_TOKEN) return;
+      navigator.clipboard.writeText(API_TOKEN).then(() => showToast("已複製本機 API Token"));
+    };
 
     document.getElementById("btnDoImport").onclick = async () => {
       const fileInput = document.getElementById("importFile");
@@ -815,7 +851,11 @@
       box.textContent = "正在解析與匯入，請稍候...";
 
       try {
-        const res = await fetch("/api/import", { method: "POST", body: fd });
+        const res = await fetch("/api/import", {
+          method: "POST",
+          headers: authHeaders(),
+          body: fd
+        });
         const data = await res.json();
         if (!res.ok) {
           box.className = "import-result err";
@@ -843,7 +883,7 @@
       };
       const res = await fetch("/api/settings", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload)
       });
       if (res.ok) {

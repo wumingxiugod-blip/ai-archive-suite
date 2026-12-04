@@ -1,32 +1,80 @@
 /**
  * Content script core:
- * - Auto-detects active AI platform & account_id
- * - Localizes accessible image/file attachments; for inaccessible file uploads, preserves filename/type
- *   and explicitly notes content was not retrieved (never reads local paths or credentials)
- * - Enumerates Google AI Mode sidebar threads using href, aria-label, title, img[alt], and text
- *   so file-upload-only threads with short/empty titles are never silently skipped
- * - Returns detailed per-thread batch sync results (succeeded / skipped / failed with reasons)
+ * - Auto-detects active AI platform & account_id (10 platforms incl. Google AI Studio)
+ * - Streaming-in-progress guard (waits until AI finishes streaming so partial answers never trigger false deletes)
+ * - Virtual-scroll partial snapshot guard (marks scrolled-down DOM views as is_partial_snapshot)
+ * - Listens to MAIN-world network_interceptor for exact server timestamps (timestamp_source: "source")
+ * - Persists messageFirstSeenMap in chrome.storage.local (LRU up to 2000 keys) keyed by platform_msg_id
+ * - Periodically reconciles visible sidebar conversation IDs to auto-detect platform-level deleted chats
+ * - Preserves full Google AI Mode sidebar batch backup & file-upload card handling
  */
 (function (root) {
   "use strict";
 
   const DEBOUNCE_MS = 3500;
+  const STREAMING_RETRY_MS = 2500;
+  const FIRST_SEEN_STORAGE_KEY = "messageFirstSeenCache";
+  const MAX_FIRST_SEEN_KEYS = 2000;
+  const SIDEBAR_RECONCILE_INTERVAL_MS = 45000;
+
   let debounceTimer = null;
   let lastUrl = typeof location !== "undefined" ? location.href : "";
   let lastSignature = "";
   let autoSyncEnabled = true;
   let accountOverrides = {};
   let batchRunning = false;
+  let lastReconcileAt = 0;
+
   const messageFirstSeenMap = new Map();
+  const networkTimestampMap = new Map();
+  let firstSeenSaveTimer = null;
+
+  function persistFirstSeenCache() {
+    if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
+    clearTimeout(firstSeenSaveTimer);
+    firstSeenSaveTimer = setTimeout(() => {
+      try {
+        while (messageFirstSeenMap.size > MAX_FIRST_SEEN_KEYS) {
+          const oldestKey = messageFirstSeenMap.keys().next().value;
+          messageFirstSeenMap.delete(oldestKey);
+        }
+        chrome.storage.local.set({
+          [FIRST_SEEN_STORAGE_KEY]: Object.fromEntries(messageFirstSeenMap.entries())
+        });
+      } catch (_) {}
+    }, 1000);
+  }
 
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
-    chrome.storage.local.get({ autoSync: true, accountOverrides: {} }, (res) => {
-      autoSyncEnabled = res.autoSync !== false;
-      accountOverrides = res.accountOverrides || {};
-    });
+    chrome.storage.local.get(
+      { autoSync: true, accountOverrides: {}, [FIRST_SEEN_STORAGE_KEY]: {} },
+      (res) => {
+        autoSyncEnabled = res.autoSync !== false;
+        accountOverrides = res.accountOverrides || {};
+        const cached = res[FIRST_SEEN_STORAGE_KEY] || {};
+        for (const [k, v] of Object.entries(cached)) {
+          if (typeof v === "string" && v) messageFirstSeenMap.set(k, v);
+        }
+      }
+    );
     chrome.storage.onChanged.addListener((changes) => {
       if (changes.autoSync) autoSyncEnabled = changes.autoSync.newValue !== false;
       if (changes.accountOverrides) accountOverrides = changes.accountOverrides.newValue || {};
+    });
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("message", (event) => {
+      if (event.source !== window || !event.data) return;
+      if (event.data.source !== "ai-archive-net" || event.data.type !== "AI_ARCHIVE_NET_TIMESTAMPS") {
+        return;
+      }
+      const entries = Array.isArray(event.data.entries) ? event.data.entries : [];
+      for (const item of entries) {
+        if (item && item.id && item.created_at) {
+          networkTimestampMap.set(String(item.id), String(item.created_at));
+        }
+      }
     });
   }
 
@@ -38,6 +86,26 @@
       return adapter.getAccountId(location.href) || "default";
     }
     return "default";
+  }
+
+  function detectPartialScrollView() {
+    if (typeof document === "undefined") return false;
+    try {
+      const main = document.querySelector("main") || document.querySelector("[role='main']");
+      if (main) {
+        // Check main or its scrollable child containers
+        const candidates = [main, ...Array.from(main.querySelectorAll("div")).slice(0, 30)];
+        for (const el of candidates) {
+          if (el.scrollHeight > el.clientHeight + 400 && el.scrollTop > 200) {
+            return true;
+          }
+        }
+      }
+      if (typeof window !== "undefined" && window.scrollY > 300) {
+        return true;
+      }
+    } catch (_) {}
+    return false;
   }
 
   function showSavedToast(text, bgColor = "#15803d") {
@@ -103,13 +171,6 @@
     }
   }
 
-  /**
-   * Finalize attachments for each message:
-   * - Fetch accessible images/files into data_url.
-   * - For file uploads whose raw content cannot be safely fetched from the page,
-   *   append a structured Markdown attachment note (filename + file_type + explicit "內容未取得" notice)
-   *   so attachment-only messages are ALWAYS saved and searchable.
-   */
   async function finalizeMessageAttachments(messages, fetcher = localizeSafeUrl) {
     for (const msg of messages) {
       const atts = Array.isArray(msg.attachments) ? msg.attachments : [];
@@ -118,58 +179,43 @@
       const noteLines = [];
       for (const att of atts) {
         const targetUrl = att.original_url || att.preview_url || "";
-        if (!att.data_url && targetUrl) {
+        if (targetUrl) {
           const dataUrl = await fetcher(targetUrl);
           if (dataUrl) {
             att.data_url = dataUrl;
-            att.original_url = targetUrl;
+            continue;
           }
         }
-
-        if (att.kind === "file") {
+        if (att.kind === "file" || att.filename) {
           const fname = att.filename || att.alt || "uploaded_file";
-          const ftype = att.file_type || "FILE";
-          if (att.data_url && att.original_url && !att.preview_url) {
-            noteLines.push(`📎 附件：\`${fname}\` (${ftype})`);
-          } else if (att.data_url && att.preview_url) {
-            noteLines.push(`📎 附件：\`${fname}\` (${ftype})（已保存預覽圖；原始檔案內容未取得）`);
-          } else {
-            noteLines.push(`📎 附件：\`${fname}\` (${ftype}) — [內容未取得：瀏覽器頁面未提供可安全存取的原始檔案]`);
-          }
-        } else if (att.kind === "image" && !att.data_url) {
-          const iname = att.filename || att.alt || "uploaded_image";
-          if (!msg.content || !msg.content.includes(iname)) {
-            noteLines.push(`🖼️ 圖片附件：\`${iname}\` — [內容未取得：瀏覽器頁面未提供可安全存取的圖片資料]`);
-          }
+          const ftype = att.file_type ? ` (${att.file_type})` : "";
+          noteLines.push(`> 📎 上傳附件：**${fname}**${ftype}（原檔內容未從網頁端取得，僅保留附件資訊）`);
         }
       }
 
       if (noteLines.length) {
-        const block = noteLines.join("\n");
-        msg.content = msg.content ? `${msg.content}\n\n${block}` : block;
+        const existing = (msg.content || "").trim();
+        const additions = noteLines.filter(line => !existing.includes(line));
+        if (additions.length) {
+          msg.content = existing ? `${existing}\n\n${additions.join("\n")}` : additions.join("\n");
+        }
       }
     }
     return messages;
   }
 
-  /**
-   * Enumerate Google AI Mode sidebar conversation items without relying solely on visible text.
-   * Inspects href, aria-label, title, data attributes, and child img[alt] so file-upload-only
-   * threads with short or empty titles are still discovered.
-   */
   function collectGoogleAiSidebarThreads(doc = document) {
-    const SKIP_LABELS = /^(新增對話串|搜尋討論串|設定|New chat|Search threads|Settings|AI 模式|AI Mode|Google)$/i;
-    const sidebar = doc.querySelector("nav, [role='navigation'], aside") || doc.body;
     const rawEls = Array.from(
-      sidebar.querySelectorAll("a[href*='udm=50'], a[href*='/search'], [role='listitem'], [role='option'], [data-thread-id], button")
+      doc.querySelectorAll(
+        "nav a, aside a, [role='navigation'] a, [role='navigation'] [role='listitem'], [role='navigation'] button, nav button, aside button, [data-thread-id], [data-conversation-id]"
+      )
     );
-
+    const SKIP_LABELS = /^(新對話|New chat|開始新對話|隱藏|展開|設定|Settings|搜尋|Search|登入|Sign in|刪除|Delete|更多|More|關閉|Close|返回|Back|歷史紀錄|History)$/i;
     const seenKeys = new Set();
     const items = [];
 
     for (let idx = 0; idx < rawEls.length; idx++) {
       const el = rawEls[idx];
-      // When running in a real browser with layout, restrict to left sidebar region
       if (typeof el.getBoundingClientRect === "function") {
         const rect = el.getBoundingClientRect();
         if ((rect.width > 0 || rect.height > 0) && (rect.width < 40 || rect.height < 16 || rect.left > 440)) {
@@ -191,7 +237,6 @@
       if (!rawLabel) continue;
       if (SKIP_LABELS.test(rawLabel) || SKIP_LABELS.test(visibleText)) continue;
       if (!isThreadLink && !hasAttachmentThumb && !aria && visibleText.length > 140) continue;
-      // If it's a generic button without thread link, aria-label, or thumbnail, require at least 2 chars
       if (!isThreadLink && !hasAttachmentThumb && !aria && visibleText.length < 2) continue;
 
       const dedupKey = threadId || href || (aria ? `aria:${aria}` : `txt:${visibleText}:${idx}`);
@@ -209,9 +254,44 @@
     return items;
   }
 
+  async function maybeReconcileSidebar(adapter, accountId) {
+    if (!adapter || typeof adapter.extractSidebarConversationIds !== "function") return;
+    const nowMs = Date.now();
+    if (nowMs - lastReconcileAt < SIDEBAR_RECONCILE_INTERVAL_MS) return;
+
+    const visibleIds = adapter.extractSidebarConversationIds();
+    // Require at least 2 visible links so a collapsed/unloaded sidebar never triggers reconciliation
+    if (!Array.isArray(visibleIds) || visibleIds.length < 2) return;
+
+    lastReconcileAt = nowMs;
+    try {
+      await chrome.runtime.sendMessage({
+        type: "RECONCILE_SIDEBAR",
+        payload: {
+          platform: adapter.platform,
+          account_id: accountId,
+          visible_external_ids: visibleIds,
+          threshold: 2
+        }
+      });
+    } catch (_) {}
+  }
+
   async function captureAndSend(force = false, explicitAccountId = "") {
     const adapter = window.AIArchiveAdapters && window.AIArchiveAdapters.getAdapterForUrl(location.href);
     if (!adapter) return { ok: false, reason: "unsupported_page" };
+
+    const streaming = Boolean(
+      window.AIArchiveAdapters &&
+        typeof window.AIArchiveAdapters.isPageStreaming === "function" &&
+        window.AIArchiveAdapters.isPageStreaming(document)
+    );
+    if (streaming && !force) {
+      // Wait for AI streaming to finish before sending snapshot (prevents half-answer false deletes)
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => captureAndSend(false), STREAMING_RETRY_MS);
+      return { ok: true, status: "deferred_streaming" };
+    }
 
     const domToMd = window.AIArchiveDomToMd.domToMarkdown;
     const messages = adapter.extractMessages(domToMd);
@@ -225,24 +305,40 @@
     const title = adapter.getTitle(messages);
     const externalId = adapter.getConversationId(location.href, messages);
 
-    // Stamp per-message first-seen ISO timestamp so every web message keeps its send/capture time
+    // Stamp timestamps: 1) Network API exact server time > 2) DOM <time datetime> > 3) Persistent first-seen cache
     const captureIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    let cacheDirty = false;
     messages.forEach((m, idx) => {
-      if (m.created_at) return;
-      const key = `${accountId}|${externalId}|${idx}|${m.role || "assistant"}|${(m.content || "").slice(0, 80)}`;
+      if (m.platform_msg_id && networkTimestampMap.has(m.platform_msg_id)) {
+        m.created_at = networkTimestampMap.get(m.platform_msg_id);
+        m.timestamp_source = "source";
+        return;
+      }
+      if (m.created_at && m.timestamp_source === "source") return;
+
+      const key = m.platform_msg_id
+        ? `id:${adapter.platform}|${m.platform_msg_id}`
+        : `pos:${accountId}|${externalId}|${idx}|${m.role || "assistant"}|${(m.content || "").slice(0, 80)}`;
       if (!messageFirstSeenMap.has(key)) {
         messageFirstSeenMap.set(key, captureIso);
+        cacheDirty = true;
       }
       m.created_at = messageFirstSeenMap.get(key);
       m.timestamp_source = "captured";
     });
+    if (cacheDirty) persistFirstSeenCache();
 
-    const attSig = messages.map(m => `${(m.content || "").length}:${(m.attachments || []).length}`).join(",");
+    const attSig = messages
+      .map(m => `${m.platform_msg_id || ""}:${(m.content || "").length}:${(m.attachments || []).length}:${m.timestamp_source || ""}`)
+      .join(",");
     const sig = `${accountId}|${externalId}|${title}|${messages.length}|${attSig}`;
 
     if (!force && sig === lastSignature) {
+      void maybeReconcileSidebar(adapter, accountId);
       return { ok: true, status: "unchanged_client", accountId, title };
     }
+
+    const isPartialSnapshot = detectPartialScrollView();
 
     const payload = {
       platform: adapter.platform,
@@ -251,6 +347,8 @@
       title,
       url: location.href,
       source_type: "web",
+      is_streaming: streaming,
+      is_partial_snapshot: isPartialSnapshot,
       messages
     };
 
@@ -262,6 +360,7 @@
         if (force || st === "created" || st === "updated") {
           showSavedToast(`✓ 已存進本機（${adapter.label} · ${accountId}）`, "#15803d");
         }
+        void maybeReconcileSidebar(adapter, accountId);
       } else if (resp && resp.queued) {
         showSavedToast(`⏳ 後台未開，已暫存離線佇列 (${resp.queuedCount})`, "#b45309");
       }

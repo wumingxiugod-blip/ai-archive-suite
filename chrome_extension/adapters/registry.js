@@ -1,8 +1,12 @@
 /**
- * Modular Web Platform Adapters for all 9 supported Web AI platforms:
- * ChatGPT, Claude, Gemini, Google AI Mode (udm=50), Grok, DeepSeek, Qwen, Kimi, Copilot.
- * Includes read-only active Google account detection (no credentials stored) and
- * full file-upload card support for Google AI Mode (PDF-only, image-only, text+attachments).
+ * Modular Web Platform Adapters for all 10 supported Web AI platforms:
+ * ChatGPT, Claude, Gemini, Google AI Mode (udm=50), Google AI Studio, Grok, DeepSeek, Qwen, Kimi, Copilot.
+ * Features:
+ * - Stable platform_msg_id extraction (data-message-id / data-message-uuid / data-turn-id)
+ * - Real DOM timestamp extraction (<time datetime>, data-timestamp)
+ * - Streaming-in-progress detection (stop buttons / streaming classes)
+ * - Stable Google AI Mode thread ID resolution (no volatile ved/mstk/gs_lcrp hash churn)
+ * - Sidebar conversation ID extraction for platform-level deleted-conversation reconciliation
  */
 (function (root) {
   "use strict";
@@ -62,6 +66,92 @@
     return "";
   }
 
+  function extractPlatformMessageId(node) {
+    if (!node || typeof node.getAttribute !== "function") return "";
+    const directAttrs = [
+      "data-message-id",
+      "data-message-uuid",
+      "data-turn-id",
+      "data-response-id",
+      "data-msg-id"
+    ];
+    for (const attr of directAttrs) {
+      const val = (node.getAttribute(attr) || "").trim();
+      if (val) return val;
+    }
+    if (typeof node.querySelector === "function") {
+      const inner = node.querySelector(
+        "[data-message-id], [data-message-uuid], [data-turn-id], [data-response-id]"
+      );
+      if (inner) {
+        for (const attr of directAttrs) {
+          const val = (inner.getAttribute(attr) || "").trim();
+          if (val) return val;
+        }
+      }
+    }
+    if (typeof node.closest === "function") {
+      const parent = node.closest("[data-message-id], [data-message-uuid], [data-turn-id]");
+      if (parent) {
+        for (const attr of directAttrs) {
+          const val = (parent.getAttribute(attr) || "").trim();
+          if (val) return val;
+        }
+      }
+    }
+    const domId = (node.getAttribute("id") || "").trim();
+    if (domId && domId.length >= 6 && /[0-9a-f-]{6,}/i.test(domId)) {
+      return domId;
+    }
+    return "";
+  }
+
+  function isPageStreaming(doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelector !== "function") return false;
+    const streamingSelectors = [
+      "button[data-testid='stop-button']",
+      "button[aria-label*='Stop generating']",
+      "button[aria-label*='Stop streaming']",
+      "button[aria-label*='Stop response']",
+      "button[aria-label*='停止生成']",
+      "button[aria-label*='停止回應']",
+      "button[aria-label*='停止回复']",
+      ".result-streaming",
+      "[data-is-streaming='true']",
+      "[data-streaming='true']",
+      "ms-run-button[aria-label*='Stop']"
+    ];
+    for (const sel of streamingSelectors) {
+      const el = doc.querySelector(sel);
+      if (!el) continue;
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect.width === 0 && rect.height === 0) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function extractSidebarIdsByLinkRegex(linkRegex, containerSelectors) {
+    if (typeof document === "undefined") return [];
+    const containers = [];
+    for (const sel of containerSelectors || ["nav", "aside", "[role='navigation']"]) {
+      document.querySelectorAll(sel).forEach((el) => containers.push(el));
+    }
+    const scopes = containers.length > 0 ? containers : [document];
+    const ids = new Set();
+    for (const scope of scopes) {
+      const links = scope.querySelectorAll("a[href]");
+      links.forEach((a) => {
+        const href = a.getAttribute("href") || "";
+        const m = href.match(linkRegex);
+        if (m && m[1]) ids.add(m[1]);
+      });
+    }
+    return Array.from(ids);
+  }
+
   function buildMessageFromNode(node, role, domToMd) {
     const res = domToMd(node);
     const markdown = (res.markdown || "").trim();
@@ -91,11 +181,15 @@
     }
 
     const domTs = extractDomTimestamp(node);
+    const platformMsgId = extractPlatformMessageId(node);
     const msg = {
       role,
       content: markdown,
       attachments
     };
+    if (platformMsgId) {
+      msg.platform_msg_id = platformMsgId;
+    }
     if (domTs) {
       msg.created_at = domTs;
       msg.timestamp_source = "source";
@@ -165,6 +259,53 @@
     return "Google AI Mode Conversation";
   }
 
+  /**
+   * Item E: Stable Google AI Mode conversation ID.
+   * Prefers DOM thread/conversation ID attributes or active sidebar thread link,
+   * and otherwise hashes ONLY stable query/first-user-turn text (ignoring volatile ved/mstk/gs_lcrp params).
+   */
+  function resolveStableGoogleAiId(urlStr, extractedMessages, doc = typeof document !== "undefined" ? document : null) {
+    if (doc && typeof doc.querySelector === "function") {
+      const activeThread = doc.querySelector(
+        "[aria-current='page'][data-thread-id], [aria-selected='true'][data-thread-id], [data-aim-thread-id], [data-thread-id], [data-conversation-id]"
+      );
+      if (activeThread) {
+        const tid = (
+          activeThread.getAttribute("data-aim-thread-id") ||
+          activeThread.getAttribute("data-thread-id") ||
+          activeThread.getAttribute("data-conversation-id") ||
+          ""
+        ).trim();
+        if (tid) return `gai_t_${tid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+      }
+    }
+
+    let stableQ = "";
+    try {
+      const u = new URL(urlStr);
+      const explicitThread = u.searchParams.get("thread_id") || u.searchParams.get("cid") || "";
+      if (explicitThread.trim()) {
+        return `gai_t_${explicitThread.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+      }
+      stableQ = (u.searchParams.get("q") || "").trim().replace(/\s+/g, " ").toLowerCase();
+    } catch (_) {}
+
+    let firstUser = "";
+    if (Array.isArray(extractedMessages)) {
+      const uMsg = extractedMessages.find((m) => m && m.role === "user" && (m.content || (m.attachments && m.attachments.length)));
+      if (uMsg) {
+        firstUser = (uMsg.content || (uMsg.attachments[0] && uMsg.attachments[0].filename) || "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLowerCase()
+          .slice(0, 160);
+      }
+    }
+
+    const seed = firstUser || stableQ || inferGoogleAiTitle(urlStr, extractedMessages).toLowerCase();
+    return "gai_" + hashStr(seed);
+  }
+
   const ADAPTERS = [
     {
       platform: "chatgpt",
@@ -175,6 +316,7 @@
         return m ? m[1] : "chatgpt_" + hashStr(url + document.title);
       },
       getTitle: () => (document.title || "ChatGPT").replace(/\s*[-|]\s*ChatGPT$/i, "").trim() || "ChatGPT Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/c\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst(["[data-message-author-role]", "article[data-testid^='conversation-turn']"]);
         return extractAlternating(nodes, (el, idx) => {
@@ -195,6 +337,7 @@
         return m ? m[1] : "claude_" + hashStr(url);
       },
       getTitle: () => (document.title || "Claude").replace(/\s*[-|]\s*Claude$/i, "").trim() || "Claude Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[data-testid='user-message'], .font-claude-message, [data-testid='chat-message-content']",
@@ -217,6 +360,7 @@
         return m ? m[1] : "gemini_" + hashStr(url);
       },
       getTitle: () => (document.title || "Gemini").replace(/\s*[-|]\s*(Google\s*)?Gemini$/i, "").trim() || "Gemini Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/app\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "bard-sidenav"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "user-query, model-response",
@@ -230,20 +374,48 @@
       }
     },
     {
+      platform: "aistudio",
+      label: "Google AI Studio",
+      match: (url) => /^https:\/\/aistudio\.google\.com\//i.test(url),
+      getAccountId: (url) => detectGoogleAccountId(url),
+      getConversationId: (url) => {
+        const m = url.match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
+        return m ? m[1] : "aistudio_" + hashStr(url.split("?")[0] + document.title);
+      },
+      getTitle: () => (document.title || "Google AI Studio").replace(/\s*[-|]\s*Google AI Studio$/i, "").trim() || "AI Studio Prompt",
+      extractSidebarConversationIds: () =>
+        extractSidebarIdsByLinkRegex(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "ms-prompt-history"]),
+      extractMessages: (domToMd) => {
+        const nodes = queryFirst([
+          "ms-chat-turn",
+          "[data-turn-role]",
+          ".chat-turn-container"
+        ]);
+        return extractAlternating(nodes, (el, idx) => {
+          const attrRole = (el.getAttribute("data-turn-role") || "").toLowerCase();
+          if (attrRole === "user") return "user";
+          if (attrRole === "model" || attrRole === "assistant") return "assistant";
+          if (el.querySelector && el.querySelector("[data-turn-role='User'], .user-prompt-container")) {
+            return "user";
+          }
+          if (el.querySelector && el.querySelector("[data-turn-role='Model'], .model-prompt-container")) {
+            return "assistant";
+          }
+          const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
+          if (cls.includes("user")) return "user";
+          if (cls.includes("model") || cls.includes("assistant")) return "assistant";
+          return idx % 2 === 0 ? "user" : "assistant";
+        }, domToMd);
+      }
+    },
+    {
       platform: "google_ai",
       label: "Google AI Mode",
       match: (url) => /^https:\/\/www\.google\.com\/search/i.test(url) && /[?&]udm=50(?:&|$)/i.test(url),
       getAccountId: (url) => detectGoogleAccountId(url),
-      getConversationId: (url, extractedMessages) => {
-        const u = new URL(url);
-        const q = u.searchParams.get("q") || "";
-        const mst = u.searchParams.get("mstk") || u.searchParams.get("ved") || u.searchParams.get("gs_lcrp") || "";
-        const fallbackTitle = inferGoogleAiTitle(url, extractedMessages);
-        return "gai_" + hashStr(`${q || fallbackTitle}:${mst.slice(0, 24)}`);
-      },
+      getConversationId: (url, extractedMessages) => resolveStableGoogleAiId(url, extractedMessages),
       getTitle: (extractedMessages) => inferGoogleAiTitle(location.href, extractedMessages),
       extractMessages: (domToMd) => {
-        // 1) Prefer explicit turn containers in DOM order (preserves user file-only / image-only / text+file turns)
         const nodes = queryFirst([
           "[data-attrid='aim_turn'], [data-scope-id='turn'], [data-aim-turn]",
           "[data-aim-user-turn], [data-aim-model-turn]",
@@ -262,7 +434,6 @@
           if (extracted.length > 0) return extracted;
         }
 
-        // 2) Fallback: separate user query / uploaded file cards from AI response inside [role='main'] / #rcnt
         const mainArea = document.querySelector("[role='main']") || document.querySelector("#rcnt") || document.body;
         const fullRes = domToMd(mainArea);
         const msgs = [];
@@ -287,7 +458,6 @@
             alt: f.filename
           });
         }
-        // If there is no text query and images exist, attach images to user turn as well as preserving markdown
         if (!qText && (fullRes.images || []).length && !userAttachments.length) {
           for (const img of fullRes.images) {
             userAttachments.push({
@@ -333,6 +503,7 @@
         return m ? m[1] : "grok_" + hashStr(url);
       },
       getTitle: () => (document.title || "Grok").replace(/\s*[-|/]\s*Grok$/i, "").trim() || "Grok Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[data-testid='message-bubble'], .message-bubble",
@@ -355,6 +526,7 @@
         return m ? m[1] : "deepseek_" + hashStr(url);
       },
       getTitle: () => (document.title || "DeepSeek").replace(/\s*[-|]\s*DeepSeek$/i, "").trim() || "DeepSeek Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/s\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           ".ds-message, [class*='ds-markdown'], [data-testid='message']",
@@ -377,6 +549,7 @@
         return m ? m[1] : "qwen_" + hashStr(url);
       },
       getTitle: () => (document.title || "Qwen").replace(/\s*[-|]\s*(Qwen|通義千問|通义千问)$/i, "").trim() || "Qwen Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/c\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[class*='chat-message'], [class*='message-item'], [data-role]",
@@ -399,6 +572,7 @@
         return m ? m[1] : "kimi_" + hashStr(url);
       },
       getTitle: () => (document.title || "Kimi").replace(/\s*[-|]\s*Kimi.*$/i, "").trim() || "Kimi Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[class*='chat-content-item'], [class*='segment-user'], [class*='segment-assistant']",
@@ -421,6 +595,7 @@
         return m ? m[1] : "copilot_" + hashStr(url);
       },
       getTitle: () => (document.title || "Copilot").replace(/\s*[-|]\s*(Microsoft\s*)?Copilot$/i, "").trim() || "Copilot Conversation",
+      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chats\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[data-content='user-message'], [data-content='ai-message']",
@@ -440,9 +615,20 @@
     return ADAPTERS.find(a => a.match(url)) || null;
   }
 
+  const exported = {
+    ADAPTERS,
+    getAdapterForUrl,
+    detectGoogleAccountId,
+    inferGoogleAiTitle,
+    resolveStableGoogleAiId,
+    buildMessageFromNode,
+    extractPlatformMessageId,
+    isPageStreaming
+  };
+
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { ADAPTERS, getAdapterForUrl, detectGoogleAccountId, inferGoogleAiTitle, buildMessageFromNode };
+    module.exports = exported;
   } else {
-    root.AIArchiveAdapters = { ADAPTERS, getAdapterForUrl, detectGoogleAccountId, inferGoogleAiTitle, buildMessageFromNode };
+    root.AIArchiveAdapters = exported;
   }
 })(typeof window !== "undefined" ? window : globalThis);

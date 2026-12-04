@@ -6,6 +6,7 @@ import sharp from "sharp";
 
 export const PLATFORM_LABELS: Record<string, string> = {
   google_ai: "Google AI Mode",
+  aistudio: "Google AI Studio",
   chatgpt: "ChatGPT",
   qwen: "Qwen",
   claude: "Claude",
@@ -27,6 +28,8 @@ export const PLATFORM_LABELS: Record<string, string> = {
   chrome: "Chrome",
   google_activity: "Google Activity",
 };
+
+const MAX_PREVIOUS_VERSIONS = 20;
 
 const SOCIAL_PLATFORMS = new Set(["instagram", "facebook", "messenger", "discord", "line"]);
 const ACTIVITY_PLATFORMS = new Set(["youtube", "chrome", "google_activity"]);
@@ -139,6 +142,7 @@ export interface MessageInput {
   content_md?: string;
   created_at?: string;
   timestamp_source?: "source" | "captured";
+  platform_msg_id?: string;
   attachments?: AttachmentInput[];
 }
 
@@ -155,7 +159,10 @@ export interface StoredMessage {
   content_md: string;
   created_at: string;
   first_seen_at: string;
+  last_seen_at: string;
   timestamp_source: "source" | "captured";
+  platform_msg_id?: string;
+  missing_strikes?: number;
   edited_at?: string;
   previous_versions?: MessageVersion[];
   attachments: StoredAttachmentMeta[];
@@ -180,6 +187,7 @@ export interface AuditEvent {
   event_type: AuditEventType;
   occurred_at: string;
   recorded_at: string;
+  last_seen_at?: string;
   conversation_id: number;
   platform: string;
   account_id: string;
@@ -202,6 +210,7 @@ export interface StoredConversation {
   source_type: string;
   created_at: string;
   updated_at: string;
+  last_seen_at: string;
   is_deleted: boolean;
   deleted_at: string;
   message_count: number;
@@ -222,6 +231,7 @@ export interface ConversationSummary {
   source_type: string;
   created_at: string;
   updated_at: string;
+  last_seen_at: string;
   is_deleted: boolean;
   deleted_at: string;
   message_count: number;
@@ -241,6 +251,9 @@ export interface UpsertConversationParams {
   created_at?: string;
   updated_at?: string;
   account_id?: string;
+  is_partial_snapshot?: boolean;
+  is_streaming?: boolean;
+  deletion_cooldown_strikes?: number;
 }
 
 export interface UpsertResult {
@@ -253,7 +266,28 @@ export interface UpsertResult {
   message_count?: number;
   enriched_timestamps?: number;
   deleted_detected?: number;
+  pending_deletion_strikes?: number;
+  partial_snapshot_detected?: boolean;
   edited_detected?: number;
+}
+
+export interface ReconcileSidebarParams {
+  platform: string;
+  account_id?: string;
+  visible_external_ids: string[];
+  threshold?: number;
+}
+
+export interface ReconcileSidebarResult {
+  platform: string;
+  account_id: string;
+  checked: number;
+  present: number;
+  pending_missing: number;
+  auto_deleted: number;
+  deleted_ids: number[];
+  skipped?: boolean;
+  reason?: string;
 }
 
 export function utcNowIso(): string {
@@ -310,19 +344,50 @@ function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   }
 }
 
+function attachmentSignature(attachments: StoredAttachmentMeta[]): string {
+  if (!attachments || attachments.length === 0) return "";
+  return attachments
+    .map((a) => a.sha256 || a.relpath || a.alt || "")
+    .filter(Boolean)
+    .sort()
+    .join(",");
+}
+
+function looseMatchKey(msg: { role: string; content_md: string; attachments: StoredAttachmentMeta[] }): string {
+  return `${msg.role}::${normalizeForLooseMatch(msg.content_md)}::${attachmentSignature(msg.attachments)}`;
+}
+
+function isPrefixContinuation(older: string, newer: string): boolean {
+  const a = normalizeForLooseMatch(older);
+  const b = normalizeForLooseMatch(newer);
+  if (a.length < 4 || b.length <= a.length) return false;
+  return b.startsWith(a);
+}
+
+function parseIsoMs(iso: string | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function toStoredMessage(row: Record<string, unknown>): StoredMessage {
   const prevVers = parseJsonSafe<MessageVersion[]>(row.previous_versions_json, []);
+  const firstSeen = String(row.first_seen_at || row.created_at || "");
   const msg: StoredMessage = {
     seq: Number(row.seq ?? 0),
     role: String(row.role ?? "assistant"),
     speaker: String(row.speaker ?? ""),
     content_md: String(row.content_md ?? ""),
     created_at: String(row.created_at ?? ""),
-    first_seen_at: String(row.first_seen_at || row.created_at || ""),
+    first_seen_at: firstSeen,
+    last_seen_at: String(row.last_seen_at || firstSeen || ""),
     timestamp_source: row.timestamp_source === "captured" ? "captured" : "source",
     attachments: parseJsonSafe<StoredAttachmentMeta[]>(row.attachments_json, []),
     msg_hash: String(row.msg_hash ?? ""),
   };
+  if (row.platform_msg_id) msg.platform_msg_id = String(row.platform_msg_id);
+  const strikes = Number(row.missing_strikes || 0);
+  if (strikes > 0) msg.missing_strikes = strikes;
   if (row.edited_at) msg.edited_at = String(row.edited_at);
   if (prevVers.length > 0) msg.previous_versions = prevVers;
   return msg;
@@ -389,6 +454,8 @@ export class ArchiveStorage {
         source_type TEXT DEFAULT 'web',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL DEFAULT '',
+        sidebar_missing_strikes INTEGER NOT NULL DEFAULT 0,
         is_deleted INTEGER NOT NULL DEFAULT 0,
         deleted_at TEXT NOT NULL DEFAULT '',
         message_count INTEGER DEFAULT 0,
@@ -407,7 +474,10 @@ export class ArchiveStorage {
         content_md TEXT NOT NULL,
         created_at TEXT NOT NULL DEFAULT '',
         first_seen_at TEXT NOT NULL DEFAULT '',
+        last_seen_at TEXT NOT NULL DEFAULT '',
         timestamp_source TEXT NOT NULL DEFAULT 'source',
+        platform_msg_id TEXT NOT NULL DEFAULT '',
+        missing_strikes INTEGER NOT NULL DEFAULT 0,
         edited_at TEXT NOT NULL DEFAULT '',
         previous_versions_json TEXT NOT NULL DEFAULT '[]',
         is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -436,6 +506,7 @@ export class ArchiveStorage {
         event_type TEXT NOT NULL,
         occurred_at TEXT NOT NULL,
         recorded_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL DEFAULT '',
         conversation_id INTEGER NOT NULL,
         platform TEXT NOT NULL,
         account_id TEXT NOT NULL DEFAULT 'default',
@@ -465,6 +536,12 @@ export class ArchiveStorage {
     if (!convCols.has("account_id")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';");
     }
+    if (!convCols.has("last_seen_at")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
+    }
+    if (!convCols.has("sidebar_missing_strikes")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN sidebar_missing_strikes INTEGER NOT NULL DEFAULT 0;");
+    }
     if (!convCols.has("is_deleted")) {
       this.db.exec("ALTER TABLE conversations ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;");
     }
@@ -486,8 +563,17 @@ export class ArchiveStorage {
     if (!msgCols.has("first_seen_at")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT '';");
     }
+    if (!msgCols.has("last_seen_at")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
+    }
     if (!msgCols.has("timestamp_source")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN timestamp_source TEXT NOT NULL DEFAULT 'source';");
+    }
+    if (!msgCols.has("platform_msg_id")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN platform_msg_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!msgCols.has("missing_strikes")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN missing_strikes INTEGER NOT NULL DEFAULT 0;");
     }
     if (!msgCols.has("edited_at")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT '';");
@@ -500,6 +586,15 @@ export class ArchiveStorage {
     }
     if (!msgCols.has("deleted_at")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';");
+    }
+
+    const evCols = new Set(
+      (this.db.prepare("PRAGMA table_info(audit_events)").all() as Array<Record<string, unknown>>).map(
+        (r) => String(r.name)
+      )
+    );
+    if (!evCols.has("last_seen_at")) {
+      this.db.exec("ALTER TABLE audit_events ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
     }
   }
 
@@ -551,13 +646,14 @@ export class ArchiveStorage {
     this.db
       .prepare(
         `INSERT INTO audit_events
-        (event_type, occurred_at, recorded_at, conversation_id, platform, account_id, conversation_title, role, speaker, seq, content_preview, previous_content, new_content)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (event_type, occurred_at, recorded_at, last_seen_at, conversation_id, platform, account_id, conversation_title, role, speaker, seq, content_preview, previous_content, new_content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         event.event_type,
         event.occurred_at,
         utcNowIso(),
+        event.last_seen_at || "",
         event.conversation_id,
         event.platform,
         event.account_id,
@@ -840,7 +936,9 @@ export class ArchiveStorage {
         content_md: contentMd,
         created_at: rawCreated || now,
         first_seen_at: now,
+        last_seen_at: now,
         timestamp_source: timestampSource,
+        ...(msg.platform_msg_id ? { platform_msg_id: String(msg.platform_msg_id).trim() } : {}),
         attachments: storedAttachments,
         msg_hash: msgHash,
       });
@@ -850,41 +948,53 @@ export class ArchiveStorage {
       return { status: "skipped", reason: "no_messages" };
     }
 
-    const contentHash = shortHash(
-      JSON.stringify({
-        title: cleanTitle,
-        account_id: acctKey,
-        msgs: normalizedMsgs.map((m) => m.msg_hash),
-      }),
-      24
-    );
+    const computeContentHash = (msgs: StoredMessage[]) =>
+      shortHash(
+        JSON.stringify({
+          title: cleanTitle,
+          account_id: acctKey,
+          msgs: msgs.map((m) => `${m.msg_hash}:${m.missing_strikes || 0}`),
+        }),
+        24
+      );
 
-    // Check if an existing conversation has identical content AND no timestamp upgrades needed
+    const incomingContentHash = computeContentHash(normalizedMsgs);
+
+    // Fast path: identical content hash, not deleted, no pending strikes, and no timestamp upgrades needed
     if (
       existingRow &&
-      String(existingRow.content_hash) === contentHash &&
+      String(existingRow.content_hash) === incomingContentHash &&
       Number(existingRow.is_deleted || 0) === 0
     ) {
-      const incomingHasSourceTs = normalizedMsgs.some((m) => m.timestamp_source === "source");
-      if (!incomingHasSourceTs) {
-        return {
-          status: "unchanged",
-          conversation_id: Number(existingRow.id),
-          platform: platformKey,
-          account_id: acctKey,
-          folder_relpath: String(existingRow.folder_relpath),
-          message_count: normalizedMsgs.length,
-        };
-      }
-      const existingCaptured = this.db
+      const convIdFast = Number(existingRow.id);
+      const pendingStrikesRow = this.db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND timestamp_source = 'captured'"
+          "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND missing_strikes > 0"
         )
-        .get(Number(existingRow.id)) as Record<string, unknown>;
-      if (Number(existingCaptured?.cnt || 0) === 0) {
+        .get(convIdFast) as Record<string, unknown>;
+      const hasPendingStrikes = Number(pendingStrikesRow?.cnt || 0) > 0;
+
+      const incomingHasSourceTs = normalizedMsgs.some((m) => m.timestamp_source === "source");
+      let needsTsEnrichment = false;
+      if (incomingHasSourceTs) {
+        const existingCaptured = this.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND timestamp_source = 'captured'"
+          )
+          .get(convIdFast) as Record<string, unknown>;
+        needsTsEnrichment = Number(existingCaptured?.cnt || 0) > 0;
+      }
+
+      if (!hasPendingStrikes && !needsTsEnrichment) {
+        this.db
+          .prepare("UPDATE conversations SET last_seen_at = ?, sidebar_missing_strikes = 0 WHERE id = ?")
+          .run(now, convIdFast);
+        this.db
+          .prepare("UPDATE messages SET last_seen_at = ? WHERE conversation_id = ? AND is_deleted = 0")
+          .run(now, convIdFast);
         return {
           status: "unchanged",
-          conversation_id: Number(existingRow.id),
+          conversation_id: convIdFast,
           platform: platformKey,
           account_id: acctKey,
           folder_relpath: String(existingRow.folder_relpath),
@@ -909,34 +1019,44 @@ export class ArchiveStorage {
       const prevMsgs = prevActiveRows.map(toStoredMessage);
       const deletedMsgs: DeletedMessageRecord[] = prevDeletedRows.map(toDeletedMessage);
 
+      const prevByPlatformId = new Map<string, StoredMessage>();
       const prevQueuesByHash = new Map<string, StoredMessage[]>();
       const prevQueuesByLoose = new Map<string, StoredMessage[]>();
       for (const pm of prevMsgs) {
+        if (pm.platform_msg_id) {
+          prevByPlatformId.set(pm.platform_msg_id, pm);
+        }
         const hList = prevQueuesByHash.get(pm.msg_hash) || [];
         hList.push(pm);
         prevQueuesByHash.set(pm.msg_hash, hList);
 
-        const looseKey = `${pm.role}::${normalizeForLooseMatch(pm.content_md)}`;
-        const lList = prevQueuesByLoose.get(looseKey) || [];
+        const lKey = looseMatchKey(pm);
+        const lList = prevQueuesByLoose.get(lKey) || [];
         lList.push(pm);
-        prevQueuesByLoose.set(looseKey, lList);
+        prevQueuesByLoose.set(lKey, lList);
       }
 
       const matchedPrev = new Set<StoredMessage>();
       const matchedNextIndices = new Set<number>();
+      const matchedPrevSeqByNextIdx = new Map<number, number>();
       let enrichedCount = 0;
       let editedCount = 0;
       let deletedCount = 0;
+      let pendingDeletionStrikes = 0;
 
       const applyMatchedPrevious = (nm: StoredMessage, prev: StoredMessage) => {
         nm.first_seen_at = prev.first_seen_at || prev.created_at || now;
+        nm.last_seen_at = now;
+        nm.missing_strikes = 0;
+        if (!nm.platform_msg_id && prev.platform_msg_id) {
+          nm.platform_msg_id = prev.platform_msg_id;
+        }
         if (prev.edited_at) nm.edited_at = prev.edited_at;
         if (prev.previous_versions && prev.previous_versions.length > 0) {
-          nm.previous_versions = [...prev.previous_versions];
+          nm.previous_versions = prev.previous_versions.slice(-MAX_PREVIOUS_VERSIONS);
         }
-        // Live-capture x official-import timestamp enrichment:
-        // Upgrade "captured" -> "source" when official import provides a real platform timestamp,
-        // and NEVER downgrade an existing "source" timestamp to a "captured" one!
+        // Upgrade "captured" -> "source" when official import or real platform API provides exact time;
+        // NEVER downgrade an existing "source" timestamp to a "captured" one.
         if (prev.timestamp_source === "captured" && nm.timestamp_source === "source" && nm.created_at) {
           enrichedCount += 1;
           this.recordEvent({
@@ -949,7 +1069,7 @@ export class ArchiveStorage {
             role: nm.role,
             speaker: nm.speaker,
             seq: nm.seq,
-            content_preview: `以官方匯入時間補齊：${prev.created_at} → ${nm.created_at}`,
+            content_preview: `以精確來源時間補齊：${prev.created_at} → ${nm.created_at}`,
           });
         } else if (prev.timestamp_source === "source" || nm.timestamp_source === "captured") {
           nm.created_at = prev.created_at;
@@ -957,29 +1077,109 @@ export class ArchiveStorage {
         }
       };
 
-      // Pass 1a: exact msg_hash match
+      const recordEditOrStream = (nm: StoredMessage, prevSlot: StoredMessage) => {
+        applyMatchedPrevious(nm, prevSlot);
+        const elapsedMs = Math.abs(parseIsoMs(now) - parseIsoMs(prevSlot.last_seen_at || prevSlot.first_seen_at));
+        const isStreamingGrowth =
+          nm.role === "assistant" &&
+          isPrefixContinuation(prevSlot.content_md, nm.content_md) &&
+          (params.is_streaming || elapsedMs <= 120_000);
+
+        if (isStreamingGrowth) {
+          // Pure streaming continuation of the same assistant response: update text in-place without fake edit spam
+          return;
+        }
+
+        nm.edited_at = now;
+        const versions = [
+          ...(prevSlot.previous_versions || []),
+          {
+            content_md: prevSlot.content_md,
+            edited_at: now,
+            msg_hash: prevSlot.msg_hash,
+          },
+        ];
+        nm.previous_versions = versions.slice(-MAX_PREVIOUS_VERSIONS);
+        editedCount += 1;
+        this.recordEvent({
+          event_type: "message_edited",
+          occurred_at: now,
+          last_seen_at: prevSlot.last_seen_at || prevSlot.first_seen_at,
+          conversation_id: convId,
+          platform: platformKey,
+          account_id: acctKey,
+          conversation_title: cleanTitle,
+          role: nm.role,
+          speaker: nm.speaker,
+          seq: nm.seq,
+          content_preview: nm.content_md.slice(0, 140),
+          previous_content: prevSlot.content_md,
+          new_content: nm.content_md,
+        });
+      };
+
+      // Pass 0: stable platform_msg_id match (highest priority)
       normalizedMsgs.forEach((nm, idx) => {
-        const q = prevQueuesByHash.get(nm.msg_hash);
-        if (q && q.length > 0) {
-          const prev = q.shift()!;
+        if (!nm.platform_msg_id) return;
+        const prev = prevByPlatformId.get(nm.platform_msg_id);
+        if (prev && !matchedPrev.has(prev)) {
           matchedPrev.add(prev);
           matchedNextIndices.add(idx);
-          applyMatchedPrevious(nm, prev);
+          matchedPrevSeqByNextIdx.set(idx, prev.seq);
+          if (prev.msg_hash !== nm.msg_hash) {
+            recordEditOrStream(nm, prev);
+          } else {
+            applyMatchedPrevious(nm, prev);
+          }
         }
       });
 
-      // Pass 1b: loose role+normalized-text match (handles web live-capture vs official import minor diffs)
+      // Pass 1a: exact msg_hash match
       normalizedMsgs.forEach((nm, idx) => {
         if (matchedNextIndices.has(idx)) return;
-        const looseKey = `${nm.role}::${normalizeForLooseMatch(nm.content_md)}`;
-        const q = prevQueuesByLoose.get(looseKey);
+        const q = prevQueuesByHash.get(nm.msg_hash);
         if (q) {
           const prev = q.find((candidate) => !matchedPrev.has(candidate));
           if (prev) {
             matchedPrev.add(prev);
             matchedNextIndices.add(idx);
+            matchedPrevSeqByNextIdx.set(idx, prev.seq);
             applyMatchedPrevious(nm, prev);
           }
+        }
+      });
+
+      // Pass 1b: attachment-aware loose role+normalized-text+attachments match
+      normalizedMsgs.forEach((nm, idx) => {
+        if (matchedNextIndices.has(idx)) return;
+        const q = prevQueuesByLoose.get(looseMatchKey(nm));
+        if (q) {
+          const prev = q.find((candidate) => !matchedPrev.has(candidate));
+          if (prev) {
+            matchedPrev.add(prev);
+            matchedNextIndices.add(idx);
+            matchedPrevSeqByNextIdx.set(idx, prev.seq);
+            applyMatchedPrevious(nm, prev);
+          }
+        }
+      });
+
+      // Pass 2a: streaming prefix continuation match (even if seq shifted)
+      normalizedMsgs.forEach((nm, idx) => {
+        if (matchedNextIndices.has(idx)) return;
+        if (nm.role !== "assistant") return;
+        const candidate = prevMsgs.find(
+          (pm) =>
+            !matchedPrev.has(pm) &&
+            pm.role === "assistant" &&
+            (!pm.platform_msg_id || !nm.platform_msg_id || pm.platform_msg_id === nm.platform_msg_id) &&
+            isPrefixContinuation(pm.content_md, nm.content_md)
+        );
+        if (candidate) {
+          matchedPrev.add(candidate);
+          matchedNextIndices.add(idx);
+          matchedPrevSeqByNextIdx.set(idx, candidate.seq);
+          recordEditOrStream(nm, candidate);
         }
       });
 
@@ -990,43 +1190,31 @@ export class ArchiveStorage {
         }
       }
 
-      // Pass 2: edits (same seq + role) and new additions
+      // Pass 2b: edits (same seq + role with shift/ID guard) and genuinely new additions
+      const sameLength = normalizedMsgs.length === prevMsgs.length;
       normalizedMsgs.forEach((nm, idx) => {
         if (matchedNextIndices.has(idx)) return;
         const slotKey = `${nm.seq}::${nm.role}`;
         const prevSlot = unmatchedPrevBySeqRole.get(slotKey);
-        if (prevSlot) {
+        const idsConflict = Boolean(
+          prevSlot &&
+            prevSlot.platform_msg_id &&
+            nm.platform_msg_id &&
+            prevSlot.platform_msg_id !== nm.platform_msg_id
+        );
+        const prevNeighborAligned =
+          idx === 0 || matchedPrevSeqByNextIdx.get(idx - 1) === (prevSlot ? prevSlot.seq - 1 : -99);
+        const nextNeighborAligned =
+          idx === normalizedMsgs.length - 1 ||
+          matchedPrevSeqByNextIdx.get(idx + 1) === (prevSlot ? prevSlot.seq + 1 : -99);
+        const boundedSlot = sameLength || (prevNeighborAligned && nextNeighborAligned);
+
+        if (prevSlot && !idsConflict && boundedSlot) {
           matchedPrev.add(prevSlot);
           unmatchedPrevBySeqRole.delete(slotKey);
-          nm.first_seen_at = prevSlot.first_seen_at || prevSlot.created_at || now;
-          if (prevSlot.timestamp_source === "source" || nm.timestamp_source === "captured") {
-            nm.created_at = prevSlot.created_at;
-            nm.timestamp_source = prevSlot.timestamp_source;
-          }
-          nm.edited_at = now;
-          nm.previous_versions = [
-            ...(prevSlot.previous_versions || []),
-            {
-              content_md: prevSlot.content_md,
-              edited_at: now,
-              msg_hash: prevSlot.msg_hash,
-            },
-          ];
-          editedCount += 1;
-          this.recordEvent({
-            event_type: "message_edited",
-            occurred_at: now,
-            conversation_id: convId,
-            platform: platformKey,
-            account_id: acctKey,
-            conversation_title: cleanTitle,
-            role: nm.role,
-            speaker: nm.speaker,
-            seq: nm.seq,
-            content_preview: nm.content_md.slice(0, 140),
-            previous_content: prevSlot.content_md,
-            new_content: nm.content_md,
-          });
+          matchedNextIndices.add(idx);
+          matchedPrevSeqByNextIdx.set(idx, prevSlot.seq);
+          recordEditOrStream(nm, prevSlot);
         } else {
           this.recordEvent({
             event_type: "message_added",
@@ -1044,28 +1232,88 @@ export class ArchiveStorage {
         }
       });
 
-      // Pass 3: append-only soft-delete for any previous active messages missing from new snapshot
+      // Detect partial / virtual-scrolled snapshots (Item B) & active streaming (Item A)
+      const firstPrevUnmatchedWhileLaterMatched =
+        prevMsgs.length >= 4 &&
+        !matchedPrev.has(prevMsgs[0]) &&
+        Array.from(matchedPrev).some((pm) => pm.seq >= 2);
+      const sharpDropInCount =
+        prevMsgs.length >= 4 && normalizedMsgs.length < Math.ceil(prevMsgs.length * 0.5);
+      const isPartialSnapshot = Boolean(
+        params.is_partial_snapshot ||
+          params.is_streaming ||
+          firstPrevUnmatchedWhileLaterMatched ||
+          sharpDropInCount
+      );
+
+      // Pass 3: partial-snapshot preservation OR 2-strike deletion cooldown
+      const cooldownStrikes = Math.max(
+        1,
+        params.deletion_cooldown_strikes ?? (sourceType === "import" ? 1 : 2)
+      );
+
+      let finalActiveMsgs: StoredMessage[] = [...normalizedMsgs];
+      const preservedPendingMsgs: StoredMessage[] = [];
+
       for (const pm of prevMsgs) {
         if (matchedPrev.has(pm)) continue;
-        deletedMsgs.push({
-          ...pm,
-          deleted_at: now,
-        });
-        deletedCount += 1;
-        this.recordEvent({
-          event_type: "message_deleted",
-          occurred_at: now,
-          conversation_id: convId,
-          platform: platformKey,
-          account_id: acctKey,
-          conversation_title: cleanTitle,
-          role: pm.role,
-          speaker: pm.speaker,
-          seq: pm.seq,
-          content_preview: pm.content_md.slice(0, 140),
-          previous_content: pm.content_md,
-        });
+
+        if (isPartialSnapshot) {
+          // Virtual-scrolled or streaming snapshot: preserve unmatched messages untouched without adding strikes
+          preservedPendingMsgs.push(pm);
+          continue;
+        }
+
+        const nextStrikes = (pm.missing_strikes || 0) + 1;
+        if (nextStrikes < cooldownStrikes) {
+          preservedPendingMsgs.push({
+            ...pm,
+            missing_strikes: nextStrikes,
+          });
+          pendingDeletionStrikes += 1;
+        } else {
+          deletedMsgs.push({
+            ...pm,
+            missing_strikes: 0,
+            deleted_at: now,
+          });
+          deletedCount += 1;
+          this.recordEvent({
+            event_type: "message_deleted",
+            occurred_at: now,
+            last_seen_at: pm.last_seen_at || pm.first_seen_at || pm.created_at,
+            conversation_id: convId,
+            platform: platformKey,
+            account_id: acctKey,
+            conversation_title: cleanTitle,
+            role: pm.role,
+            speaker: pm.speaker,
+            seq: pm.seq,
+            content_preview: pm.content_md.slice(0, 140),
+            previous_content: pm.content_md,
+          });
+        }
       }
+
+      if (preservedPendingMsgs.length > 0) {
+        // Merge preserved messages back in sequence order so partial snapshots / cooldown holds never drop context
+        const mergedWithOrder: Array<{ orderKey: number; subOrder: number; msg: StoredMessage }> = [];
+        for (const pm of preservedPendingMsgs) {
+          mergedWithOrder.push({ orderKey: pm.seq, subOrder: 0, msg: pm });
+        }
+        normalizedMsgs.forEach((nm, idx) => {
+          const matchedPrevSeq = matchedPrevSeqByNextIdx.get(idx);
+          const orderKey = matchedPrevSeq !== undefined ? matchedPrevSeq : prevMsgs.length + idx;
+          mergedWithOrder.push({ orderKey, subOrder: 1, msg: nm });
+        });
+        mergedWithOrder.sort((a, b) => a.orderKey - b.orderKey || a.subOrder - b.subOrder);
+        finalActiveMsgs = mergedWithOrder.map((entry, idx) => ({
+          ...entry.msg,
+          seq: idx,
+        }));
+      }
+
+      const finalContentHash = computeContentHash(finalActiveMsgs);
 
       const wasDeleted = Number(existingRow.is_deleted || 0) === 1;
       if (wasDeleted) {
@@ -1098,8 +1346,9 @@ export class ArchiveStorage {
         this.db
           .prepare(
             `UPDATE conversations
-             SET title = ?, url = ?, source_type = ?, created_at = ?, updated_at = ?,
-                 is_deleted = 0, deleted_at = '', message_count = ?, deleted_message_count = ?, content_hash = ?
+             SET title = ?, url = ?, source_type = ?, created_at = ?, updated_at = ?, last_seen_at = ?,
+                 sidebar_missing_strikes = 0, is_deleted = 0, deleted_at = '',
+                 message_count = ?, deleted_message_count = ?, content_hash = ?
              WHERE id = ?`
           )
           .run(
@@ -1108,14 +1357,15 @@ export class ArchiveStorage {
             mergedSourceType,
             mergedCreatedAt,
             updatedAt,
-            normalizedMsgs.length,
+            now,
+            finalActiveMsgs.length,
             deletedMsgs.length,
-            contentHash,
+            finalContentHash,
             convId
           );
 
-        this.replaceConversationMessages(convId, normalizedMsgs, deletedMsgs);
-        this.updateFts(convId, platformKey, acctKey, cleanTitle, normalizedMsgs, deletedMsgs);
+        this.replaceConversationMessages(convId, finalActiveMsgs, deletedMsgs);
+        this.updateFts(convId, platformKey, acctKey, cleanTitle, finalActiveMsgs, deletedMsgs);
         this.db.exec("COMMIT;");
       } catch (err) {
         this.db.exec("ROLLBACK;");
@@ -1132,9 +1382,10 @@ export class ArchiveStorage {
         source_type: mergedSourceType,
         created_at: mergedCreatedAt,
         updated_at: updatedAt,
+        last_seen_at: now,
         is_deleted: false,
         deleted_at: "",
-        messages: normalizedMsgs,
+        messages: finalActiveMsgs,
         deleted_messages: deletedMsgs,
       });
 
@@ -1144,9 +1395,11 @@ export class ArchiveStorage {
         platform: platformKey,
         account_id: acctKey,
         folder_relpath: targetFolderRelpath,
-        message_count: normalizedMsgs.length,
+        message_count: finalActiveMsgs.length,
         enriched_timestamps: enrichedCount,
         deleted_detected: deletedCount,
+        pending_deletion_strikes: pendingDeletionStrikes,
+        partial_snapshot_detected: isPartialSnapshot,
         edited_detected: editedCount,
       };
     }
@@ -1158,8 +1411,8 @@ export class ArchiveStorage {
       const insertRes = this.db
         .prepare(
           `INSERT INTO conversations
-           (platform, account_id, external_id, title, url, source_type, created_at, updated_at, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, 0, ?, ?)`
+           (platform, account_id, external_id, title, url, source_type, created_at, updated_at, last_seen_at, sidebar_missing_strikes, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, 0, ?, ?)`
         )
         .run(
           platformKey,
@@ -1170,9 +1423,10 @@ export class ArchiveStorage {
           sourceType,
           createdAt,
           updatedAt,
+          now,
           normalizedMsgs.length,
           targetFolderRelpath,
-          contentHash
+          incomingContentHash
         );
       convId = Number(insertRes.lastInsertRowid);
       this.replaceConversationMessages(convId, normalizedMsgs, []);
@@ -1219,6 +1473,7 @@ export class ArchiveStorage {
       source_type: sourceType,
       created_at: createdAt,
       updated_at: updatedAt,
+      last_seen_at: now,
       is_deleted: false,
       deleted_at: "",
       messages: normalizedMsgs,
@@ -1243,8 +1498,8 @@ export class ArchiveStorage {
     this.db.prepare("DELETE FROM messages WHERE conversation_id = ?").run(convId);
     const ins = this.db.prepare(
       `INSERT INTO messages
-       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, timestamp_source, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, last_seen_at, timestamp_source, platform_msg_id, missing_strikes, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const m of activeMsgs) {
@@ -1256,9 +1511,12 @@ export class ArchiveStorage {
         m.content_md,
         m.created_at,
         m.first_seen_at,
+        m.last_seen_at || m.first_seen_at,
         m.timestamp_source,
+        m.platform_msg_id || "",
+        m.missing_strikes || 0,
         m.edited_at || "",
-        JSON.stringify(m.previous_versions || []),
+        JSON.stringify((m.previous_versions || []).slice(-MAX_PREVIOUS_VERSIONS)),
         0,
         "",
         JSON.stringify(m.attachments || []),
@@ -1275,9 +1533,12 @@ export class ArchiveStorage {
         dm.content_md,
         dm.created_at,
         dm.first_seen_at,
+        dm.last_seen_at || dm.first_seen_at,
         dm.timestamp_source,
+        dm.platform_msg_id || "",
+        0,
         dm.edited_at || "",
-        JSON.stringify(dm.previous_versions || []),
+        JSON.stringify((dm.previous_versions || []).slice(-MAX_PREVIOUS_VERSIONS)),
         1,
         dm.deleted_at,
         JSON.stringify(dm.attachments || []),
@@ -1316,6 +1577,7 @@ export class ArchiveStorage {
     source_type: string;
     created_at: string;
     updated_at: string;
+    last_seen_at?: string;
     is_deleted: boolean;
     deleted_at: string;
     messages: StoredMessage[];
@@ -1337,6 +1599,7 @@ export class ArchiveStorage {
       `source_type: "${conv.source_type}"`,
       `created_at: "${conv.created_at}"`,
       `updated_at: "${conv.updated_at}"`,
+      ...(conv.last_seen_at ? [`last_seen_at: "${conv.last_seen_at}"`] : []),
       `is_deleted: ${conv.is_deleted ? "true" : "false"}`,
       ...(conv.deleted_at ? [`deleted_at: "${conv.deleted_at}"`] : []),
       `message_count: ${conv.messages.length}`,
@@ -1398,8 +1661,9 @@ export class ArchiveStorage {
       lines.push("");
       for (const dm of conv.deleted_messages) {
         const label = dm.speaker || roleDisplay[dm.role] || dm.role;
+        const seenWindow = dm.last_seen_at ? ` · last seen \`${dm.last_seen_at}\`` : "";
         lines.push(
-          `### [DELETED ${dm.deleted_at}] ${label} · originally \`${dm.created_at || dm.first_seen_at}\``
+          `### [DELETED ${dm.deleted_at}] ${label} · originally \`${dm.created_at || dm.first_seen_at}\`${seenWindow}`
         );
         lines.push("");
         lines.push(dm.content_md);
@@ -1418,26 +1682,110 @@ export class ArchiveStorage {
     }
   }
 
-  softDeleteConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+  softDeleteConversation(
+    convId: number,
+    reason?: string
+  ): (StoredConversation & { events: AuditEvent[] }) | null {
     const existing = this.getConversation(convId);
     if (!existing) return null;
     if (!existing.is_deleted) {
       const now = utcNowIso();
       this.db
-        .prepare("UPDATE conversations SET is_deleted = 1, deleted_at = ? WHERE id = ?")
+        .prepare(
+          "UPDATE conversations SET is_deleted = 1, deleted_at = ?, sidebar_missing_strikes = 0 WHERE id = ?"
+        )
         .run(now, convId);
+      const preview =
+        reason === "sidebar_reconcile"
+          ? `偵測到平台側邊欄已移除整篇對話，自動軟刪除（原含 ${existing.message_count} 則訊息）`
+          : `軟刪除整篇對話（原含 ${existing.message_count} 則訊息）`;
       this.recordEvent({
         event_type: "conversation_deleted",
         occurred_at: now,
+        last_seen_at: existing.last_seen_at || existing.updated_at,
         conversation_id: existing.id,
         platform: existing.platform,
         account_id: existing.account_id,
         conversation_title: existing.title,
-        content_preview: `軟刪除整篇對話（原含 ${existing.message_count} 則訊息）`,
+        content_preview: preview,
       });
       this.writeFiles({ ...existing, is_deleted: true, deleted_at: now });
     }
     return this.getConversation(convId);
+  }
+
+  reconcilePlatformConversations(params: ReconcileSidebarParams): ReconcileSidebarResult {
+    const platformKey = (params.platform || "").trim().toLowerCase();
+    const acctKey = sanitizeAccountId(params.account_id);
+    const threshold = Math.max(1, Math.round(params.threshold ?? 2));
+    const visibleSet = new Set(
+      (params.visible_external_ids || []).map((id) => String(id || "").trim()).filter(Boolean)
+    );
+
+    if (!platformKey || visibleSet.size === 0) {
+      return {
+        platform: platformKey,
+        account_id: acctKey,
+        checked: 0,
+        present: 0,
+        pending_missing: 0,
+        auto_deleted: 0,
+        deleted_ids: [],
+        skipped: true,
+        reason: visibleSet.size === 0 ? "empty_visible_list" : "missing_platform",
+      };
+    }
+
+    const activeConvs = this.db
+      .prepare(
+        `SELECT id, external_id, sidebar_missing_strikes
+         FROM conversations
+         WHERE platform = ? AND account_id = ? AND is_deleted = 0
+           AND source_type IN ('web', 'web+import')`
+      )
+      .all(platformKey, acctKey) as Array<Record<string, unknown>>;
+
+    const now = utcNowIso();
+    let present = 0;
+    let pendingMissing = 0;
+    let autoDeleted = 0;
+    const deletedIds: number[] = [];
+
+    const markSeenStmt = this.db.prepare(
+      "UPDATE conversations SET last_seen_at = ?, sidebar_missing_strikes = 0 WHERE id = ?"
+    );
+    const bumpStrikeStmt = this.db.prepare(
+      "UPDATE conversations SET sidebar_missing_strikes = ? WHERE id = ?"
+    );
+
+    for (const row of activeConvs) {
+      const convId = Number(row.id);
+      const extId = String(row.external_id || "");
+      if (visibleSet.has(extId)) {
+        markSeenStmt.run(now, convId);
+        present += 1;
+      } else {
+        const nextStrikes = Number(row.sidebar_missing_strikes || 0) + 1;
+        if (nextStrikes >= threshold) {
+          this.softDeleteConversation(convId, "sidebar_reconcile");
+          autoDeleted += 1;
+          deletedIds.push(convId);
+        } else {
+          bumpStrikeStmt.run(nextStrikes, convId);
+          pendingMissing += 1;
+        }
+      }
+    }
+
+    return {
+      platform: platformKey,
+      account_id: acctKey,
+      checked: activeConvs.length,
+      present,
+      pending_missing: pendingMissing,
+      auto_deleted: autoDeleted,
+      deleted_ids: deletedIds,
+    };
   }
 
   restoreConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
@@ -1446,8 +1794,10 @@ export class ArchiveStorage {
     if (existing.is_deleted) {
       const now = utcNowIso();
       this.db
-        .prepare("UPDATE conversations SET is_deleted = 0, deleted_at = '' WHERE id = ?")
-        .run(convId);
+        .prepare(
+          "UPDATE conversations SET is_deleted = 0, deleted_at = '', sidebar_missing_strikes = 0, last_seen_at = ? WHERE id = ?"
+        )
+        .run(now, convId);
       this.recordEvent({
         event_type: "conversation_restored",
         occurred_at: now,
@@ -1582,6 +1932,7 @@ export class ArchiveStorage {
       source_type: String(r.source_type || "web"),
       created_at: String(r.created_at),
       updated_at: String(r.updated_at),
+      last_seen_at: String(r.last_seen_at || r.updated_at || ""),
       is_deleted: Number(r.is_deleted || 0) === 1,
       deleted_at: String(r.deleted_at || ""),
       message_count: Number(r.message_count || 0),
@@ -1622,6 +1973,7 @@ export class ArchiveStorage {
       source_type: String(conv.source_type || "web"),
       created_at: String(conv.created_at),
       updated_at: String(conv.updated_at),
+      last_seen_at: String(conv.last_seen_at || conv.updated_at || ""),
       is_deleted: Number(conv.is_deleted || 0) === 1,
       deleted_at: String(conv.deleted_at || ""),
       message_count: activeRows.length,
@@ -1630,7 +1982,7 @@ export class ArchiveStorage {
       content_hash: String(conv.content_hash),
       messages: activeRows.map(toStoredMessage),
       deleted_messages: deletedRows.map(toDeletedMessage),
-      events: eventRows.map(this.rowToAuditEvent),
+      events: eventRows.map((r) => this.rowToAuditEvent(r)),
     };
   }
 
@@ -1645,6 +1997,7 @@ export class ArchiveStorage {
       account_id: String(r.account_id || "default"),
       conversation_title: String(r.conversation_title),
     };
+    if (r.last_seen_at) ev.last_seen_at = String(r.last_seen_at);
     if (r.role) ev.role = String(r.role);
     if (r.speaker) ev.speaker = String(r.speaker);
     if (Number(r.seq) >= 0) ev.seq = Number(r.seq);
@@ -1705,9 +2058,44 @@ export class ArchiveStorage {
     platform?: string;
     account_id?: string;
   }): { filename: string; content: string; recordCount: number } {
-    const { items } = this.listEvents({ ...options, limit: 500, offset: 0 });
-    const ordered = items.slice().reverse();
-    const lines = ordered.map((e) => JSON.stringify(e));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options?.conversation_id !== undefined) {
+      clauses.push("conversation_id = ?");
+      params.push(options.conversation_id);
+    }
+    if (options?.event_type) {
+      clauses.push("event_type = ?");
+      params.push(options.event_type);
+    }
+    if (options?.platform) {
+      clauses.push("platform = ?");
+      params.push(options.platform);
+    }
+    if (options?.account_id) {
+      clauses.push("account_id = ?");
+      params.push(options.account_id);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const pageSize = 1000;
+    const stmt = this.db.prepare(
+      `SELECT * FROM audit_events ${where} ORDER BY id ASC LIMIT ? OFFSET ?`
+    );
+
+    const lines: string[] = [];
+    let offset = 0;
+    while (true) {
+      const batch = stmt.all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+      if (batch.length === 0) break;
+      for (const row of batch) {
+        lines.push(JSON.stringify(this.rowToAuditEvent(row)));
+      }
+      if (batch.length < pageSize) break;
+      offset += batch.length;
+    }
+
     return {
       filename: "audit_events.jsonl",
       content: lines.length > 0 ? `${lines.join("\n")}\n` : "",

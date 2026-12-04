@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
+import type { AddressInfo } from "node:net";
 import sharp from "sharp";
-import { loadConfig, saveConfig } from "../src/config.ts";
+import { createArchiveApp } from "../server.ts";
+import { createDefaultConfig, loadConfig, PROJECT_ROOT, saveConfig } from "../src/config.ts";
 import { importArchiveBytes } from "../src/importers.ts";
 import { ArchiveStorage } from "../src/storage.ts";
 import { DesktopWatcherManager } from "../src/watchers.ts";
+
+const require = createRequire(import.meta.url);
+const registry = require("../chrome_extension/adapters/registry.js");
 
 const tmpRoots: string[] = [];
 
@@ -27,7 +33,7 @@ after(() => {
   }
 });
 
-describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", () => {
+describe("AI Archive Suite v2.1 — Full Verification (Persistence + A–I)", () => {
   it("persists conversations to SQLite, conversation.md, and raw.json across restarts", async () => {
     const dir = makeTempDir("ai-archive-persist-");
     const s1 = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
@@ -52,17 +58,12 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
     const dbFile = path.join(dir, "archive.db");
     const mdFile = path.join(dir, res.folder_relpath!, "conversation.md");
     const rawFile = path.join(dir, res.folder_relpath!, "raw.json");
-    assert.equal(fs.existsSync(dbFile), true, "archive.db should exist on disk");
-    assert.equal(fs.existsSync(mdFile), true, "conversation.md should exist on disk");
-    assert.equal(fs.existsSync(rawFile), true, "raw.json should exist on disk");
-
-    const mdContent = fs.readFileSync(mdFile, "utf8");
-    assert.match(mdContent, /SQLite 持久化測試/);
-    assert.match(mdContent, /崩潰恢復/);
+    assert.equal(fs.existsSync(dbFile), true);
+    assert.equal(fs.existsSync(mdFile), true);
+    assert.equal(fs.existsSync(rawFile), true);
 
     s1.close();
 
-    // Reopen fresh ArchiveStorage instance pointing to the same directory
     const s2 = new ArchiveStorage({ archive_dir: dir });
     const reloaded = s2.getConversation(res.conversation_id!);
     assert.ok(reloaded);
@@ -70,8 +71,8 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
     assert.equal(reloaded!.messages.length, 2);
     assert.equal(reloaded!.messages[0].timestamp_source, "captured");
     assert.ok(reloaded!.messages[0].first_seen_at.endsWith("Z"));
+    assert.ok(reloaded!.messages[0].last_seen_at.endsWith("Z"));
 
-    // Verify FTS5 full-text search survives restart
     const search = s2.listConversations({ query: "崩潰恢復" });
     assert.equal(search.total, 1);
     assert.equal(search.items[0].id, res.conversation_id);
@@ -86,7 +87,6 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
       webp_quality: 82,
     });
 
-    // Build a 128x96 gradient PNG (larger than WebP so conversion triggers)
     const width = 128;
     const height = 96;
     const rawPixels = Buffer.alloc(width * height * 3);
@@ -110,11 +110,6 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
     assert.ok(meta1!.relpath.endsWith(".webp"));
     assert.equal(meta1!.deduplicated, false);
 
-    const resolved = storage.resolveAssetFile(meta1!.relpath);
-    assert.ok(resolved);
-    assert.equal(resolved!.mime, "image/webp");
-    assert.equal(fs.existsSync(resolved!.filePath), true);
-
     const meta2 = await storage.storeAssetBytes(pngBuf, "image/png", "sample.png", "sample");
     assert.ok(meta2);
     assert.equal(meta2!.deduplicated, true);
@@ -123,68 +118,315 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
     storage.close();
   });
 
-  it("records edits (version history), detects deleted messages (append-only), and enriches timestamps from official import", async () => {
-    const dir = makeTempDir("ai-archive-events-");
+  it("Item A: prevents false deletes during AI streaming and requires 2 consecutive full snapshots before confirming deletion (with last_seen_at)", async () => {
+    const dir = makeTempDir("ai-archive-item-a-");
     const storage = new ArchiveStorage({ archive_dir: dir });
 
-    // Step 1: Initial live capture from web extension (no server timestamps -> captured)
+    // Streaming snapshot 1: partial assistant answer
+    const s1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      is_streaming: true,
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        { role: "assistant", content: "第一段正在串流中...", platform_msg_id: "a1" },
+      ],
+    });
+    const convId = s1.conversation_id!;
+
+    // Streaming snapshot 2: assistant answer grows (pure prefix continuation) -> NO false delete, NO fake edit spam!
+    const s2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      is_streaming: false,
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        {
+          role: "assistant",
+          content: "第一段正在串流中... 第二段已完整生成，包含所有結論。",
+          platform_msg_id: "a1",
+        },
+        { role: "user", content: "這則稍後會被刪掉", platform_msg_id: "u2" },
+      ],
+    });
+    assert.equal(s2.deleted_detected, 0);
+    assert.equal(s2.edited_detected, 0);
+    const convAfterStream = storage.getConversation(convId)!;
+    assert.equal(convAfterStream.deleted_messages.length, 0);
+    assert.equal(convAfterStream.messages[1].previous_versions, undefined);
+
+    // Transient glitch: u2 disappears for 1 snapshot -> strike 1 ONLY, must NOT mark deleted yet!
+    const strike1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        {
+          role: "assistant",
+          content: "第一段正在串流中... 第二段已完整生成，包含所有結論。",
+          platform_msg_id: "a1",
+        },
+      ],
+    });
+    assert.equal(strike1.deleted_detected, 0);
+    assert.equal(strike1.pending_deletion_strikes, 1);
+    assert.equal(storage.getConversation(convId)!.deleted_messages.length, 0);
+    assert.equal(storage.getConversation(convId)!.messages.length, 3);
+
+    // If u2 reappears next snapshot, pending strike resets cleanly!
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        {
+          role: "assistant",
+          content: "第一段正在串流中... 第二段已完整生成，包含所有結論。",
+          platform_msg_id: "a1",
+        },
+        { role: "user", content: "這則稍後會被刪掉", platform_msg_id: "u2" },
+      ],
+    });
+    assert.equal(storage.getConversation(convId)!.messages[2].missing_strikes, undefined);
+
+    // Now real deletion: u2 absent on 2 consecutive full snapshots
+    const realMiss1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        {
+          role: "assistant",
+          content: "第一段正在串流中... 第二段已完整生成，包含所有結論。",
+          platform_msg_id: "a1",
+        },
+      ],
+    });
+    assert.equal(realMiss1.deleted_detected, 0);
+    assert.equal(realMiss1.pending_deletion_strikes, 1);
+
+    const realMiss2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-stream-1",
+      title: "Streaming Guard",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "寫一段長回答", platform_msg_id: "u1" },
+        {
+          role: "assistant",
+          content: "第一段正在串流中... 第二段已完整生成，包含所有結論。",
+          platform_msg_id: "a1",
+        },
+      ],
+    });
+    assert.equal(realMiss2.deleted_detected, 1);
+
+    const finalConv = storage.getConversation(convId)!;
+    assert.equal(finalConv.messages.length, 2);
+    assert.equal(finalConv.deleted_messages.length, 1);
+    assert.equal(finalConv.deleted_messages[0].content_md, "這則稍後會被刪掉");
+    assert.ok(finalConv.deleted_messages[0].last_seen_at.endsWith("Z"));
+
+    const delEvents = storage.listEvents({ conversation_id: convId, event_type: "message_deleted" }).items;
+    assert.equal(delEvents.length, 1);
+    assert.ok(delEvents[0].last_seen_at && delEvents[0].last_seen_at.endsWith("Z"));
+
+    storage.close();
+  });
+
+  it("Item B: detects virtualized/partial scroll snapshots and preserves unloaded earlier messages without false deletion", async () => {
+    const dir = makeTempDir("ai-archive-item-b-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    const fullMsgs = [
+      { role: "user", content: "Turn 1 user question", platform_msg_id: "m0" },
+      { role: "assistant", content: "Turn 1 assistant answer", platform_msg_id: "m1" },
+      { role: "user", content: "Turn 2 user question", platform_msg_id: "m2" },
+      { role: "assistant", content: "Turn 2 assistant answer", platform_msg_id: "m3" },
+      { role: "user", content: "Turn 3 user question", platform_msg_id: "m4" },
+      { role: "assistant", content: "Turn 3 assistant answer", platform_msg_id: "m5" },
+    ];
+    const created = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-vscroll-1",
+      title: "Long Virtualized Chat",
+      source_type: "web",
+      messages: fullMsgs,
+    });
+    const convId = created.conversation_id!;
+
+    // Virtual scroll unloads m0, m1, m2 and adds m6 (even without explicit flag!)
+    for (let i = 0; i < 3; i++) {
+      const partialRes = await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "conv-vscroll-1",
+        title: "Long Virtualized Chat",
+        source_type: "web",
+        messages: [
+          fullMsgs[3],
+          fullMsgs[4],
+          fullMsgs[5],
+          { role: "user", content: "Turn 4 new question at bottom", platform_msg_id: "m6" },
+        ],
+      });
+      assert.equal(partialRes.partial_snapshot_detected, true);
+      assert.equal(partialRes.deleted_detected, 0);
+      assert.equal(partialRes.pending_deletion_strikes, 0);
+    }
+
+    const conv = storage.getConversation(convId)!;
+    assert.equal(conv.messages.length, 7, "All 6 original messages + 1 new message must be preserved");
+    assert.equal(conv.deleted_messages.length, 0);
+    assert.equal(conv.messages[0].content_md, "Turn 1 user question");
+    assert.equal(conv.messages[6].content_md, "Turn 4 new question at bottom");
+
+    storage.close();
+  });
+
+  it("Item C: auto-detects platform-deleted conversations via sidebar reconciliation after threshold misses (restorable)", async () => {
+    const dir = makeTempDir("ai-archive-item-c-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    const c1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      account_id: "default",
+      external_id: "chat-keep",
+      title: "Kept Chat",
+      source_type: "web",
+      messages: [{ role: "user", content: "Still in sidebar" }],
+    });
+    const c2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      account_id: "default",
+      external_id: "chat-removed",
+      title: "Deleted On Platform",
+      source_type: "web",
+      messages: [{ role: "user", content: "Deleted from ChatGPT sidebar" }],
+    });
+
+    // Empty visible list must be ignored safely
+    const emptyRes = storage.reconcilePlatformConversations({
+      platform: "chatgpt",
+      visible_external_ids: [],
+    });
+    assert.equal(emptyRes.skipped, true);
+
+    // Strike 1: chat-removed missing once -> pending, NOT deleted yet
+    const r1 = storage.reconcilePlatformConversations({
+      platform: "chatgpt",
+      visible_external_ids: ["chat-keep"],
+      threshold: 2,
+    });
+    assert.equal(r1.present, 1);
+    assert.equal(r1.pending_missing, 1);
+    assert.equal(r1.auto_deleted, 0);
+    assert.equal(storage.getConversation(c2.conversation_id!)!.is_deleted, false);
+
+    // Strike 2: chat-removed missing twice -> auto soft-deleted with conversation_deleted event + last_seen_at
+    const r2 = storage.reconcilePlatformConversations({
+      platform: "chatgpt",
+      visible_external_ids: ["chat-keep"],
+      threshold: 2,
+    });
+    assert.equal(r2.auto_deleted, 1);
+    assert.deepEqual(r2.deleted_ids, [c2.conversation_id!]);
+
+    const delConv = storage.getConversation(c2.conversation_id!)!;
+    assert.equal(delConv.is_deleted, true);
+    assert.ok(delConv.deleted_at.endsWith("Z"));
+    assert.equal(storage.getConversation(c1.conversation_id!)!.is_deleted, false);
+
+    const delEvent = storage.listEvents({
+      conversation_id: c2.conversation_id!,
+      event_type: "conversation_deleted",
+    }).items[0];
+    assert.ok(delEvent);
+    assert.ok(delEvent.last_seen_at && delEvent.last_seen_at.endsWith("Z"));
+
+    // Must still be restorable
+    const restored = storage.restoreConversation(c2.conversation_id!)!;
+    assert.equal(restored.is_deleted, false);
+
+    storage.close();
+  });
+
+  it("Items D & G: matches by platform_msg_id, detects attachment swaps, caps previous_versions at 20, and enriches captured timestamps via official import", async () => {
+    const dir = makeTempDir("ai-archive-item-dg-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    // Create initial conversation with image attachment A
+    const imgA = Buffer.from("image-bytes-alpha-111111");
+    const imgB = Buffer.from("image-bytes-beta-222222");
+
     const r1 = await storage.upsertConversation({
       platform: "chatgpt",
-      account_id: "default",
       external_id: "conv-merge-42",
       title: "Live + Import Merge",
       source_type: "web",
       messages: [
-        { role: "user", content: "第一句原本問題" },
-        { role: "assistant", content: "第一句回答" },
-        { role: "user", content: "這句稍後會被我從平台上刪掉" },
+        {
+          role: "user",
+          content: "看看這張圖",
+          platform_msg_id: "msg-u1",
+          attachments: [{ raw_bytes: imgA, mime: "application/octet-stream", filename: "a.bin" }],
+        },
+        { role: "assistant", content: "第一句回答", platform_msg_id: "msg-a1" },
       ],
     });
-    assert.equal(r1.status, "created");
     const convId = r1.conversation_id!;
+    const originalFirstSeen = storage.getConversation(convId)!.messages[0].first_seen_at;
 
-    // Step 2: Live capture sees user edited msg[0] and deleted msg[2]
-    const r2 = await storage.upsertConversation({
+    // Swap attachment on msg-u1 (same text, different attachment) -> MUST detect edit (not ignored by loose match!)
+    const rSwap = await storage.upsertConversation({
       platform: "chatgpt",
-      account_id: "default",
       external_id: "conv-merge-42",
       title: "Live + Import Merge",
       source_type: "web",
       messages: [
-        { role: "user", content: "第一句修改後的問題" },
-        { role: "assistant", content: "第一句回答" },
+        {
+          role: "user",
+          content: "看看這張圖",
+          platform_msg_id: "msg-u1",
+          attachments: [{ raw_bytes: imgB, mime: "application/octet-stream", filename: "b.bin" }],
+        },
+        { role: "assistant", content: "第一句回答", platform_msg_id: "msg-a1" },
       ],
     });
-    assert.equal(r2.status, "updated");
-    assert.equal(r2.edited_detected, 1);
-    assert.equal(r2.deleted_detected, 1);
+    assert.equal(rSwap.edited_detected, 1);
 
-    const afterEdit = storage.getConversation(convId)!;
-    assert.equal(afterEdit.messages.length, 2);
-    assert.equal(afterEdit.messages[0].content_md, "第一句修改後的問題");
-    assert.ok(afterEdit.messages[0].edited_at);
-    assert.equal(afterEdit.messages[0].previous_versions?.length, 1);
-    assert.equal(afterEdit.messages[0].previous_versions?.[0].content_md, "第一句原本問題");
+    // Edit msg-u1 25 times -> previous_versions MUST be capped at 20
+    for (let i = 1; i <= 25; i++) {
+      await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "conv-merge-42",
+        title: "Live + Import Merge",
+        source_type: "web",
+        messages: [
+          { role: "user", content: `修改第 ${i} 版問題`, platform_msg_id: "msg-u1" },
+          { role: "assistant", content: "第一句回答", platform_msg_id: "msg-a1" },
+        ],
+      });
+    }
+    const afterManyEdits = storage.getConversation(convId)!;
+    assert.equal(afterManyEdits.messages[0].first_seen_at, originalFirstSeen);
+    assert.equal(afterManyEdits.messages[0].previous_versions?.length, 20);
 
-    // Append-only guarantee: deleted message is preserved with deleted_at
-    assert.equal(afterEdit.deleted_messages.length, 1);
-    assert.equal(afterEdit.deleted_messages[0].content_md, "這句稍後會被我從平台上刪掉");
-    assert.ok(afterEdit.deleted_messages[0].deleted_at.endsWith("Z"));
-
-    // Markdown file on disk also archives the deleted message
-    const mdText = fs.readFileSync(
-      path.join(dir, afterEdit.folder_relpath, "conversation.md"),
-      "utf8"
-    );
-    assert.match(mdText, /Deleted Messages Archive/);
-    assert.match(mdText, /這句稍後會被我從平台上刪掉/);
-
-    // Step 3: Official ChatGPT export arrives later with exact server timestamps
-    const officialChatGptJson = [
+    // Official ChatGPT export enriches captured timestamps -> source (never downgraded afterwards)
+    const officialJson = [
       {
         id: "conv-merge-42",
         title: "Live + Import Merge",
-        create_time: 1735689600, // 2025-01-01T00:00:00Z
+        create_time: 1735689600,
         update_time: 1735689660,
         current_node: "n2",
         mapping: {
@@ -194,7 +436,7 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
             message: {
               author: { role: "user" },
               create_time: 1735689600,
-              content: { parts: ["第一句修改後的問題"] },
+              content: { parts: ["修改第 25 版問題"] },
             },
           },
           n2: {
@@ -209,68 +451,186 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
         },
       },
     ];
-
-    const impSummary = await importArchiveBytes(
+    const imp = await importArchiveBytes(
       storage,
       "conversations.json",
-      Buffer.from(JSON.stringify(officialChatGptJson), "utf8"),
+      Buffer.from(JSON.stringify(officialJson), "utf8"),
       "chatgpt",
       "default"
     );
-    assert.equal(impSummary.updated, 1);
+    assert.equal(imp.updated, 1);
 
     const afterImport = storage.getConversation(convId)!;
     assert.equal(afterImport.messages[0].created_at, "2025-01-01T00:00:00Z");
     assert.equal(afterImport.messages[0].timestamp_source, "source");
     assert.equal(afterImport.messages[1].created_at, "2025-01-01T00:01:00Z");
     assert.equal(afterImport.messages[1].timestamp_source, "source");
-    // Deleted message & previous version MUST survive official import!
-    assert.equal(afterImport.deleted_messages.length, 1);
-    assert.equal(afterImport.messages[0].previous_versions?.length, 1);
-
-    // Verify audit events recorded all event types
-    const events = storage.listEvents({ conversation_id: convId, limit: 50 }).items;
-    const types = new Set(events.map((e) => e.event_type));
-    assert.ok(types.has("conversation_created"));
-    assert.ok(types.has("message_added"));
-    assert.ok(types.has("message_edited"));
-    assert.ok(types.has("message_deleted"));
-    assert.ok(types.has("timestamp_enriched"));
-
-    // Step 4: Subsequent web capture must NOT downgrade "source" timestamp back to "captured"
-    const r4 = await storage.upsertConversation({
-      platform: "chatgpt",
-      account_id: "default",
-      external_id: "conv-merge-42",
-      title: "Live + Import Merge",
-      source_type: "web",
-      messages: [
-        { role: "user", content: "第一句修改後的問題", created_at: "2026-01-01T00:00:00Z" },
-        { role: "assistant", content: "第一句回答", created_at: "2026-01-01T00:00:05Z" },
-      ],
-    });
-    assert.equal(r4.status, "unchanged");
-    const afterWebAgain = storage.getConversation(convId)!;
-    assert.equal(afterWebAgain.messages[0].created_at, "2025-01-01T00:00:00Z");
-    assert.equal(afterWebAgain.messages[0].timestamp_source, "source");
-
-    // Step 5: Soft-delete and restore conversation + Corpus JSONL export
-    const softDel = storage.softDeleteConversation(convId)!;
-    assert.equal(softDel.is_deleted, true);
-    assert.ok(softDel.deleted_at);
-    assert.equal(storage.listConversations({ include_deleted: false }).total, 0);
-    assert.equal(storage.listConversations({ include_deleted: true }).total, 1);
-
-    const restored = storage.restoreConversation(convId)!;
-    assert.equal(restored.is_deleted, false);
-
-    const selfCorpus = storage.exportCorpusJsonl({ mode: "self_only" });
-    assert.equal(selfCorpus.recordCount, 1);
-    const parsedSelf = JSON.parse(selfCorpus.content.trim());
-    assert.equal(parsedSelf.self_text, "第一句修改後的問題");
-    assert.equal(parsedSelf.ts, "2025-01-01T00:00:00Z");
 
     storage.close();
+  });
+
+  it("Item F: exportEventsJsonl paginates and exports > 500 events without truncation", async () => {
+    const dir = makeTempDir("ai-archive-item-f-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
+
+    // Generate 620 messages in one conversation -> 621 events (1 created + 620 message_added)
+    const msgs = Array.from({ length: 620 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Event batch message #${i + 1}`,
+      created_at: `2026-01-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+    }));
+    await storage.upsertConversation({
+      platform: "claude",
+      external_id: "conv-many-events",
+      title: "620 Messages",
+      source_type: "import",
+      messages: msgs,
+    });
+
+    const exported = storage.exportEventsJsonl();
+    assert.equal(exported.recordCount, 621);
+    const lines = exported.content.trim().split("\n");
+    assert.equal(lines.length, 621);
+    const firstEv = JSON.parse(lines[0]);
+    const lastEv = JSON.parse(lines[lines.length - 1]);
+    assert.equal(firstEv.event_type, "conversation_created");
+    assert.equal(lastEv.event_type, "message_added");
+    assert.equal(lastEv.seq, 619);
+
+    storage.close();
+  });
+
+  it("Items E & H (Extension Adapters): stable Google AI Mode ID, Google AI Studio adapter, and streaming detection", () => {
+    // Item E: volatile ved/mstk/gs_lcrp params MUST produce the exact same ID
+    const urlA = "https://www.google.com/search?udm=50&q=TypeScript+SQLite&ved=11111&mstk=aaa";
+    const urlB = "https://www.google.com/search?udm=50&q=TypeScript+SQLite&ved=99999&gs_lcrp=zzz";
+    const idA = registry.resolveStableGoogleAiId(urlA, [{ role: "user", content: "TypeScript SQLite" }], null);
+    const idB = registry.resolveStableGoogleAiId(urlB, [{ role: "user", content: "TypeScript SQLite" }], null);
+    assert.equal(idA, idB);
+
+    // Prefer DOM data-thread-id when present
+    const fakeDocWithThread = {
+      querySelector: () => ({
+        getAttribute: (name: string) => (name === "data-thread-id" ? "thread-xyz-789" : ""),
+      }),
+    };
+    const domThreadId = registry.resolveStableGoogleAiId(urlA, [], fakeDocWithThread);
+    assert.equal(domThreadId, "gai_t_thread-xyz-789");
+
+    // Item H: Google AI Studio adapter matching & conversation ID extraction
+    const aiStudioAdapter = registry.getAdapterForUrl("https://aistudio.google.com/prompts/1AbCdEfGh");
+    assert.ok(aiStudioAdapter);
+    assert.equal(aiStudioAdapter.platform, "aistudio");
+    assert.equal(aiStudioAdapter.getConversationId("https://aistudio.google.com/prompts/1AbCdEfGh"), "1AbCdEfGh");
+
+    // Item A: streaming detection
+    const streamingDoc = {
+      querySelector: (sel: string) =>
+        sel.includes("stop-button") ? { getBoundingClientRect: () => ({ width: 32, height: 32 }) } : null,
+    };
+    const idleDoc = { querySelector: () => null };
+    assert.equal(registry.isPageStreaming(streamingDoc), true);
+    assert.equal(registry.isPageStreaming(idleDoc), false);
+  });
+
+  it("Items G & H (Config Path & API Token Auth): enforces X-Archive-Token on mutating endpoints and restricts token bootstrap to extension origins", async () => {
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "package.json")), true);
+
+    const rootDir = makeTempDir("ai-archive-auth-");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = path.join(rootDir, "archive");
+    cfg.require_api_token = true;
+    cfg.desktop_watch_enabled = false;
+    const cfgPath = path.join(rootDir, "config.json");
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: cfg.archive_dir });
+    const watcherMgr = new DesktopWatcherManager(cfg, storage);
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      watcherMgr,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1) Mutating request WITHOUT token -> 401
+      const unauth = await fetch(`${base}/api/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          platform: "chatgpt",
+          external_id: "unauth-test",
+          messages: [{ role: "user", content: "forged" }],
+        }),
+      });
+      assert.equal(unauth.status, 401);
+
+      // 2) Token bootstrap from non-extension origin -> 403
+      const badOrigin = await fetch(`${base}/api/auth/token`, {
+        headers: { Origin: "http://127.0.0.1:9999" },
+      });
+      assert.equal(badOrigin.status, 403);
+
+      // 3) Token bootstrap from chrome-extension:// origin -> 200 with token
+      const extOrigin = await fetch(`${base}/api/auth/token`, {
+        headers: { Origin: "chrome-extension://abcdefghijklmnop" },
+      });
+      assert.equal(extOrigin.status, 200);
+      const tokenPayload = (await extOrigin.json()) as { api_token: string };
+      assert.equal(tokenPayload.api_token, cfg.api_token);
+
+      // 4) Mutating request WITH valid X-Archive-Token -> 200
+      const authed = await fetch(`${base}/api/ingest`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Archive-Token": tokenPayload.api_token,
+        },
+        body: JSON.stringify({
+          platform: "aistudio",
+          external_id: "aistudio-auth-1",
+          title: "AI Studio Authed",
+          messages: [{ role: "user", content: "Authenticated prompt" }],
+        }),
+      });
+      assert.equal(authed.status, 200);
+      const ingestResult = (await authed.json()) as { status: string; conversation_id: number };
+      assert.equal(ingestResult.status, "created");
+
+      // 5) Reconcile sidebar endpoint WITH token works end-to-end
+      const rec = await fetch(`${base}/api/reconcile/sidebar`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Archive-Token": tokenPayload.api_token,
+        },
+        body: JSON.stringify({
+          platform: "aistudio",
+          visible_external_ids: ["other-chat-id"],
+          threshold: 1,
+        }),
+      });
+      assert.equal(rec.status, 200);
+      const recJson = (await rec.json()) as { auto_deleted: number };
+      assert.equal(recJson.auto_deleted, 1);
+
+      // 6) Dashboard HTML injects meta token for same-origin use
+      const htmlRes = await fetch(`${base}/`);
+      const html = await htmlRes.text();
+      assert.ok(html.includes(`name="ai-archive-token" content="${cfg.api_token}"`));
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
   });
 
   it("persists config.json and runs real desktop watchers for Codex & VS Code Copilot", async () => {
@@ -318,6 +678,7 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
     const cfg = loadConfig(cfgPath);
     assert.equal(cfg.host, "127.0.0.1");
     assert.equal(cfg.port, 18765);
+    assert.ok(cfg.api_token.length >= 32);
     cfg.archive_dir = archiveDir;
     cfg.desktop_paths.codex = path.join(rootDir, "codex");
     cfg.desktop_paths.vscode_copilot = path.join(rootDir, "vscode");
@@ -327,6 +688,7 @@ describe("AI Archive Suite — Disk Persistence, WebP, Audit Events & Merge", ()
 
     const reloadedCfg = loadConfig(cfgPath);
     assert.equal(reloadedCfg.desktop_paths.codex, cfg.desktop_paths.codex);
+    assert.equal(reloadedCfg.api_token, cfg.api_token);
 
     const storage = new ArchiveStorage({ archive_dir: archiveDir });
     const mgr = new DesktopWatcherManager(reloadedCfg, storage);

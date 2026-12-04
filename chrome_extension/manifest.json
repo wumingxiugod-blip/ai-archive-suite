@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI Archive Suite Connector",
-  "version": "2.0.0",
-  "description": "自動即時備份 9 大網頁版 AI 對話（含圖片與程式碼）至本機 AI Archive Suite 後台。",
+  "version": "2.1.0",
+  "description": "自動即時備份 10 大網頁版 AI 對話（含 Google AI Studio、圖片、程式碼、刪除偵測與精確時間戳）至本機 AI Archive Suite 後台。",
   "permissions": [
     "storage",
     "alarms",
@@ -17,6 +17,7 @@
     "https://chat.openai.com/*",
     "https://claude.ai/*",
     "https://gemini.google.com/*",
+    "https://aistudio.google.com/*",
     "https://www.google.com/*",
     "https://grok.com/*",
     "https://x.com/*",
@@ -51,7 +52,24 @@
         "https://chatgpt.com/*",
         "https://chat.openai.com/*",
         "https://claude.ai/*",
+        "https://grok.com/*",
+        "https://x.com/i/grok*",
+        "https://chat.deepseek.com/*",
+        "https://chat.qwen.ai/*"
+      ],
+      "js": [
+        "shared/network_interceptor.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://chatgpt.com/*",
+        "https://chat.openai.com/*",
+        "https://claude.ai/*",
         "https://gemini.google.com/*",
+        "https://aistudio.google.com/*",
         "https://www.google.com/search*",
         "https://grok.com/*",
         "https://x.com/i/grok*",

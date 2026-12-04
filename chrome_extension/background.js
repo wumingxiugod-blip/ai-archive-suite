@@ -1,15 +1,15 @@
 /**
  * Chrome MV3 Background Service Worker:
- * - Relays conversation payloads to local AI Archive Suite daemon (default http://127.0.0.1:18765, auto-fallback to :3000)
- * - Shows a crisp green "✓" badge on the extension icon when saved (or amber "Q" when queued offline)
- * - Fetches cross-origin CDN images on behalf of content scripts
- * - Maintains an offline queue in chrome.storage.local when the daemon is temporarily stopped
+ * - Relays conversation payloads & sidebar reconciliation to local AI Archive Suite daemon
+ * - Auto-bootstraps local X-Archive-Token via extension-only /api/auth/token (or uses manual override)
+ * - Auto-fallback between http://127.0.0.1:18765 and http://127.0.0.1:3000
+ * - Preserves chronological distinct snapshots in offline queue (up to 200 items) so edits/deletes are never lost
  */
 
 const DEFAULT_API_BASE = "http://127.0.0.1:18765";
 const FALLBACK_API_BASES = ["http://127.0.0.1:18765", "http://127.0.0.1:3000"];
 const QUEUE_KEY = "offlineQueue";
-const MAX_QUEUE_ITEMS = 50;
+const MAX_QUEUE_ITEMS = 200;
 
 function setTabBadge(tabId, text, color) {
   if (typeof tabId !== "number") return;
@@ -23,21 +23,49 @@ function normalizeBase(url) {
   return String(url || DEFAULT_API_BASE).trim().replace(/\/+$/, "") || DEFAULT_API_BASE;
 }
 
-async function getApiBase() {
-  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
-  return normalizeBase(apiBase || DEFAULT_API_BASE);
+function snapshotFingerprint(payload) {
+  const msgs = Array.isArray(payload && payload.messages) ? payload.messages : [];
+  const summary = msgs.map((m) => `${m.role || ""}:${(m.content || "").length}:${(m.content || "").slice(0, 32)}`).join("|");
+  return `${payload.platform || ""}|${payload.external_id || ""}|${msgs.length}|${summary}`;
 }
 
-async function resolveWorkingApiBase() {
+async function getCandidateBases() {
   const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
   const candidates = [];
   if (apiBase && apiBase.trim()) {
     candidates.push(normalizeBase(apiBase));
   }
-  for (const fallback of FALLBACK_API_BASES) {
-    if (!candidates.includes(fallback)) candidates.push(fallback);
+  for (const fb of FALLBACK_API_BASES) {
+    if (!candidates.includes(fb)) candidates.push(fb);
   }
+  return candidates;
+}
 
+async function resolveApiToken(base, forceRefresh = false) {
+  const stored = await chrome.storage.local.get({ apiToken: "", cachedTokens: {} });
+  if (stored.apiToken && stored.apiToken.trim()) {
+    return stored.apiToken.trim();
+  }
+  const cacheMap = stored.cachedTokens || {};
+  if (!forceRefresh && cacheMap[base]) {
+    return cacheMap[base];
+  }
+  try {
+    const res = await fetch(`${base}/api/auth/token`, { method: "GET" });
+    if (res.ok) {
+      const data = await res.json();
+      if (data && data.api_token) {
+        cacheMap[base] = String(data.api_token);
+        await chrome.storage.local.set({ cachedTokens: cacheMap });
+        return cacheMap[base];
+      }
+    }
+  } catch (_) {}
+  return "";
+}
+
+async function resolveWorkingApiBase() {
+  const candidates = await getCandidateBases();
   for (const base of candidates) {
     try {
       const controller = new AbortController();
@@ -46,35 +74,49 @@ async function resolveWorkingApiBase() {
       clearTimeout(timer);
       if (res.ok) {
         const data = await res.json();
-        if (!apiBase) {
-          await chrome.storage.local.set({ lastWorkingApiBase: base });
-        }
+        await chrome.storage.local.set({ lastWorkingApiBase: base });
+        // Pre-warm auth token seamlessly
+        await resolveApiToken(base, false);
         return { online: true, apiBase: base, data };
       }
     } catch (_) {
       // try next candidate
     }
   }
+  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
   return { online: false, apiBase: normalizeBase(apiBase || DEFAULT_API_BASE), data: null };
 }
 
-async function postToDaemon(payload) {
-  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
-  const candidates = [];
-  if (apiBase && apiBase.trim()) {
-    candidates.push(normalizeBase(apiBase));
-  } else {
-    candidates.push(...FALLBACK_API_BASES);
-  }
-
+async function postJsonToDaemon(endpointPath, payload) {
+  const candidates = await getCandidateBases();
   let lastErr = null;
+
   for (const base of candidates) {
     try {
-      const res = await fetch(`${base}/api/ingest`, {
+      let token = await resolveApiToken(base, false);
+      let res = await fetch(`${base}${endpointPath}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { "X-Archive-Token": token } : {})
+        },
         body: JSON.stringify(payload)
       });
+
+      if (res.status === 401) {
+        token = await resolveApiToken(base, true);
+        if (token) {
+          res = await fetch(`${base}${endpointPath}`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Archive-Token": token
+            },
+            body: JSON.stringify(payload)
+          });
+        }
+      }
+
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -90,14 +132,12 @@ async function postToDaemon(payload) {
 async function enqueueOffline(payload) {
   const data = await chrome.storage.local.get({ [QUEUE_KEY]: [] });
   const queue = Array.isArray(data[QUEUE_KEY]) ? data[QUEUE_KEY] : [];
-  const idx = queue.findIndex(
-    item => item.platform === payload.platform && item.external_id === payload.external_id
-  );
-  if (idx >= 0) {
-    queue[idx] = payload;
-  } else {
-    queue.push(payload);
-    if (queue.length > MAX_QUEUE_ITEMS) queue.shift();
+  const fp = snapshotFingerprint(payload);
+  // Deduplicate only exact identical consecutive snapshots; keep distinct edit/delete states in order
+  const alreadyQueued = queue.some((item) => item && item.__fp === fp);
+  if (!alreadyQueued) {
+    queue.push({ ...payload, __fp: fp, __queued_at: new Date().toISOString() });
+    while (queue.length > MAX_QUEUE_ITEMS) queue.shift();
   }
   await chrome.storage.local.set({ [QUEUE_KEY]: queue });
   return queue.length;
@@ -110,12 +150,15 @@ async function flushOfflineQueue() {
 
   const remaining = [];
   let flushed = 0;
-  for (const item of queue) {
+  for (const rawItem of queue) {
+    const clean = { ...rawItem };
+    delete clean.__fp;
+    delete clean.__queued_at;
     try {
-      await postToDaemon(item);
+      await postJsonToDaemon("/api/ingest", clean);
       flushed++;
     } catch (_) {
-      remaining.push(item);
+      remaining.push(rawItem);
     }
   }
   await chrome.storage.local.set({ [QUEUE_KEY]: remaining });
@@ -148,7 +191,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const tabId = sender && sender.tab ? sender.tab.id : undefined;
 
   if (msg.type === "INGEST_CONVERSATION") {
-    postToDaemon(msg.payload)
+    postJsonToDaemon("/api/ingest", msg.payload)
       .then((result) => {
         chrome.storage.local.set({ lastSyncAt: new Date().toISOString(), lastSyncPlatform: msg.payload.platform });
         setTabBadge(tabId, "✓", "#16a34a");
@@ -159,6 +202,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         setTabBadge(tabId, "Q", "#d97706");
         sendResponse({ ok: false, queued: true, queuedCount, error: String(err) });
       });
+    return true;
+  }
+
+  if (msg.type === "RECONCILE_SIDEBAR") {
+    postJsonToDaemon("/api/reconcile/sidebar", msg.payload)
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
 

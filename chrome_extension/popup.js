@@ -2,6 +2,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const statusPill = document.getElementById("daemonStatus");
   const pagePlatform = document.getElementById("pagePlatform");
   const apiBaseInput = document.getElementById("apiBaseInput");
+  const apiTokenInput = document.getElementById("apiTokenInput");
   const accountIdInput = document.getElementById("accountIdInput");
   const queueCount = document.getElementById("queueCount");
   const toggleAutoSync = document.getElementById("toggleAutoSync");
@@ -17,12 +18,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     offlineQueue: [],
     accountOverrides: {},
     apiBase: "",
+    apiToken: "",
     lastWorkingApiBase: ""
   });
   toggleAutoSync.checked = stored.autoSync !== false;
   queueCount.textContent = `${(stored.offlineQueue || []).length} 筆`;
   resolvedApiBase = (stored.apiBase || stored.lastWorkingApiBase || "http://127.0.0.1:18765").replace(/\/+$/, "");
   apiBaseInput.value = stored.apiBase || "";
+  if (apiTokenInput) apiTokenInput.value = stored.apiToken || "";
 
   function checkHealth() {
     statusPill.textContent = "檢查中...";
@@ -49,6 +52,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusMsg.textContent = val ? `已切換後台網址為 ${val}` : "已切回自動偵測 (18765 / 3000)";
     checkHealth();
   });
+
+  if (apiTokenInput) {
+    apiTokenInput.addEventListener("change", async () => {
+      const val = apiTokenInput.value.trim();
+      await chrome.storage.local.set({ apiToken: val });
+      statusMsg.textContent = val ? "已儲存手動 API Token" : "已切回自動配對本機 Token";
+    });
+  }
 
   toggleAutoSync.addEventListener("change", () => {
     chrome.storage.local.set({ autoSync: toggleAutoSync.checked });

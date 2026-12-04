@@ -1,6 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 export interface DesktopPathsConfig {
   cursor: string;
@@ -18,11 +23,18 @@ export interface AppConfig {
   save_raw_json: boolean;
   desktop_watch_enabled: boolean;
   desktop_poll_interval_sec: number;
+  api_token: string;
+  require_api_token: boolean;
   desktop_paths: DesktopPathsConfig;
 }
 
-export const PROJECT_ROOT = process.cwd();
+// Always resolve relative to the repository root (not process.cwd()) so launching from any folder works reliably.
+export const PROJECT_ROOT = path.resolve(__dirname, "..");
 export const DEFAULT_CONFIG_PATH = path.resolve(PROJECT_ROOT, "config.json");
+
+export function generateApiToken(): string {
+  return crypto.randomBytes(24).toString("hex");
+}
 
 export function getDefaultDesktopPaths(): DesktopPathsConfig {
   const appdata = process.env.APPDATA || "";
@@ -58,12 +70,16 @@ export function createDefaultConfig(): AppConfig {
     save_raw_json: true,
     desktop_watch_enabled: true,
     desktop_poll_interval_sec: 30,
+    api_token: generateApiToken(),
+    require_api_token: true,
     desktop_paths: getDefaultDesktopPaths(),
   };
 }
 
 export function loadConfig(configPath: string = DEFAULT_CONFIG_PATH): AppConfig {
   const cfg = createDefaultConfig();
+  let needsSave = false;
+
   if (fs.existsSync(configPath)) {
     try {
       const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<AppConfig>;
@@ -88,13 +104,27 @@ export function loadConfig(configPath: string = DEFAULT_CONFIG_PATH): AppConfig 
       ) {
         cfg.desktop_poll_interval_sec = Math.max(10, Math.round(raw.desktop_poll_interval_sec));
       }
+      if (typeof raw.api_token === "string" && raw.api_token.trim().length >= 16) {
+        cfg.api_token = raw.api_token.trim();
+      } else {
+        needsSave = true;
+      }
+      if (typeof raw.require_api_token === "boolean") {
+        cfg.require_api_token = raw.require_api_token;
+      } else {
+        needsSave = true;
+      }
       if (raw.desktop_paths && typeof raw.desktop_paths === "object") {
         cfg.desktop_paths = { ...cfg.desktop_paths, ...raw.desktop_paths };
       }
     } catch {
-      // Fallback to defaults if config.json is unreadable
+      needsSave = true;
     }
   } else {
+    needsSave = true;
+  }
+
+  if (needsSave) {
     saveConfig(cfg, configPath);
   }
   return cfg;
