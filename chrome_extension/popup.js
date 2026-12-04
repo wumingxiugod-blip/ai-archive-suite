@@ -5,6 +5,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   const apiTokenInput = document.getElementById("apiTokenInput");
   const accountIdInput = document.getElementById("accountIdInput");
   const queueCount = document.getElementById("queueCount");
+  const queueWarning = document.getElementById("queueWarning");
+  const btnFlushQueue = document.getElementById("btnFlushQueue");
   const toggleAutoSync = document.getElementById("toggleAutoSync");
   const btnBatchGoogleAi = document.getElementById("btnBatchGoogleAi");
   const statusMsg = document.getElementById("statusMsg");
@@ -16,13 +18,45 @@ document.addEventListener("DOMContentLoaded", async () => {
   const stored = await chrome.storage.local.get({
     autoSync: true,
     offlineQueue: [],
+    offlineQueueMeta: { droppedCount: 0, lastDropAt: "", maxItems: 500 },
     accountOverrides: {},
     apiBase: "",
     apiToken: "",
     lastWorkingApiBase: ""
   });
   toggleAutoSync.checked = stored.autoSync !== false;
-  queueCount.textContent = `${(stored.offlineQueue || []).length} 筆`;
+
+  function renderQueueStatus(len, meta) {
+    const maxItems = (meta && meta.maxItems) || 500;
+    const dropped = (meta && meta.droppedCount) || 0;
+    queueCount.textContent = `${len} / ${maxItems} 筆`;
+    if (btnFlushQueue) btnFlushQueue.style.display = len > 0 ? "block" : "none";
+    if (queueWarning) {
+      if (dropped > 0) {
+        queueWarning.style.display = "block";
+        queueWarning.textContent = `⚠ 離線佇列曾達上限，已捨棄 ${dropped} 筆最舊快照，請盡快啟動本機後台並同步！`;
+      } else if (len >= Math.floor(maxItems * 0.8)) {
+        queueWarning.style.display = "block";
+        queueWarning.textContent = `⚠ 離線佇列已達 ${Math.round((len / maxItems) * 100)}% 容量，請啟動本機後台以免遺失紀錄。`;
+      } else {
+        queueWarning.style.display = "none";
+      }
+    }
+  }
+  renderQueueStatus((stored.offlineQueue || []).length, stored.offlineQueueMeta);
+
+  if (btnFlushQueue) {
+    btnFlushQueue.addEventListener("click", () => {
+      statusMsg.textContent = "正在同步離線佇列...";
+      chrome.runtime.sendMessage({ type: "FLUSH_QUEUE" }, (res) => {
+        if (res) {
+          renderQueueStatus(res.remaining || 0, { droppedCount: 0, maxItems: 500 });
+          statusMsg.textContent = `同步完成：已送出 ${res.flushed || 0} 筆，剩餘 ${res.remaining || 0} 筆`;
+        }
+      });
+    });
+  }
+
   resolvedApiBase = (stored.apiBase || stored.lastWorkingApiBase || "http://127.0.0.1:18765").replace(/\/+$/, "");
   apiBaseInput.value = stored.apiBase || "";
   if (apiTokenInput) apiTokenInput.value = stored.apiToken || "";

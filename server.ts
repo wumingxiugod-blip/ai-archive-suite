@@ -16,7 +16,7 @@ import { DesktopWatcherManager } from "./src/watchers.ts";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const APP_VERSION = "2.1.0";
+export const APP_VERSION = "2.2.0";
 
 function safeTokenEquals(a: string, b: string): boolean {
   if (!a || !b) return false;
@@ -214,6 +214,9 @@ export function createArchiveApp(options: {
       account_id: typeof body.account_id === "string" ? body.account_id : "default",
       visible_external_ids: visibleIds,
       threshold,
+      sidebar_complete: body.sidebar_complete === true,
+      is_filtered: body.is_filtered === true,
+      is_collapsed: body.is_collapsed === true,
     });
     res.json(result);
   });
@@ -247,7 +250,12 @@ export function createArchiveApp(options: {
       res.status(422).json({ detail: "Invalid conversation ID" });
       return;
     }
-    const conv = storage.getConversation(convId);
+    const rawEventsLimit = Number.parseInt(String(req.query.events_limit ?? "200"), 10);
+    const rawEventsOffset = Number.parseInt(String(req.query.events_offset ?? "0"), 10);
+    const conv = storage.getConversation(convId, {
+      eventsLimit: Number.isFinite(rawEventsLimit) ? rawEventsLimit : 200,
+      eventsOffset: Number.isFinite(rawEventsOffset) ? rawEventsOffset : 0,
+    });
     if (!conv) {
       res.status(404).json({ detail: "Conversation not found" });
       return;

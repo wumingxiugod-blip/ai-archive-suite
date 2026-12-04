@@ -27,7 +27,12 @@
 
   const messageFirstSeenMap = new Map();
   const networkTimestampMap = new Map();
+  const networkTextTimestampMap = new Map();
   let firstSeenSaveTimer = null;
+
+  function normalizeHintKey(text) {
+    return String(text || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, 80);
+  }
 
   function persistFirstSeenCache() {
     if (typeof chrome === "undefined" || !chrome.storage || !chrome.storage.local) return;
@@ -71,8 +76,15 @@
       }
       const entries = Array.isArray(event.data.entries) ? event.data.entries : [];
       for (const item of entries) {
-        if (item && item.id && item.created_at) {
+        if (!item || !item.created_at) continue;
+        if (item.id) {
           networkTimestampMap.set(String(item.id), String(item.created_at));
+        }
+        if (item.text_hint) {
+          const hKey = normalizeHintKey(item.text_hint);
+          if (hKey && !networkTextTimestampMap.has(hKey)) {
+            networkTextTimestampMap.set(hKey, String(item.created_at));
+          }
         }
       }
     });
@@ -259,9 +271,20 @@
     const nowMs = Date.now();
     if (nowMs - lastReconcileAt < SIDEBAR_RECONCILE_INTERVAL_MS) return;
 
-    const visibleIds = adapter.extractSidebarConversationIds();
-    // Require at least 2 visible links so a collapsed/unloaded sidebar never triggers reconciliation
-    if (!Array.isArray(visibleIds) || visibleIds.length < 2) return;
+    const snap =
+      window.AIArchiveAdapters && typeof window.AIArchiveAdapters.extractSidebarSnapshot === "function"
+        ? window.AIArchiveAdapters.extractSidebarSnapshot(adapter, document)
+        : {
+            visible_ids: adapter.extractSidebarConversationIds() || [],
+            is_collapsed: false,
+            is_filtered: false,
+            sidebar_complete: false,
+          };
+
+    // Never reconcile when sidebar is collapsed, filtered by search, or has < 2 links
+    if (snap.is_collapsed || snap.is_filtered || !Array.isArray(snap.visible_ids) || snap.visible_ids.length < 2) {
+      return;
+    }
 
     lastReconcileAt = nowMs;
     try {
@@ -270,7 +293,10 @@
         payload: {
           platform: adapter.platform,
           account_id: accountId,
-          visible_external_ids: visibleIds,
+          visible_external_ids: snap.visible_ids,
+          sidebar_complete: Boolean(snap.sidebar_complete),
+          is_filtered: Boolean(snap.is_filtered),
+          is_collapsed: Boolean(snap.is_collapsed),
           threshold: 2
         }
       });
@@ -305,12 +331,18 @@
     const title = adapter.getTitle(messages);
     const externalId = adapter.getConversationId(location.href, messages);
 
-    // Stamp timestamps: 1) Network API exact server time > 2) DOM <time datetime> > 3) Persistent first-seen cache
+    // Stamp timestamps: 1) Network API exact server/send time (by ID or text hint) > 2) DOM <time> > 3) Persistent first-seen cache
     const captureIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
     let cacheDirty = false;
     messages.forEach((m, idx) => {
       if (m.platform_msg_id && networkTimestampMap.has(m.platform_msg_id)) {
         m.created_at = networkTimestampMap.get(m.platform_msg_id);
+        m.timestamp_source = "source";
+        return;
+      }
+      const hintKey = normalizeHintKey(m.content);
+      if (hintKey && networkTextTimestampMap.has(hintKey)) {
+        m.created_at = networkTextTimestampMap.get(hintKey);
         m.timestamp_source = "source";
         return;
       }

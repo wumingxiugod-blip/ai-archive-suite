@@ -14,6 +14,8 @@ import { DesktopWatcherManager } from "../src/watchers.ts";
 
 const require = createRequire(import.meta.url);
 const registry = require("../chrome_extension/adapters/registry.js");
+const netParser = require("../chrome_extension/shared/network_interceptor.js");
+const bgQueue = require("../chrome_extension/background.js");
 
 const tmpRoots: string[] = [];
 
@@ -33,7 +35,7 @@ after(() => {
   }
 });
 
-describe("AI Archive Suite v2.1 — Full Verification (Persistence + A–I)", () => {
+describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Review Fixes 1–4)", () => {
   it("persists conversations to SQLite, conversation.md, and raw.json across restarts", async () => {
     const dir = makeTempDir("ai-archive-persist-");
     const s1 = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
@@ -606,7 +608,26 @@ describe("AI Archive Suite v2.1 — Full Verification (Persistence + A–I)", ()
       const ingestResult = (await authed.json()) as { status: string; conversation_id: number };
       assert.equal(ingestResult.status, "created");
 
-      // 5) Reconcile sidebar endpoint WITH token works end-to-end
+      // 5a) Partial sidebar reconcile with zero DB anchors MUST safely skip (no false delete!)
+      const recSkip = await fetch(`${base}/api/reconcile/sidebar`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Archive-Token": tokenPayload.api_token,
+        },
+        body: JSON.stringify({
+          platform: "aistudio",
+          visible_external_ids: ["other-chat-id"],
+          sidebar_complete: false,
+          threshold: 1,
+        }),
+      });
+      assert.equal(recSkip.status, 200);
+      const recSkipJson = (await recSkip.json()) as { skipped: boolean; auto_deleted: number };
+      assert.equal(recSkipJson.skipped, true);
+      assert.equal(recSkipJson.auto_deleted, 0);
+
+      // 5b) Complete sidebar reconcile with token soft-deletes absent conversation
       const rec = await fetch(`${base}/api/reconcile/sidebar`, {
         method: "POST",
         headers: {
@@ -616,6 +637,7 @@ describe("AI Archive Suite v2.1 — Full Verification (Persistence + A–I)", ()
         body: JSON.stringify({
           platform: "aistudio",
           visible_external_ids: ["other-chat-id"],
+          sidebar_complete: true,
           threshold: 1,
         }),
       });
@@ -703,5 +725,320 @@ describe("AI Archive Suite v2.1 — Full Verification (Persistence + A–I)", ()
     const stats = storage.getStats();
     assert.equal(stats.total_conversations, 2);
     storage.close();
+  });
+
+  it("v2.2 Item 1 (High): sidebar reconciliation protects older lazy-loaded chats outside visible window and skips filtered/collapsed sidebars", async () => {
+    const dir = makeTempDir("ai-archive-v22-sidebar-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    // Create 4 chats chronologically (chat-1 oldest -> chat-4 newest)
+    const c1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "chat-1-old",
+      title: "Old Chat 1",
+      source_type: "web",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      messages: [{ role: "user", content: "Oldest conversation" }],
+    });
+    const c2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "chat-2-mid-old",
+      title: "Mid Old Chat 2",
+      source_type: "web",
+      created_at: "2026-01-02T00:00:00Z",
+      updated_at: "2026-01-02T00:00:00Z",
+      messages: [{ role: "user", content: "Second oldest" }],
+    });
+    const c3 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "chat-3-deleted",
+      title: "Actually Deleted Mid Chat 3",
+      source_type: "web",
+      created_at: "2026-01-03T00:00:00Z",
+      updated_at: "2026-01-03T00:00:00Z",
+      messages: [{ role: "user", content: "Deleted between c4 and c2" }],
+    });
+    const c4 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "chat-4-newest",
+      title: "Newest Chat 4",
+      source_type: "web",
+      created_at: "2026-01-04T00:00:00Z",
+      updated_at: "2026-01-04T00:00:00Z",
+      messages: [{ role: "user", content: "Newest conversation" }],
+    });
+
+    // Filtered or collapsed sidebar MUST skip completely
+    const filteredRes = storage.reconcilePlatformConversations({
+      platform: "chatgpt",
+      visible_external_ids: ["chat-4-newest"],
+      is_filtered: true,
+      threshold: 1,
+    });
+    assert.equal(filteredRes.skipped, true);
+    assert.equal(filteredRes.reason, "sidebar_filtered");
+
+    const collapsedRes = storage.reconcilePlatformConversations({
+      platform: "chatgpt",
+      visible_external_ids: ["chat-4-newest"],
+      is_collapsed: true,
+      threshold: 1,
+    });
+    assert.equal(collapsedRes.skipped, true);
+    assert.equal(collapsedRes.reason, "sidebar_collapsed");
+
+    // Partial sidebar (sidebar_complete: false) shows [chat-4-newest, chat-2-mid-old, another-untracked]:
+    // - chat-1-old is OLDER than chat-2-mid-old (below the lazy-load fold) -> MUST BE PROTECTED (never deleted!)
+    // - chat-3-deleted is NEWER than chat-2-mid-old (strictly inside visible window!) -> MUST BE DETECTED after 2 misses!
+    for (let round = 1; round <= 3; round++) {
+      const r = storage.reconcilePlatformConversations({
+        platform: "chatgpt",
+        visible_external_ids: ["chat-4-newest", "chat-2-mid-old", "chat-untracked"],
+        sidebar_complete: false,
+        threshold: 2,
+      });
+      assert.equal(r.window_bounded, true);
+      assert.ok((r.protected_older || 0) >= 1, "chat-1-old must be protected as older than visible window");
+    }
+
+    assert.equal(storage.getConversation(c1.conversation_id!)!.is_deleted, false, "Older lazy-loaded chat MUST NOT be falsely deleted");
+    assert.equal(storage.getConversation(c2.conversation_id!)!.is_deleted, false);
+    assert.equal(storage.getConversation(c4.conversation_id!)!.is_deleted, false);
+    assert.equal(storage.getConversation(c3.conversation_id!)!.is_deleted, true, "Deleted chat inside visible window MUST be auto soft-deleted");
+
+    // Inspect sidebar state helper detects filtered search box & un-scrolled lazy list
+    const fakeFilteredDoc = {
+      querySelectorAll: (sel: string) => {
+        if (sel === "nav") {
+          return [
+            {
+              getBoundingClientRect: () => ({ width: 260, height: 800 }),
+              scrollHeight: 2000,
+              clientHeight: 800,
+              scrollTop: 0,
+              querySelectorAll: (inner: string) =>
+                inner.includes("input") ? [{ value: "search term" }] : [],
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const st = registry.inspectSidebarState(["nav"], fakeFilteredDoc);
+    assert.equal(st.is_filtered, true);
+    assert.equal(st.sidebar_complete, false);
+
+    storage.close();
+  });
+
+  it("v2.2 Item 2 (Medium): network_interceptor parses SSE streaming, outgoing POST sends, Gemini/AI Studio batchexecute XHR, Kimi, and Copilot", () => {
+    // 1) ChatGPT SSE streaming response
+    const ssePayload = [
+      'event: delta',
+      'data: {"message":{"id":"msg-sse-1","author":{"role":"assistant"},"create_time":1735689700,"content":{"parts":["Hello from SSE stream"]}}}',
+      'data: [DONE]',
+    ].join("\n");
+    const sseEntries = netParser.extractEntriesFromSseText(ssePayload);
+    assert.equal(sseEntries.length, 1);
+    assert.equal(sseEntries[0].id, "msg-sse-1");
+    assert.equal(sseEntries[0].created_at, "2025-01-01T00:01:40Z");
+
+    // 2) Outgoing ChatGPT POST send body -> exact user send timestamp
+    const outgoing = netParser.extractEntriesFromOutgoingRequest(
+      "https://chatgpt.com/backend-api/conversation",
+      JSON.stringify({
+        messages: [
+          { id: "user-send-99", author: { role: "user" }, content: { parts: ["Fresh user prompt"] } },
+        ],
+      }),
+      "2026-05-01T12:34:56Z"
+    );
+    assert.equal(outgoing.length, 1);
+    assert.equal(outgoing[0].id, "user-send-99");
+    assert.equal(outgoing[0].text_hint, "Fresh user prompt");
+    assert.equal(outgoing[0].created_at, "2026-05-01T12:34:56Z");
+
+    // 3) Gemini / AI Studio XSSI-prefixed batchexecute frame with [unixSec, nanos] tuple
+    const innerFrame = JSON.stringify([
+      "c_gem001",
+      "r_resp001",
+      [1735689800, 500000000],
+      "Gemini XHR response text",
+    ]);
+    const batchPayload = `)]}'\n\n123\n[["wrb.fr","hNvQHb",${JSON.stringify(innerFrame)},null,null,null,"generic"]]`;
+    const batchEntries = netParser.extractEntriesFromBatchExecute(batchPayload);
+    assert.ok(batchEntries.length >= 1);
+    assert.equal(batchEntries[0].id, "c_gem001");
+    assert.equal(batchEntries[0].created_at, "2025-01-01T00:03:20Z");
+    assert.equal(batchEntries[0].text_hint, "Gemini XHR response text");
+
+    // 4) Kimi & Copilot JSON payloads
+    const kimiEntries = netParser.extractEntriesFromJson({
+      items: [{ id: "kimi-m1", role: "user", content: "Kimi test", created_at: "2026-02-02T08:00:00Z" }],
+    });
+    assert.equal(kimiEntries.length, 1);
+    assert.equal(kimiEntries[0].id, "kimi-m1");
+    assert.equal(kimiEntries[0].created_at, "2026-02-02T08:00:00Z");
+
+    const copilotEntries = netParser.extractEntriesFromJson({
+      activities: [{ id: "cop-m1", author: "bot", text: "Copilot answer", createdAt: "2026-02-02T08:01:00Z" }],
+    });
+    assert.equal(copilotEntries.length, 1);
+    assert.equal(copilotEntries[0].id, "cop-m1");
+    assert.equal(copilotEntries[0].created_at, "2026-02-02T08:01:00Z");
+  });
+
+  it("v2.2 Item 3 (Medium): partial-scroll snapshots accumulate pending deletion strikes only inside visible span and accelerate confirmation on full snapshot", async () => {
+    const dir = makeTempDir("ai-archive-v22-partial-strike-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    const msgs = [
+      { role: "user", content: "Msg 0 top", platform_msg_id: "p0" },
+      { role: "assistant", content: "Msg 1 top", platform_msg_id: "p1" },
+      { role: "user", content: "Msg 2 visible start", platform_msg_id: "p2" },
+      { role: "assistant", content: "Msg 3 deleted mid-scroll", platform_msg_id: "p3" },
+      { role: "user", content: "Msg 4 visible end", platform_msg_id: "p4" },
+      { role: "assistant", content: "Msg 5 bottom", platform_msg_id: "p5" },
+    ];
+
+    const created = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-partial-strike",
+      title: "Mid-Scroll Delete Test",
+      source_type: "web",
+      messages: msgs,
+    });
+    const convId = created.conversation_id!;
+
+    // User scrolled to mid-conversation (p2 & p4 visible; p0, p1 above viewport; p5 below viewport; p3 DELETED inside viewport!)
+    const partialRes = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-partial-strike",
+      title: "Mid-Scroll Delete Test",
+      source_type: "web",
+      is_partial_snapshot: true,
+      messages: [msgs[2], msgs[4]],
+    });
+    assert.equal(partialRes.partial_snapshot_detected, true);
+    assert.equal(partialRes.deleted_detected, 0, "Partial snapshot must NOT confirm deletion yet");
+    assert.equal(partialRes.pending_deletion_strikes, 1, "Only p3 inside [p2..p4] should get a pending partial strike");
+
+    const midConv = storage.getConversation(convId)!;
+    assert.equal(midConv.messages.length, 6);
+    const p0 = midConv.messages.find((m) => m.platform_msg_id === "p0")!;
+    const p3 = midConv.messages.find((m) => m.platform_msg_id === "p3")!;
+    const p5 = midConv.messages.find((m) => m.platform_msg_id === "p5")!;
+    assert.equal(p0.pending_deletion, undefined, "Above-viewport message must NOT be flagged pending");
+    assert.equal(p5.pending_deletion, undefined, "Below-viewport message must NOT be flagged pending");
+    assert.equal(p3.pending_deletion, true, "In-viewport missing message MUST be flagged pending_deletion");
+    assert.equal(p3.partial_missing_strikes, 1);
+
+    // User returns to full top snapshot (p3 still gone) -> accelerated confirmation on 1st full snapshot!
+    const fullRes = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-partial-strike",
+      title: "Mid-Scroll Delete Test",
+      source_type: "web",
+      is_partial_snapshot: false,
+      messages: [msgs[0], msgs[1], msgs[2], msgs[4], msgs[5]],
+    });
+    assert.equal(fullRes.deleted_detected, 1, "Prior partial strike should accelerate confirmation on first full snapshot");
+
+    const afterFull = storage.getConversation(convId)!;
+    assert.equal(afterFull.deleted_messages.length, 1);
+    assert.equal(afterFull.deleted_messages[0].platform_msg_id, "p3");
+
+    storage.close();
+  });
+
+  it("v2.2 Item 4 (Low): AI Studio stable draft ID, Google AI sidebar IDs, queue compaction, paginated conversation events, and tray scripts", async () => {
+    // 4.1: Conversation detail event pagination (events_total & events_has_more)
+    const dir = makeTempDir("ai-archive-v22-item4-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
+    const manyMsgs = Array.from({ length: 240 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: `Long thread msg ${i + 1}`,
+      created_at: `2026-03-01T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+    }));
+    const created = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-long-events",
+      title: "240 Turn Thread",
+      source_type: "import",
+      messages: manyMsgs,
+    });
+    const page1 = storage.getConversation(created.conversation_id!, { eventsLimit: 100, eventsOffset: 0 })!;
+    assert.equal(page1.events_total, 241);
+    assert.equal(page1.events.length, 100);
+    assert.equal(page1.events_has_more, true);
+
+    const page3 = storage.getConversation(created.conversation_id!, { eventsLimit: 100, eventsOffset: 200 })!;
+    assert.equal(page3.events.length, 41);
+    assert.equal(page3.events_has_more, false);
+    storage.close();
+
+    // 4.2: Offline queue smart compaction preserves baseline, shrink/delete snapshot, and recent snapshots
+    const queuedSnapshots = [
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }] }, // baseline
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }, { content: "3" }] },
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }, { content: "3" }, { content: "4" }] },
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }] }, // shrink (deletion!)
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }, { content: "5" }] },
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }, { content: "5" }, { content: "6" }] },
+      { platform: "chatgpt", external_id: "c1", messages: [{ content: "1" }, { content: "2" }, { content: "5" }, { content: "6" }, { content: "7" }] },
+    ];
+    const compacted = bgQueue.compactOfflineQueue(queuedSnapshots, 5);
+    assert.equal(compacted.queue.length, 5);
+    assert.equal(compacted.dropped, 0, "Redundant growth snapshots should compact cleanly without dropping");
+    assert.equal(compacted.queue[1].messages.length, 2, "Deletion/shrink snapshot must be preserved");
+
+    // 4.3: Windows tray & autostart scripts exist
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "tray_daemon.ps1")), true);
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "start_tray.vbs")), true);
+    assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "install_autostart.bat")), true);
+
+    // 4.4: AI Studio draft ID before /prompts/<id> MUST NOT change when title changes
+    const draft1 = registry.resolveStableAiStudioId(
+      "https://aistudio.google.com/prompts/new_chat",
+      [{ role: "user", content: "Build a SQLite archiver" }],
+      null
+    );
+    const draft2 = registry.resolveStableAiStudioId(
+      "https://aistudio.google.com/prompts/new_chat?usp=sharing",
+      [{ role: "user", content: "Build a SQLite archiver" }, { role: "assistant", content: "Sure!" }],
+      null
+    );
+    assert.equal(draft1, draft2);
+    assert.ok(draft1.startsWith("aistudio_draft_"));
+    const savedId = registry.resolveStableAiStudioId("https://aistudio.google.com/prompts/1RealPromptId99", [], null);
+    assert.equal(savedId, "1RealPromptId99");
+
+    // 4.5: Google AI Mode sidebar extractor returns IDs matching resolveStableGoogleAiId
+    const fakeGoogleDoc = {
+      querySelectorAll: (sel: string) => {
+        if (sel === "nav") {
+          return [
+            {
+              querySelectorAll: () => [
+                { getAttribute: (a: string) => (a === "data-thread-id" ? "aim-abc-1" : "") },
+                {
+                  getAttribute: (a: string) =>
+                    a === "href" ? "/search?udm=50&q=Quantum+Computing&ved=12345" : "",
+                },
+              ],
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const gaiIds = registry.extractGoogleAiSidebarIds(fakeGoogleDoc);
+    assert.equal(gaiIds.length, 2);
+    assert.equal(gaiIds[0], "gai_t_aim-abc-1");
+    assert.equal(
+      gaiIds[1],
+      registry.resolveStableGoogleAiId("https://www.google.com/search?udm=50&q=Quantum+Computing&ved=99999", null, null)
+    );
   });
 });

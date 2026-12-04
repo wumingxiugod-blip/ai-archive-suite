@@ -194,6 +194,11 @@
       background: rgba(234, 179, 8, 0.18); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.35);
       margin-left: 4px;
     }
+    .pending-del-pill {
+      display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: rgba(249, 115, 22, 0.2); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.45);
+      margin-left: 4px;
+    }
     .ts-tag {
       font-size: 10px; padding: 1px 5px; border-radius: 4px; margin-left: 6px;
       background: rgba(148, 163, 184, 0.15); color: var(--muted); font-weight: 500;
@@ -282,6 +287,7 @@
           <div class="reader-sub" id="readerSub"></div>
         </div>
         <div class="reader-actions">
+          <button id="btnConvTimeline">對話時間軸</button>
           <button id="btnCopyMd">複製 Markdown</button>
           <button class="danger" id="btnDeleteConv">刪除對話</button>
           <button class="ok" id="btnRestoreConv" style="display:none;">還原對話</button>
@@ -424,8 +430,12 @@
         <button id="btnDownloadEvents">匯出 JSONL</button>
       </div>
       <div class="events-list" id="eventsList"></div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
-        <button onclick="closeModals()">關閉</button>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:14px;">
+        <span id="eventsCountInfo" style="font-size:12px;color:var(--muted);"></span>
+        <div style="display:flex;gap:8px;">
+          <button id="btnLoadMoreEvents" style="display:none;">載入更多紀錄</button>
+          <button onclick="closeModals()">關閉</button>
+        </div>
       </div>
     </div>
   </div>
@@ -600,6 +610,11 @@
       const delStatusHtml = conv.is_deleted
         ? ` · <span class="del-pill">於 ${escapeHtml(fmtTs(conv.deleted_at))} 軟刪除</span>`
         : "";
+      const timelineBtn = document.getElementById("btnConvTimeline");
+      if (timelineBtn) {
+        const totalEv = conv.events_total ?? (conv.events ? conv.events.length : 0);
+        timelineBtn.textContent = totalEv > 0 ? `對話時間軸 (${totalEv})` : "對話時間軸";
+      }
       document.getElementById("readerSub").innerHTML = `${escapeHtml(conv.platform)} <span class="acct-pill">${escapeHtml(conv.account_id || "default")}</span> (${escapeHtml(conv.source_type)}) · 路徑：<code>${escapeHtml(conv.folder_relpath)}</code>${linkHtml}${delStatusHtml}`;
 
       const body = document.getElementById("readerBody");
@@ -624,6 +639,9 @@
         const editBadge = m.edited_at
           ? `<span class="edit-pill">已修改 ${escapeHtml(fmtTs(m.edited_at))}</span>`
           : "";
+        const pendingDelBadge = m.pending_deletion
+          ? `<span class="pending-del-pill" title="此訊息於最近一次捲動或快照中缺席，將於完整視圖確認是否已刪除">待確認刪除</span>`
+          : "";
 
         let versionsHtml = "";
         if (m.previous_versions && m.previous_versions.length) {
@@ -635,7 +653,7 @@
 
         card.innerHTML = `
           <div class="msg-role">
-            <span>${escapeHtml(m.speaker || m.role)}${editBadge}</span>
+            <span>${escapeHtml(m.speaker || m.role)}${editBadge}${pendingDelBadge}</span>
             <span>${escapeHtml(fmtTs(m.created_at || m.first_seen_at))}${tsBadge}</span>
           </div>
           <div class="msg-body">${renderMarkdown(m.content_md)}${attHtml ? `<div class="att-grid">${attHtml}</div>` : ""}${versionsHtml}</div>
@@ -669,21 +687,33 @@
       loadConversations();
     }
 
-    async function loadEventsModal() {
+    let eventsLoadedCount = 0;
+    const EVENTS_PAGE_SIZE = 200;
+
+    async function loadEventsModal(append = false) {
       const eventType = document.getElementById("eventsTypeFilter").value;
       const onlyConv = document.getElementById("eventsOnlyCurrentConv").checked;
-      const params = new URLSearchParams({ limit: "200" });
+      if (!append) eventsLoadedCount = 0;
+      const params = new URLSearchParams({
+        limit: String(EVENTS_PAGE_SIZE),
+        offset: String(eventsLoadedCount)
+      });
       if (eventType) params.set("event_type", eventType);
       if (onlyConv && currentConv) params.set("conversation_id", String(currentConv.id));
       const res = await fetch("/api/events?" + params.toString());
       const data = await res.json();
       const box = document.getElementById("eventsList");
-      box.innerHTML = "";
-      if (!data.items || !data.items.length) {
+      const countInfo = document.getElementById("eventsCountInfo");
+      const loadMoreBtn = document.getElementById("btnLoadMoreEvents");
+
+      if (!append) box.innerHTML = "";
+      if ((!data.items || !data.items.length) && !append) {
         box.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無符合條件的時間軸事件紀錄</div>`;
+        if (countInfo) countInfo.textContent = "共 0 筆";
+        if (loadMoreBtn) loadMoreBtn.style.display = "none";
         return;
       }
-      data.items.forEach(ev => {
+      (data.items || []).forEach(ev => {
         const [label, cls] = EVENT_LABELS[ev.event_type] || [ev.event_type, ""];
         const row = document.createElement("div");
         row.className = "event-row";
@@ -713,6 +743,13 @@
         };
         box.appendChild(row);
       });
+
+      eventsLoadedCount += (data.items || []).length;
+      const total = data.total ?? eventsLoadedCount;
+      if (countInfo) countInfo.textContent = `已顯示 ${eventsLoadedCount} / ${total} 筆`;
+      if (loadMoreBtn) {
+        loadMoreBtn.style.display = (data.has_more || eventsLoadedCount < total) ? "inline-block" : "none";
+      }
     }
 
     function closeModals() {
@@ -734,12 +771,20 @@
       includeDeleted = e.target.checked;
       loadConversations();
     });
-    document.getElementById("eventsTypeFilter").addEventListener("change", loadEventsModal);
-    document.getElementById("eventsOnlyCurrentConv").addEventListener("change", loadEventsModal);
+    document.getElementById("eventsTypeFilter").addEventListener("change", () => loadEventsModal(false));
+    document.getElementById("eventsOnlyCurrentConv").addEventListener("change", () => loadEventsModal(false));
+    document.getElementById("btnLoadMoreEvents").onclick = () => loadEventsModal(true);
 
     document.getElementById("btnOpenEvents").onclick = () => {
       document.getElementById("eventsModal").classList.add("open");
-      loadEventsModal();
+      loadEventsModal(false);
+    };
+    document.getElementById("btnConvTimeline").onclick = () => {
+      if (!currentConv) return;
+      document.getElementById("eventsOnlyCurrentConv").checked = true;
+      document.getElementById("eventsTypeFilter").value = "";
+      document.getElementById("eventsModal").classList.add("open");
+      loadEventsModal(false);
     };
     document.getElementById("btnDownloadEvents").onclick = () => {
       const eventType = document.getElementById("eventsTypeFilter").value;

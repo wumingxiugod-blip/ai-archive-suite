@@ -12,26 +12,27 @@
 - **圖片自動壓縮去重 (`AI_Archive/_assets/`)**：透過 `sharp` 自動轉存 WebP、記錄真實 `width`/`height` 並以 SHA-256 去重。
 - **持久化設定檔 (`config.json`)**：WebP 畫質、是否保留 `raw.json`、桌面端監控路徑與掃描間隔全部持久化存碟。
 
-### 2. 發送／修改／刪除時間追蹤與只增不刪合併
-- **每則訊息時間戳**：
-  - 網頁擴充功能優先擷取 DOM 原生 `<time datetime>` / `[data-timestamp]`，無原生時間則於首次偵測時自動記錄 `first_seen_at`（標記 `timestamp_source: "captured"`）。
-  - 官方匯入檔保留原始精確時間戳（標記 `timestamp_source: "source"`）。
-- **只增不刪（Append-Only）**：
-  - 偵測到訊息被修改 → 自動保留 `previous_versions` 歷史版本並寫入 `message_edited` 事件。
-  - 偵測到訊息在平台上消失 → **絕不覆蓋抹除**，自動移入 `deleted_messages` 並記錄 `deleted_at` 與 `message_deleted` 事件。
-  - 對話刪除採軟刪除（`is_deleted` + `deleted_at`），可隨時還原。
-- **即時側錄 × 官方匯入時間互補**：先用側錄保住當下內容與被刪訊息，日後匯入官方備份時自動將 `"captured"` 時間升級補齊為官方精確時間（`timestamp_enriched`），且絕不覆蓋已有 `"source"` 時間或抹除曾被刪除的訊息。
-- **時間軸查詢與匯出**：Web UI 內建「時間軸／刪除紀錄 (Audit Log)」，並提供 `/api/events` 與 `/api/export/events` JSONL 匯出。
+### 2. 發送／修改／刪除時間追蹤與只增不刪合併 (v2.2.0)
+- **全平台精確時間戳（JSON + SSE 串流 + XHR / `batchexecute`）**：
+  - 網頁擴充功能以唯讀 MAIN-world 攔截器覆蓋 10 大 AI 平台：不只解析歷史 JSON，也攔截新訊息送出（POST / `text/event-stream` SSE）與 Google `batchexecute`/XHR（Gemini、AI Studio），優先標記精確來源時間（`timestamp_source: "source"`），無法取得時誠實標記首次側錄時間（`timestamp_source: "captured"`）。
+  - 官方匯入檔保留原始精確時間戳，並在合併時自動將 `"captured"` 升級補齊為官方精確時間（`timestamp_enriched`）。
+- **只增不刪與防誤刪機制**：
+  - **防 AI 串流誤刪**：偵測串流中自動延遲擷取，後端採雙重快照冷卻期（2-strike）確認刪除，並記錄「最後看到 `last_seen_at` ～ 偵測消失 `deleted_at`」誠實區間。
+  - **長對話虛擬捲動保護**：捲動中產生的部分快照絕不直接確認刪除；僅針對位於可視區間內的缺席訊息累計「待確認刪除」標記，回到完整視圖時立即加速確認。
+  - **安全側邊欄整篇刪除偵測**：僅在側邊欄未收合、未搜尋過濾時比對；未完整載入時採「可視時間視窗保護」，絕不誤刪超出懶載入範圍的舊對話。
+  - **修改版本歷史**：訊息修改自動保留最多 20 筆 `previous_versions` 並記錄 `message_edited` 事件。
+- **完整分頁時間軸與無截斷匯出**：Web UI 支援「載入更多紀錄」分頁瀏覽完整對話歷史，`/api/export/events` 採分頁迴圈無截斷匯出完整 JSONL。
+- **本機安全驗證**：所有寫入端點（`/api/ingest`、`/api/import`、`/api/settings` 等）皆強制驗證本機自動生成的 `X-Archive-Token`，防止惡意網頁透過 `no-cors` 偽造資料。
 
 ### 3. 全平台支援
-- **Chrome 擴充即時側錄（9 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50` 含左側歷史批次備份與檔案上傳卡)、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
+- **Chrome 擴充即時側錄（10 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50` 含側邊欄 ID 比對、歷史批次備份與檔案上傳卡)、**Google AI Studio**（含新對話草稿穩定 ID）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
 - **桌面端本地監控（真實檔案掃描）**：Cursor (`state.vscdb`)、Antigravity (`.gemini/antigravity/brain`)、Codex (`.codex/sessions/*.jsonl`)、VS Code Copilot (`workspaceStorage/*/chatSessions/*.json`)。
 - **官方備份匯入（JSON / ZIP / HTML / TXT）**：ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Google Takeout (Gemini / AI Mode / 我的活動)、Meta (IG / FB / Messenger 含 Mojibake 修復)、Discord (官方資料包 ZIP / DiscordChatExporter JSON)、LINE (`.txt`)、Chrome History、AI Archive `raw.json`。
 - **數位分身語料匯出 (Corpus ETL)**：一鍵匯出 `corpus_self_only.jsonl`（純本人發言＋上一句 `prompt_context`）與 `corpus_all.jsonl`。
 
 ---
 
-## 本機快速啟動（三步驟）
+## 本機快速啟動與 24 小時常駐（三步驟）
 
 需要 **Node.js 22+**（內建 `node:sqlite`）。
 
@@ -40,23 +41,21 @@
    npm install
    ```
 2. **啟動本機後台**（預設安全綁定 `127.0.0.1:18765`，僅允許本機與 Chrome 擴充連線）：
-   - Windows 可直接雙擊 **`start_local.bat`**
-   - 或在終端機執行：
-     ```bash
-     npm start
-     ```
+   - **推薦（24 小時系統匣常駐＋開機自啟）**：雙擊 **`install_autostart.bat`**（會登錄 Windows 工作排程器並立即啟動系統匣圖示 `tray_daemon.ps1`，含斷線自動重啟、右鍵快速開儀表板／封存夾；移除請執行 `install_autostart.bat --uninstall`）。
+   - **單次啟動系統匣**：雙擊 **`start_tray.vbs`**。
+   - **前景終端機模式**：雙擊 **`start_local.bat`** 或執行 `npm start`。
    啟動後瀏覽器開啟 `http://127.0.0.1:18765` 即可使用 Dashboard。
 3. **安裝 Chrome 擴充功能**：
    - 開啟 `chrome://extensions/` → 右上角開啟「開發人員模式」
    - 點擊「載入未封裝項目」→ 選擇本專案的 `chrome_extension` 資料夾
-   - 擴充預設自動連線 `http://127.0.0.1:18765`（若本機使用 `:3000` 也會自動回退偵測，並可在彈窗中自訂後台網址）
+   - 擴充會自動與本機後台配對 `X-Archive-Token` 並自動偵測 `18765 / 3000` 埠口（亦支援 500 筆智慧壓縮離線佇列與容量警示）
 
 ---
 
 ## 測試與開發指令
 
 ```bash
-# 執行自動化測試（SQLite 持久化、WebP 轉檔、刪除/修改事件、側錄×匯入合併、桌面端監控）
+# 執行自動化測試（持久化、WebP、防串流/捲動/側邊欄誤刪、SSE/XHR/batchexecute 攔截、API Token、桌面端監控）
 npm test
 
 # TypeScript 型別檢查

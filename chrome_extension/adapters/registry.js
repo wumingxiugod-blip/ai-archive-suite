@@ -133,13 +133,13 @@
     return false;
   }
 
-  function extractSidebarIdsByLinkRegex(linkRegex, containerSelectors) {
-    if (typeof document === "undefined") return [];
+  function extractSidebarIdsByLinkRegex(linkRegex, containerSelectors, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
     const containers = [];
     for (const sel of containerSelectors || ["nav", "aside", "[role='navigation']"]) {
-      document.querySelectorAll(sel).forEach((el) => containers.push(el));
+      doc.querySelectorAll(sel).forEach((el) => containers.push(el));
     }
-    const scopes = containers.length > 0 ? containers : [document];
+    const scopes = containers.length > 0 ? containers : [doc];
     const ids = new Set();
     for (const scope of scopes) {
       const links = scope.querySelectorAll("a[href]");
@@ -150,6 +150,97 @@
       });
     }
     return Array.from(ids);
+  }
+
+  function inspectSidebarState(containerSelectors, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") {
+      return { is_collapsed: true, is_filtered: false, sidebar_complete: false };
+    }
+    const containers = [];
+    for (const sel of containerSelectors || ["nav", "aside", "[role='navigation']"]) {
+      doc.querySelectorAll(sel).forEach((el) => containers.push(el));
+    }
+    if (containers.length === 0) {
+      return { is_collapsed: true, is_filtered: false, sidebar_complete: false };
+    }
+
+    let anyVisible = false;
+    let isFiltered = false;
+    let hasCollapsedGroups = false;
+    let hasMoreBelow = false;
+
+    for (const c of containers) {
+      if (c.getAttribute && c.getAttribute("aria-hidden") === "true") continue;
+      if (typeof c.getBoundingClientRect === "function") {
+        const rect = c.getBoundingClientRect();
+        if (rect.width >= 60 && rect.height >= 120) anyVisible = true;
+      } else {
+        anyVisible = true;
+      }
+
+      if (typeof c.querySelectorAll === "function") {
+        // Detect active sidebar search/filter input
+        const inputs = c.querySelectorAll("input, [role='searchbox']");
+        inputs.forEach((inp) => {
+          const val = (inp.value || inp.textContent || "").trim();
+          if (val.length > 0) isFiltered = true;
+        });
+
+        // Detect collapsed sidebar groups/folders
+        const collapsed = c.querySelectorAll("[aria-expanded='false']");
+        if (collapsed && collapsed.length > 0) {
+          hasCollapsedGroups = true;
+        }
+
+        // Detect explicit "Load more" / "Show more" buttons
+        const buttons = c.querySelectorAll("button, [role='button']");
+        buttons.forEach((btn) => {
+          const txt = (btn.textContent || btn.getAttribute("aria-label") || "").trim();
+          if (/^(show more|load more|more|顯示更多|載入更多|加载更多)$/i.test(txt)) {
+            hasMoreBelow = true;
+          }
+        });
+
+        // Detect scrollable container not scrolled to the bottom (lazy-loaded older chats below)
+        const scrollables = [c, ...Array.from(c.querySelectorAll("div")).slice(0, 20)];
+        for (const el of scrollables) {
+          if (
+            typeof el.scrollHeight === "number" &&
+            typeof el.clientHeight === "number" &&
+            el.scrollHeight > el.clientHeight + 80
+          ) {
+            const remaining = el.scrollHeight - el.clientHeight - (el.scrollTop || 0);
+            if (remaining > 40) {
+              hasMoreBelow = true;
+            }
+          }
+        }
+      }
+    }
+
+    const isCollapsed = !anyVisible;
+    const sidebarComplete = !isCollapsed && !isFiltered && !hasCollapsedGroups && !hasMoreBelow;
+    return {
+      is_collapsed: isCollapsed,
+      is_filtered: isFiltered,
+      sidebar_complete: sidebarComplete,
+    };
+  }
+
+  function extractSidebarSnapshot(adapter, doc = typeof document !== "undefined" ? document : null) {
+    if (!adapter || typeof adapter.extractSidebarConversationIds !== "function") {
+      return { visible_ids: [], is_collapsed: true, is_filtered: false, sidebar_complete: false };
+    }
+    const selectors = adapter.sidebarSelectors || ["nav", "aside", "[role='navigation']"];
+    const state = inspectSidebarState(selectors, doc);
+    if (state.is_collapsed || state.is_filtered) {
+      return { visible_ids: [], ...state, sidebar_complete: false };
+    }
+    const visibleIds = adapter.extractSidebarConversationIds(doc) || [];
+    return {
+      visible_ids: visibleIds,
+      ...state,
+    };
   }
 
   function buildMessageFromNode(node, role, domToMd) {
@@ -306,6 +397,87 @@
     return "gai_" + hashStr(seed);
   }
 
+  /**
+   * Item 4.4: Stable Google AI Studio conversation ID.
+   * Uses real /prompts/<id> when assigned; before assignment (e.g. /prompts/new_chat),
+   * never hashes mutable document.title—hashes first user turn text or a per-session draft ID.
+   */
+  let aiStudioSessionDraftId = "";
+  function resolveStableAiStudioId(urlStr, extractedMessages, doc = typeof document !== "undefined" ? document : null) {
+    const m = String(urlStr || "").match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
+    if (m && m[1] && !/^(new_chat|new|create)$/i.test(m[1])) {
+      return m[1];
+    }
+
+    if (doc && typeof doc.querySelector === "function") {
+      const attrNode = doc.querySelector("[data-prompt-id], [data-conversation-id]");
+      if (attrNode) {
+        const pid = (attrNode.getAttribute("data-prompt-id") || attrNode.getAttribute("data-conversation-id") || "").trim();
+        if (pid && !/^(new_chat|new)$/i.test(pid)) {
+          return pid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+        }
+      }
+      const canonical = doc.querySelector("link[rel='canonical']");
+      if (canonical) {
+        const href = canonical.getAttribute("href") || "";
+        const cm = href.match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
+        if (cm && cm[1] && !/^(new_chat|new|create)$/i.test(cm[1])) {
+          return cm[1];
+        }
+      }
+    }
+
+    if (Array.isArray(extractedMessages)) {
+      const firstUser = extractedMessages.find(
+        (msg) => msg && msg.role === "user" && (msg.content || (msg.attachments && msg.attachments.length))
+      );
+      if (firstUser) {
+        const seed = (firstUser.content || (firstUser.attachments[0] && firstUser.attachments[0].filename) || "")
+          .trim()
+          .replace(/\s+/g, " ")
+          .toLowerCase()
+          .slice(0, 160);
+        if (seed) return "aistudio_draft_" + hashStr(seed);
+      }
+    }
+
+    if (!aiStudioSessionDraftId) {
+      aiStudioSessionDraftId = "aistudio_draft_" + hashStr(String(urlStr || "").split("?")[0] + ":" + Date.now());
+    }
+    return aiStudioSessionDraftId;
+  }
+
+  function extractGoogleAiSidebarIds(doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const containers = [];
+    for (const sel of ["nav", "aside", "[role='navigation']", "[aria-label*='History']", "[aria-label*='紀錄']"]) {
+      doc.querySelectorAll(sel).forEach((el) => containers.push(el));
+    }
+    const scopes = containers.length > 0 ? containers : [doc];
+    const ids = new Set();
+
+    for (const scope of scopes) {
+      scope.querySelectorAll("[data-aim-thread-id], [data-thread-id], [data-conversation-id], a[href*='udm=50']").forEach((el) => {
+        const tid = (
+          (el.getAttribute && (el.getAttribute("data-aim-thread-id") || el.getAttribute("data-thread-id") || el.getAttribute("data-conversation-id"))) ||
+          ""
+        ).trim();
+        if (tid) {
+          ids.add(`gai_t_${tid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`);
+          return;
+        }
+        const href = (el.getAttribute && el.getAttribute("href")) || "";
+        if (href && /udm=50/i.test(href)) {
+          try {
+            const fullUrl = href.startsWith("http") ? href : `https://www.google.com${href.startsWith("/") ? "" : "/"}${href}`;
+            ids.add(resolveStableGoogleAiId(fullUrl, null, null));
+          } catch (_) {}
+        }
+      });
+    }
+    return Array.from(ids);
+  }
+
   const ADAPTERS = [
     {
       platform: "chatgpt",
@@ -378,13 +550,12 @@
       label: "Google AI Studio",
       match: (url) => /^https:\/\/aistudio\.google\.com\//i.test(url),
       getAccountId: (url) => detectGoogleAccountId(url),
-      getConversationId: (url) => {
-        const m = url.match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
-        return m ? m[1] : "aistudio_" + hashStr(url.split("?")[0] + document.title);
-      },
+      getConversationId: (url, extractedMessages) => resolveStableAiStudioId(url, extractedMessages),
       getTitle: () => (document.title || "Google AI Studio").replace(/\s*[-|]\s*Google AI Studio$/i, "").trim() || "AI Studio Prompt",
-      extractSidebarConversationIds: () =>
-        extractSidebarIdsByLinkRegex(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "ms-prompt-history"]),
+      sidebarSelectors: ["nav", "aside", "ms-prompt-history"],
+      extractSidebarConversationIds: (doc) =>
+        extractSidebarIdsByLinkRegex(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "ms-prompt-history"], doc)
+          .filter((id) => !/^(new_chat|new|create)$/i.test(id)),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "ms-chat-turn",
@@ -415,6 +586,8 @@
       getAccountId: (url) => detectGoogleAccountId(url),
       getConversationId: (url, extractedMessages) => resolveStableGoogleAiId(url, extractedMessages),
       getTitle: (extractedMessages) => inferGoogleAiTitle(location.href, extractedMessages),
+      sidebarSelectors: ["nav", "aside", "[role='navigation']", "[aria-label*='History']", "[aria-label*='紀錄']"],
+      extractSidebarConversationIds: (doc) => extractGoogleAiSidebarIds(doc),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
           "[data-attrid='aim_turn'], [data-scope-id='turn'], [data-aim-turn]",
@@ -621,6 +794,10 @@
     detectGoogleAccountId,
     inferGoogleAiTitle,
     resolveStableGoogleAiId,
+    resolveStableAiStudioId,
+    extractGoogleAiSidebarIds,
+    inspectSidebarState,
+    extractSidebarSnapshot,
     buildMessageFromNode,
     extractPlatformMessageId,
     isPageStreaming

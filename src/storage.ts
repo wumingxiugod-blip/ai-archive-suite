@@ -163,6 +163,8 @@ export interface StoredMessage {
   timestamp_source: "source" | "captured";
   platform_msg_id?: string;
   missing_strikes?: number;
+  partial_missing_strikes?: number;
+  pending_deletion?: boolean;
   edited_at?: string;
   previous_versions?: MessageVersion[];
   attachments: StoredAttachmentMeta[];
@@ -276,6 +278,9 @@ export interface ReconcileSidebarParams {
   account_id?: string;
   visible_external_ids: string[];
   threshold?: number;
+  sidebar_complete?: boolean;
+  is_filtered?: boolean;
+  is_collapsed?: boolean;
 }
 
 export interface ReconcileSidebarResult {
@@ -285,6 +290,8 @@ export interface ReconcileSidebarResult {
   present: number;
   pending_missing: number;
   auto_deleted: number;
+  protected_older?: number;
+  window_bounded?: boolean;
   deleted_ids: number[];
   skipped?: boolean;
   reason?: string;
@@ -388,6 +395,9 @@ function toStoredMessage(row: Record<string, unknown>): StoredMessage {
   if (row.platform_msg_id) msg.platform_msg_id = String(row.platform_msg_id);
   const strikes = Number(row.missing_strikes || 0);
   if (strikes > 0) msg.missing_strikes = strikes;
+  const partialStrikes = Number(row.partial_missing_strikes || 0);
+  if (partialStrikes > 0) msg.partial_missing_strikes = partialStrikes;
+  if (strikes > 0 || partialStrikes > 0) msg.pending_deletion = true;
   if (row.edited_at) msg.edited_at = String(row.edited_at);
   if (prevVers.length > 0) msg.previous_versions = prevVers;
   return msg;
@@ -478,6 +488,7 @@ export class ArchiveStorage {
         timestamp_source TEXT NOT NULL DEFAULT 'source',
         platform_msg_id TEXT NOT NULL DEFAULT '',
         missing_strikes INTEGER NOT NULL DEFAULT 0,
+        partial_missing_strikes INTEGER NOT NULL DEFAULT 0,
         edited_at TEXT NOT NULL DEFAULT '',
         previous_versions_json TEXT NOT NULL DEFAULT '[]',
         is_deleted INTEGER NOT NULL DEFAULT 0,
@@ -574,6 +585,9 @@ export class ArchiveStorage {
     }
     if (!msgCols.has("missing_strikes")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN missing_strikes INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!msgCols.has("partial_missing_strikes")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN partial_missing_strikes INTEGER NOT NULL DEFAULT 0;");
     }
     if (!msgCols.has("edited_at")) {
       this.db.exec("ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT '';");
@@ -953,7 +967,7 @@ export class ArchiveStorage {
         JSON.stringify({
           title: cleanTitle,
           account_id: acctKey,
-          msgs: msgs.map((m) => `${m.msg_hash}:${m.missing_strikes || 0}`),
+          msgs: msgs.map((m) => `${m.msg_hash}:${m.missing_strikes || 0}:${m.partial_missing_strikes || 0}`),
         }),
         24
       );
@@ -969,7 +983,7 @@ export class ArchiveStorage {
       const convIdFast = Number(existingRow.id);
       const pendingStrikesRow = this.db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND missing_strikes > 0"
+          "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND (missing_strikes > 0 OR partial_missing_strikes > 0)"
         )
         .get(convIdFast) as Record<string, unknown>;
       const hasPendingStrikes = Number(pendingStrikesRow?.cnt || 0) > 0;
@@ -1048,6 +1062,8 @@ export class ArchiveStorage {
         nm.first_seen_at = prev.first_seen_at || prev.created_at || now;
         nm.last_seen_at = now;
         nm.missing_strikes = 0;
+        nm.partial_missing_strikes = 0;
+        nm.pending_deletion = false;
         if (!nm.platform_msg_id && prev.platform_msg_id) {
           nm.platform_msg_id = prev.platform_msg_id;
         }
@@ -1246,11 +1262,15 @@ export class ArchiveStorage {
           sharpDropInCount
       );
 
-      // Pass 3: partial-snapshot preservation OR 2-strike deletion cooldown
+      // Pass 3: partial-snapshot preservation (with in-viewport pending strikes) OR 2-strike deletion cooldown
       const cooldownStrikes = Math.max(
         1,
         params.deletion_cooldown_strikes ?? (sourceType === "import" ? 1 : 2)
       );
+
+      const matchedPrevSeqs = Array.from(matchedPrev).map((pm) => pm.seq);
+      const minMatchedPrevSeq = matchedPrevSeqs.length > 0 ? Math.min(...matchedPrevSeqs) : -1;
+      const maxMatchedPrevSeq = matchedPrevSeqs.length > 0 ? Math.max(...matchedPrevSeqs) : -1;
 
       let finalActiveMsgs: StoredMessage[] = [...normalizedMsgs];
       const preservedPendingMsgs: StoredMessage[] = [];
@@ -1259,22 +1279,42 @@ export class ArchiveStorage {
         if (matchedPrev.has(pm)) continue;
 
         if (isPartialSnapshot) {
-          // Virtual-scrolled or streaming snapshot: preserve unmatched messages untouched without adding strikes
-          preservedPendingMsgs.push(pm);
+          // Only accumulate suspected-deletion strikes if the missing message sits strictly INSIDE
+          // the currently visible viewport range (never for messages scrolled above or below the viewport).
+          const insideVisibleSpan =
+            !params.is_streaming &&
+            matchedPrevSeqs.length >= 2 &&
+            pm.seq > minMatchedPrevSeq &&
+            pm.seq < maxMatchedPrevSeq;
+          if (insideVisibleSpan) {
+            preservedPendingMsgs.push({
+              ...pm,
+              partial_missing_strikes: (pm.partial_missing_strikes || 0) + 1,
+              pending_deletion: true,
+            });
+            pendingDeletionStrikes += 1;
+          } else {
+            preservedPendingMsgs.push(pm);
+          }
           continue;
         }
 
-        const nextStrikes = (pm.missing_strikes || 0) + 1;
+        // Full snapshot: if message already had suspected absence while scrolled, accelerate confirmation
+        const partialBoost = (pm.partial_missing_strikes || 0) >= 1 ? 1 : 0;
+        const nextStrikes = (pm.missing_strikes || 0) + 1 + partialBoost;
         if (nextStrikes < cooldownStrikes) {
           preservedPendingMsgs.push({
             ...pm,
             missing_strikes: nextStrikes,
+            pending_deletion: true,
           });
           pendingDeletionStrikes += 1;
         } else {
           deletedMsgs.push({
             ...pm,
             missing_strikes: 0,
+            partial_missing_strikes: 0,
+            pending_deletion: false,
             deleted_at: now,
           });
           deletedCount += 1;
@@ -1498,8 +1538,8 @@ export class ArchiveStorage {
     this.db.prepare("DELETE FROM messages WHERE conversation_id = ?").run(convId);
     const ins = this.db.prepare(
       `INSERT INTO messages
-       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, last_seen_at, timestamp_source, platform_msg_id, missing_strikes, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, last_seen_at, timestamp_source, platform_msg_id, missing_strikes, partial_missing_strikes, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const m of activeMsgs) {
@@ -1515,6 +1555,7 @@ export class ArchiveStorage {
         m.timestamp_source,
         m.platform_msg_id || "",
         m.missing_strikes || 0,
+        m.partial_missing_strikes || 0,
         m.edited_at || "",
         JSON.stringify((m.previous_versions || []).slice(-MAX_PREVIOUS_VERSIONS)),
         0,
@@ -1536,6 +1577,7 @@ export class ArchiveStorage {
         dm.last_seen_at || dm.first_seen_at,
         dm.timestamp_source,
         dm.platform_msg_id || "",
+        0,
         0,
         dm.edited_at || "",
         JSON.stringify((dm.previous_versions || []).slice(-MAX_PREVIOUS_VERSIONS)),
@@ -1718,9 +1760,42 @@ export class ArchiveStorage {
     const platformKey = (params.platform || "").trim().toLowerCase();
     const acctKey = sanitizeAccountId(params.account_id);
     const threshold = Math.max(1, Math.round(params.threshold ?? 2));
+    const sidebarComplete = params.sidebar_complete === true;
     const visibleSet = new Set(
       (params.visible_external_ids || []).map((id) => String(id || "").trim()).filter(Boolean)
     );
+
+    if (params.is_filtered) {
+      return {
+        platform: platformKey,
+        account_id: acctKey,
+        checked: 0,
+        present: 0,
+        pending_missing: 0,
+        auto_deleted: 0,
+        protected_older: 0,
+        window_bounded: !sidebarComplete,
+        deleted_ids: [],
+        skipped: true,
+        reason: "sidebar_filtered",
+      };
+    }
+
+    if (params.is_collapsed) {
+      return {
+        platform: platformKey,
+        account_id: acctKey,
+        checked: 0,
+        present: 0,
+        pending_missing: 0,
+        auto_deleted: 0,
+        protected_older: 0,
+        window_bounded: !sidebarComplete,
+        deleted_ids: [],
+        skipped: true,
+        reason: "sidebar_collapsed",
+      };
+    }
 
     if (!platformKey || visibleSet.size === 0) {
       return {
@@ -1730,6 +1805,8 @@ export class ArchiveStorage {
         present: 0,
         pending_missing: 0,
         auto_deleted: 0,
+        protected_older: 0,
+        window_bounded: !sidebarComplete,
         deleted_ids: [],
         skipped: true,
         reason: visibleSet.size === 0 ? "empty_visible_list" : "missing_platform",
@@ -1738,10 +1815,11 @@ export class ArchiveStorage {
 
     const activeConvs = this.db
       .prepare(
-        `SELECT id, external_id, sidebar_missing_strikes
+        `SELECT id, external_id, updated_at, last_seen_at, sidebar_missing_strikes
          FROM conversations
          WHERE platform = ? AND account_id = ? AND is_deleted = 0
-           AND source_type IN ('web', 'web+import')`
+           AND source_type IN ('web', 'web+import')
+         ORDER BY COALESCE(NULLIF(last_seen_at, ''), updated_at) DESC, id DESC`
       )
       .all(platformKey, acctKey) as Array<Record<string, unknown>>;
 
@@ -1749,6 +1827,7 @@ export class ArchiveStorage {
     let present = 0;
     let pendingMissing = 0;
     let autoDeleted = 0;
+    let protectedOlder = 0;
     const deletedIds: number[] = [];
 
     const markSeenStmt = this.db.prepare(
@@ -1758,32 +1837,91 @@ export class ArchiveStorage {
       "UPDATE conversations SET sidebar_missing_strikes = ? WHERE id = ?"
     );
 
-    for (const row of activeConvs) {
-      const convId = Number(row.id);
+    // Pass 1: Identify matched visible conversations & compute the oldest visible anchor timestamp
+    const matchedIndices = new Set<number>();
+    let windowOldestTs = "";
+    let windowOldestId = Number.MAX_SAFE_INTEGER;
+
+    activeConvs.forEach((row, idx) => {
       const extId = String(row.external_id || "");
       if (visibleSet.has(extId)) {
-        markSeenStmt.run(now, convId);
+        matchedIndices.add(idx);
+        const effTs = String(row.last_seen_at || row.updated_at || "");
+        const rowId = Number(row.id);
+        if (
+          !windowOldestTs ||
+          effTs < windowOldestTs ||
+          (effTs === windowOldestTs && rowId < windowOldestId)
+        ) {
+          windowOldestTs = effTs;
+          windowOldestId = rowId;
+        }
+        markSeenStmt.run(now, rowId);
         present += 1;
-      } else {
-        const nextStrikes = Number(row.sidebar_missing_strikes || 0) + 1;
-        if (nextStrikes >= threshold) {
-          this.softDeleteConversation(convId, "sidebar_reconcile");
-          autoDeleted += 1;
-          deletedIds.push(convId);
-        } else {
-          bumpStrikeStmt.run(nextStrikes, convId);
-          pendingMissing += 1;
+      }
+    });
+
+    // Safety guard: when the sidebar is NOT completely loaded, never strike anything if zero visible IDs match our DB
+    if (!sidebarComplete && present === 0) {
+      return {
+        platform: platformKey,
+        account_id: acctKey,
+        checked: 0,
+        present: 0,
+        pending_missing: 0,
+        auto_deleted: 0,
+        protected_older: activeConvs.length,
+        window_bounded: true,
+        deleted_ids: [],
+        skipped: true,
+        reason: "no_matched_anchor_in_window",
+      };
+    }
+
+    // Pass 2: Evaluate absence ONLY within the safe visible window (or full list if sidebar_complete=true)
+    const maxWindowRank = Math.max(visibleSet.size, 1);
+    let evaluatedCount = present;
+
+    activeConvs.forEach((row, idx) => {
+      if (matchedIndices.has(idx)) return;
+      const convId = Number(row.id);
+
+      if (!sidebarComplete) {
+        const effTs = String(row.last_seen_at || row.updated_at || "");
+        const isOlderThanVisibleWindow =
+          !windowOldestTs ||
+          effTs < windowOldestTs ||
+          (effTs === windowOldestTs && convId < windowOldestId);
+        const outsideTopVisibleCount = idx >= maxWindowRank;
+
+        if (isOlderThanVisibleWindow || outsideTopVisibleCount) {
+          // Conversation is older than the lowest visible sidebar item (lazy-loaded below the fold) -> protect!
+          protectedOlder += 1;
+          return;
         }
       }
-    }
+
+      evaluatedCount += 1;
+      const nextStrikes = Number(row.sidebar_missing_strikes || 0) + 1;
+      if (nextStrikes >= threshold) {
+        this.softDeleteConversation(convId, "sidebar_reconcile");
+        autoDeleted += 1;
+        deletedIds.push(convId);
+      } else {
+        bumpStrikeStmt.run(nextStrikes, convId);
+        pendingMissing += 1;
+      }
+    });
 
     return {
       platform: platformKey,
       account_id: acctKey,
-      checked: activeConvs.length,
+      checked: evaluatedCount,
       present,
       pending_missing: pendingMissing,
       auto_deleted: autoDeleted,
+      protected_older: protectedOlder,
+      window_bounded: !sidebarComplete,
       deleted_ids: deletedIds,
     };
   }
@@ -1945,11 +2083,21 @@ export class ArchiveStorage {
     return { items, total };
   }
 
-  getConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+  getConversation(
+    convId: number,
+    options?: { eventsLimit?: number; eventsOffset?: number }
+  ): (StoredConversation & {
+    events: AuditEvent[];
+    events_total: number;
+    events_has_more: boolean;
+  }) | null {
     const conv = this.db
       .prepare("SELECT * FROM conversations WHERE id = ?")
       .get(convId) as Record<string, unknown> | undefined;
     if (!conv) return null;
+
+    const eventsLimit = Math.max(1, Math.min(2000, options?.eventsLimit ?? 200));
+    const eventsOffset = Math.max(0, options?.eventsOffset ?? 0);
 
     const activeRows = this.db
       .prepare("SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC")
@@ -1959,9 +2107,13 @@ export class ArchiveStorage {
         "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 1 ORDER BY deleted_at ASC, seq ASC"
       )
       .all(convId) as Array<Record<string, unknown>>;
+    const eventCountRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM audit_events WHERE conversation_id = ?")
+      .get(convId) as Record<string, unknown>;
+    const eventsTotal = Number(eventCountRow?.cnt || 0);
     const eventRows = this.db
-      .prepare("SELECT * FROM audit_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 200")
-      .all(convId) as Array<Record<string, unknown>>;
+      .prepare("SELECT * FROM audit_events WHERE conversation_id = ? ORDER BY id DESC LIMIT ? OFFSET ?")
+      .all(convId, eventsLimit, eventsOffset) as Array<Record<string, unknown>>;
 
     return {
       id: Number(conv.id),
@@ -1983,6 +2135,8 @@ export class ArchiveStorage {
       messages: activeRows.map(toStoredMessage),
       deleted_messages: deletedRows.map(toDeletedMessage),
       events: eventRows.map((r) => this.rowToAuditEvent(r)),
+      events_total: eventsTotal,
+      events_has_more: eventsOffset + eventRows.length < eventsTotal,
     };
   }
 
@@ -2014,7 +2168,7 @@ export class ArchiveStorage {
     account_id?: string;
     limit?: number;
     offset?: number;
-  }): { items: AuditEvent[]; total: number } {
+  }): { items: AuditEvent[]; total: number; limit: number; offset: number; has_more: boolean } {
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
@@ -2049,6 +2203,9 @@ export class ArchiveStorage {
     return {
       items: rows.map((r) => this.rowToAuditEvent(r)),
       total: Number(cntRow?.cnt || 0),
+      limit,
+      offset,
+      has_more: offset + rows.length < Number(cntRow?.cnt || 0),
     };
   }
 
