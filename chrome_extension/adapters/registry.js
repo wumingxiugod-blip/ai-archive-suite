@@ -24,6 +24,44 @@
     return [];
   }
 
+  function normalizeDomTimestamp(raw) {
+    if (!raw) return "";
+    const s = String(raw).trim();
+    if (!s) return "";
+    if (/^\d{10,13}$/.test(s)) {
+      const n = Number(s);
+      const ms = s.length >= 13 ? n : n * 1000;
+      const d = new Date(ms);
+      return Number.isNaN(d.getTime()) ? "" : d.toISOString().replace(/\.\d{3}Z$/, "Z");
+    }
+    const parsed = Date.parse(s);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toISOString().replace(/\.\d{3}Z$/, "Z");
+    }
+    return "";
+  }
+
+  function extractDomTimestamp(node) {
+    if (!node || typeof node.getAttribute !== "function") return "";
+    const attrs = ["data-timestamp", "data-created-at", "data-message-time", "data-time"];
+    for (const attr of attrs) {
+      const val = normalizeDomTimestamp(node.getAttribute(attr));
+      if (val) return val;
+    }
+    if (typeof node.querySelector === "function") {
+      const timeEl = node.querySelector("time[datetime], [data-timestamp], [data-created-at]");
+      if (timeEl) {
+        const raw =
+          timeEl.getAttribute("datetime") ||
+          timeEl.getAttribute("data-timestamp") ||
+          timeEl.getAttribute("data-created-at");
+        const val = normalizeDomTimestamp(raw);
+        if (val) return val;
+      }
+    }
+    return "";
+  }
+
   function buildMessageFromNode(node, role, domToMd) {
     const res = domToMd(node);
     const markdown = (res.markdown || "").trim();
@@ -52,11 +90,17 @@
       });
     }
 
-    return {
+    const domTs = extractDomTimestamp(node);
+    const msg = {
       role,
       content: markdown,
       attachments
     };
+    if (domTs) {
+      msg.created_at = domTs;
+      msg.timestamp_source = "source";
+    }
+    return msg;
   }
 
   function extractAlternating(nodes, inferRole, domToMd) {

@@ -1,12 +1,13 @@
 /**
  * Chrome MV3 Background Service Worker:
- * - Relays conversation payloads to local Python daemon (http://127.0.0.1:18765)
+ * - Relays conversation payloads to local AI Archive Suite daemon (default http://127.0.0.1:18765, auto-fallback to :3000)
  * - Shows a crisp green "✓" badge on the extension icon when saved (or amber "Q" when queued offline)
  * - Fetches cross-origin CDN images on behalf of content scripts
  * - Maintains an offline queue in chrome.storage.local when the daemon is temporarily stopped
  */
 
 const DEFAULT_API_BASE = "http://127.0.0.1:18765";
+const FALLBACK_API_BASES = ["http://127.0.0.1:18765", "http://127.0.0.1:3000"];
 const QUEUE_KEY = "offlineQueue";
 const MAX_QUEUE_ITEMS = 50;
 
@@ -18,22 +19,72 @@ function setTabBadge(tabId, text, color) {
   } catch (_) {}
 }
 
+function normalizeBase(url) {
+  return String(url || DEFAULT_API_BASE).trim().replace(/\/+$/, "") || DEFAULT_API_BASE;
+}
+
 async function getApiBase() {
-  const { apiBase } = await chrome.storage.local.get({ apiBase: DEFAULT_API_BASE });
-  return (apiBase || DEFAULT_API_BASE).replace(/\/+$/, "");
+  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
+  return normalizeBase(apiBase || DEFAULT_API_BASE);
+}
+
+async function resolveWorkingApiBase() {
+  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
+  const candidates = [];
+  if (apiBase && apiBase.trim()) {
+    candidates.push(normalizeBase(apiBase));
+  }
+  for (const fallback of FALLBACK_API_BASES) {
+    if (!candidates.includes(fallback)) candidates.push(fallback);
+  }
+
+  for (const base of candidates) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 2000);
+      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      clearTimeout(timer);
+      if (res.ok) {
+        const data = await res.json();
+        if (!apiBase) {
+          await chrome.storage.local.set({ lastWorkingApiBase: base });
+        }
+        return { online: true, apiBase: base, data };
+      }
+    } catch (_) {
+      // try next candidate
+    }
+  }
+  return { online: false, apiBase: normalizeBase(apiBase || DEFAULT_API_BASE), data: null };
 }
 
 async function postToDaemon(payload) {
-  const base = await getApiBase();
-  const res = await fetch(`${base}/api/ingest`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+  const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
+  const candidates = [];
+  if (apiBase && apiBase.trim()) {
+    candidates.push(normalizeBase(apiBase));
+  } else {
+    candidates.push(...FALLBACK_API_BASES);
   }
-  return await res.json();
+
+  let lastErr = null;
+  for (const base of candidates) {
+    try {
+      const res = await fetch(`${base}/api/ingest`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      await chrome.storage.local.set({ lastWorkingApiBase: base });
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("Daemon unreachable");
 }
 
 async function enqueueOffline(payload) {
@@ -119,11 +170,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "CHECK_HEALTH") {
-    getApiBase()
-      .then((base) => fetch(`${base}/api/health`))
-      .then((r) => r.json())
-      .then((data) => sendResponse({ online: true, data }))
-      .catch(() => sendResponse({ online: false }));
+    resolveWorkingApiBase()
+      .then((res) => sendResponse(res))
+      .catch(() => sendResponse({ online: false, apiBase: DEFAULT_API_BASE }));
     return true;
   }
 

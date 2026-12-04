@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AI Archive Suite Connector",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "自動即時備份 9 大網頁版 AI 對話（含圖片與程式碼）至本機 AI Archive Suite 後台。",
   "permissions": [
     "storage",
@@ -11,6 +11,8 @@
   "host_permissions": [
     "http://127.0.0.1:18765/*",
     "http://localhost:18765/*",
+    "http://127.0.0.1:3000/*",
+    "http://localhost:3000/*",
     "https://chatgpt.com/*",
     "https://chat.openai.com/*",
     "https://claude.ai/*",

@@ -1,5 +1,8 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import sharp from "sharp";
 
 export const PLATFORM_LABELS: Record<string, string> = {
   google_ai: "Google AI Mode",
@@ -109,6 +112,7 @@ const MIME_TO_EXT: Record<string, string> = {
 export interface AttachmentInput {
   data_url?: string | null;
   raw_bytes?: Buffer;
+  local_path?: string;
   mime?: string;
   filename?: string;
   alt?: string;
@@ -121,9 +125,9 @@ export interface StoredAttachmentMeta {
   sha256: string;
   relpath: string;
   mime: string;
-  width?: number;
-  height?: number;
-  size_bytes?: number;
+  width: number;
+  height: number;
+  size_bytes: number;
   alt: string;
   deduplicated?: boolean;
 }
@@ -134,7 +138,14 @@ export interface MessageInput {
   content?: string;
   content_md?: string;
   created_at?: string;
+  timestamp_source?: "source" | "captured";
   attachments?: AttachmentInput[];
+}
+
+export interface MessageVersion {
+  content_md: string;
+  edited_at: string;
+  msg_hash: string;
 }
 
 export interface StoredMessage {
@@ -143,8 +154,42 @@ export interface StoredMessage {
   speaker: string;
   content_md: string;
   created_at: string;
+  first_seen_at: string;
+  timestamp_source: "source" | "captured";
+  edited_at?: string;
+  previous_versions?: MessageVersion[];
   attachments: StoredAttachmentMeta[];
   msg_hash: string;
+}
+
+export interface DeletedMessageRecord extends StoredMessage {
+  deleted_at: string;
+}
+
+export type AuditEventType =
+  | "conversation_created"
+  | "message_added"
+  | "message_edited"
+  | "message_deleted"
+  | "timestamp_enriched"
+  | "conversation_deleted"
+  | "conversation_restored";
+
+export interface AuditEvent {
+  id: number;
+  event_type: AuditEventType;
+  occurred_at: string;
+  recorded_at: string;
+  conversation_id: number;
+  platform: string;
+  account_id: string;
+  conversation_title: string;
+  role?: string;
+  speaker?: string;
+  seq?: number;
+  content_preview?: string;
+  previous_content?: string;
+  new_content?: string;
 }
 
 export interface StoredConversation {
@@ -157,10 +202,14 @@ export interface StoredConversation {
   source_type: string;
   created_at: string;
   updated_at: string;
+  is_deleted: boolean;
+  deleted_at: string;
   message_count: number;
+  deleted_message_count: number;
   folder_relpath: string;
   content_hash: string;
   messages: StoredMessage[];
+  deleted_messages: DeletedMessageRecord[];
 }
 
 export interface ConversationSummary {
@@ -173,20 +222,13 @@ export interface ConversationSummary {
   source_type: string;
   created_at: string;
   updated_at: string;
+  is_deleted: boolean;
+  deleted_at: string;
   message_count: number;
+  deleted_message_count: number;
   folder_relpath: string;
   content_hash: string;
   snippet: string;
-}
-
-export interface StoredAssetRecord {
-  sha256: string;
-  relpath: string;
-  original_mime: string;
-  stored_mime: string;
-  size_bytes: number;
-  created_at: string;
-  buffer: Buffer;
 }
 
 export interface UpsertConversationParams {
@@ -209,6 +251,9 @@ export interface UpsertResult {
   account_id?: string;
   folder_relpath?: string;
   message_count?: number;
+  enriched_timestamps?: number;
+  deleted_detected?: number;
+  edited_detected?: number;
 }
 
 export function utcNowIso(): string {
@@ -252,70 +297,53 @@ function guessExtension(mime: string, filename = ""): string {
   return MIME_TO_EXT[normalizedMime] || ".bin";
 }
 
-function escapeHtml(text: string): string {
-  return text.replace(/[&<>"']/g, (ch) => {
-    switch (ch) {
-      case "&":
-        return "&amp;";
-      case "<":
-        return "&lt;";
-      case ">":
-        return "&gt;";
-      case '"':
-        return "&quot;";
-      case "'":
-        return "&#39;";
-      default:
-        return ch;
-    }
-  });
+function normalizeForLooseMatch(text: string): string {
+  return text.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
-function escapeRegex(text: string): string {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
-function buildSearchSnippet(conv: StoredConversation, query: string): string {
-  const q = query.trim();
-  if (!q) return "";
-  const fullText = conv.messages.map((m) => m.content_md).join("\n\n");
-  if (!fullText) return "";
+function toStoredMessage(row: Record<string, unknown>): StoredMessage {
+  const prevVers = parseJsonSafe<MessageVersion[]>(row.previous_versions_json, []);
+  const msg: StoredMessage = {
+    seq: Number(row.seq ?? 0),
+    role: String(row.role ?? "assistant"),
+    speaker: String(row.speaker ?? ""),
+    content_md: String(row.content_md ?? ""),
+    created_at: String(row.created_at ?? ""),
+    first_seen_at: String(row.first_seen_at || row.created_at || ""),
+    timestamp_source: row.timestamp_source === "captured" ? "captured" : "source",
+    attachments: parseJsonSafe<StoredAttachmentMeta[]>(row.attachments_json, []),
+    msg_hash: String(row.msg_hash ?? ""),
+  };
+  if (row.edited_at) msg.edited_at = String(row.edited_at);
+  if (prevVers.length > 0) msg.previous_versions = prevVers;
+  return msg;
+}
 
-  const lowerFull = fullText.toLowerCase();
-  const terms = q.split(/\s+/).filter(Boolean);
-  let matchIdx = lowerFull.indexOf(q.toLowerCase());
-  if (matchIdx === -1 && terms.length > 0) {
-    matchIdx = lowerFull.indexOf(terms[0].toLowerCase());
-  }
-  if (matchIdx === -1) return "";
-
-  const start = Math.max(0, matchIdx - 40);
-  const end = Math.min(fullText.length, matchIdx + 120);
-  const slice = fullText.slice(start, end).replace(/\s+/g, " ");
-  const prefix = start > 0 ? "…" : "";
-  const suffix = end < fullText.length ? "…" : "";
-
-  let escaped = escapeHtml(`${prefix}${slice}${suffix}`);
-  const highlightTargets = terms.length > 1 ? terms : [q];
-  for (const term of highlightTargets) {
-    if (!term) continue;
-    const re = new RegExp(`(${escapeRegex(escapeHtml(term))})`, "gi");
-    escaped = escaped.replace(re, "<mark>$1</mark>");
-  }
-  return escaped;
+function toDeletedMessage(row: Record<string, unknown>): DeletedMessageRecord {
+  return {
+    ...toStoredMessage(row),
+    deleted_at: String(row.deleted_at ?? ""),
+  };
 }
 
 export class ArchiveStorage {
   archive_dir: string;
+  assets_dir: string;
+  db_path: string;
   convert_images_to_webp: boolean;
   webp_quality: number;
   save_raw_json: boolean;
 
-  private nextConvId = 1;
-  private conversations = new Map<number, StoredConversation>();
-  private convKeyIndex = new Map<string, number>();
-  private assetsByHash = new Map<string, StoredAssetRecord>();
-  private assetsByRelpath = new Map<string, StoredAssetRecord>();
+  private db: DatabaseSync;
 
   constructor(options?: {
     archive_dir?: string;
@@ -323,68 +351,343 @@ export class ArchiveStorage {
     webp_quality?: number;
     save_raw_json?: boolean;
   }) {
-    this.archive_dir = options?.archive_dir || path.resolve(process.cwd(), "AI_Archive");
+    this.archive_dir = path.resolve(options?.archive_dir || path.resolve(process.cwd(), "AI_Archive"));
+    this.assets_dir = path.join(this.archive_dir, "_assets");
+    this.db_path = path.join(this.archive_dir, "archive.db");
+
+    fs.mkdirSync(this.archive_dir, { recursive: true });
+    fs.mkdirSync(this.assets_dir, { recursive: true });
+
     this.convert_images_to_webp = options?.convert_images_to_webp ?? true;
     this.webp_quality = options?.webp_quality ?? 88;
     this.save_raw_json = options?.save_raw_json ?? true;
+
+    this.db = new DatabaseSync(this.db_path);
+    this.initDb();
   }
 
-  storeAssetBytes(
+  close(): void {
+    try {
+      this.db.close();
+    } catch {
+      // ignore if already closed
+    }
+  }
+
+  private initDb(): void {
+    this.db.exec("PRAGMA journal_mode=WAL;");
+    this.db.exec("PRAGMA foreign_keys=ON;");
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS conversations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        external_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        url TEXT DEFAULT '',
+        source_type TEXT DEFAULT 'web',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT NOT NULL DEFAULT '',
+        message_count INTEGER DEFAULT 0,
+        deleted_message_count INTEGER DEFAULT 0,
+        folder_relpath TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        UNIQUE(platform, account_id, external_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        speaker TEXT NOT NULL DEFAULT '',
+        content_md TEXT NOT NULL,
+        created_at TEXT NOT NULL DEFAULT '',
+        first_seen_at TEXT NOT NULL DEFAULT '',
+        timestamp_source TEXT NOT NULL DEFAULT 'source',
+        edited_at TEXT NOT NULL DEFAULT '',
+        previous_versions_json TEXT NOT NULL DEFAULT '[]',
+        is_deleted INTEGER NOT NULL DEFAULT 0,
+        deleted_at TEXT NOT NULL DEFAULT '',
+        attachments_json TEXT NOT NULL DEFAULT '[]',
+        msg_hash TEXT NOT NULL,
+        FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_messages_conv
+        ON messages(conversation_id, is_deleted, seq);
+
+      CREATE TABLE IF NOT EXISTS assets (
+        sha256 TEXT PRIMARY KEY,
+        relpath TEXT NOT NULL,
+        original_mime TEXT DEFAULT '',
+        stored_mime TEXT DEFAULT '',
+        width INTEGER DEFAULT 0,
+        height INTEGER DEFAULT 0,
+        size_bytes INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS audit_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        occurred_at TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        conversation_id INTEGER NOT NULL,
+        platform TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        conversation_title TEXT NOT NULL,
+        role TEXT DEFAULT '',
+        speaker TEXT DEFAULT '',
+        seq INTEGER DEFAULT -1,
+        content_preview TEXT DEFAULT '',
+        previous_content TEXT DEFAULT '',
+        new_content TEXT DEFAULT ''
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_audit_conv ON audit_events(conversation_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_events(event_type, id DESC);
+    `);
+
+    this.migrateColumnsIfNeeded();
+    this.ensureFtsTable();
+  }
+
+  private migrateColumnsIfNeeded(): void {
+    const convCols = new Set(
+      (this.db.prepare("PRAGMA table_info(conversations)").all() as Array<Record<string, unknown>>).map(
+        (r) => String(r.name)
+      )
+    );
+    if (!convCols.has("account_id")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';");
+    }
+    if (!convCols.has("is_deleted")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!convCols.has("deleted_at")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';");
+    }
+    if (!convCols.has("deleted_message_count")) {
+      this.db.exec("ALTER TABLE conversations ADD COLUMN deleted_message_count INTEGER DEFAULT 0;");
+    }
+
+    const msgCols = new Set(
+      (this.db.prepare("PRAGMA table_info(messages)").all() as Array<Record<string, unknown>>).map(
+        (r) => String(r.name)
+      )
+    );
+    if (!msgCols.has("speaker")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN speaker TEXT NOT NULL DEFAULT '';");
+    }
+    if (!msgCols.has("first_seen_at")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT '';");
+    }
+    if (!msgCols.has("timestamp_source")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN timestamp_source TEXT NOT NULL DEFAULT 'source';");
+    }
+    if (!msgCols.has("edited_at")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT '';");
+    }
+    if (!msgCols.has("previous_versions_json")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN previous_versions_json TEXT NOT NULL DEFAULT '[]';");
+    }
+    if (!msgCols.has("is_deleted")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!msgCols.has("deleted_at")) {
+      this.db.exec("ALTER TABLE messages ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';");
+    }
+  }
+
+  private ensureFtsTable(): void {
+    const ftsRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='conversations_fts'")
+      .get() as Record<string, unknown> | undefined;
+    const ftsSql = ftsRow ? String(ftsRow.sql || "") : "";
+    if (ftsRow && ftsSql.includes("account_id")) return;
+
+    if (ftsRow) {
+      this.db.exec("DROP TABLE conversations_fts;");
+    }
+
+    this.db.exec(`
+      CREATE VIRTUAL TABLE conversations_fts USING fts5(
+        conversation_id UNINDEXED,
+        platform,
+        account_id,
+        title,
+        full_text,
+        tokenize='unicode61'
+      );
+    `);
+
+    const convs = this.db
+      .prepare("SELECT id, platform, account_id, title FROM conversations")
+      .all() as Array<Record<string, unknown>>;
+    const getMsgs = this.db.prepare(
+      "SELECT content_md FROM messages WHERE conversation_id = ? ORDER BY is_deleted ASC, seq ASC"
+    );
+    const insFts = this.db.prepare(
+      "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (const c of convs) {
+      const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
+      const fullText = msgs.map((m) => String(m.content_md || "")).join("\n\n");
+      insFts.run(
+        Number(c.id),
+        String(c.platform),
+        String(c.account_id),
+        String(c.title),
+        fullText
+      );
+    }
+  }
+
+  private recordEvent(event: Omit<AuditEvent, "id" | "recorded_at">): void {
+    this.db
+      .prepare(
+        `INSERT INTO audit_events
+        (event_type, occurred_at, recorded_at, conversation_id, platform, account_id, conversation_title, role, speaker, seq, content_preview, previous_content, new_content)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        event.event_type,
+        event.occurred_at,
+        utcNowIso(),
+        event.conversation_id,
+        event.platform,
+        event.account_id,
+        event.conversation_title,
+        event.role || "",
+        event.speaker || "",
+        event.seq ?? -1,
+        event.content_preview || "",
+        event.previous_content || "",
+        event.new_content || ""
+      );
+  }
+
+  async storeAssetBytes(
     rawBytes: Buffer,
     mime = "image/png",
     filename = "",
     alt = ""
-  ): StoredAttachmentMeta | null {
+  ): Promise<StoredAttachmentMeta | null> {
     if (!rawBytes || rawBytes.length === 0) return null;
 
     const digest = crypto.createHash("sha256").update(rawBytes).digest("hex");
-    const existing = this.assetsByHash.get(digest);
+    const existing = this.db
+      .prepare(
+        "SELECT sha256, relpath, original_mime, stored_mime, width, height, size_bytes FROM assets WHERE sha256 = ?"
+      )
+      .get(digest) as Record<string, unknown> | undefined;
+
     if (existing) {
       return {
-        sha256: existing.sha256,
-        relpath: existing.relpath,
-        mime: existing.stored_mime,
-        width: 0,
-        height: 0,
-        size_bytes: existing.size_bytes,
+        sha256: String(existing.sha256),
+        relpath: String(existing.relpath),
+        mime: String(existing.stored_mime || mime),
+        width: Number(existing.width || 0),
+        height: Number(existing.height || 0),
+        size_bytes: Number(existing.size_bytes || 0),
         alt: alt || filename || "image",
         deduplicated: true,
       };
     }
 
-    const storedMime = mime || guessMimeFromFilename(filename);
-    const ext = guessExtension(storedMime, filename);
-    const relpath = `_assets/${digest.slice(0, 2)}/${digest}${ext}`;
-    const record: StoredAssetRecord = {
-      sha256: digest,
-      relpath,
-      original_mime: mime || storedMime,
-      stored_mime: storedMime,
-      size_bytes: rawBytes.length,
-      created_at: utcNowIso(),
-      buffer: rawBytes,
-    };
+    let storedBytes = rawBytes;
+    const sniffed = sniffMimeFromBytes(rawBytes);
+    let storedMime =
+      mime ||
+      (filename ? guessMimeFromFilename(filename) : "") ||
+      sniffed?.mime ||
+      "application/octet-stream";
+    if (storedMime === "application/octet-stream" && sniffed) {
+      storedMime = sniffed.mime;
+    }
+    let ext = guessExtension(storedMime, filename);
+    let width = 0;
+    let height = 0;
 
-    this.assetsByHash.set(digest, record);
-    this.assetsByRelpath.set(relpath, record);
+    const isRasterImage =
+      storedMime.startsWith("image/") &&
+      storedMime !== "image/svg+xml";
+
+    if (isRasterImage) {
+      try {
+        const meta = await sharp(rawBytes, { animated: true }).metadata();
+        width = meta.width || 0;
+        height = meta.height || 0;
+        const isAnimated = (meta.pages || 1) > 1;
+        const isConvertible =
+          this.convert_images_to_webp &&
+          !isAnimated &&
+          storedMime !== "image/webp" &&
+          storedMime !== "image/gif";
+
+        if (isConvertible) {
+          const webpBuf = await sharp(rawBytes)
+            .webp({ quality: this.webp_quality, effort: 4 })
+            .toBuffer();
+          if (webpBuf.length > 0 && webpBuf.length < rawBytes.length) {
+            storedBytes = webpBuf;
+            storedMime = "image/webp";
+            ext = ".webp";
+          }
+        }
+      } catch {
+        // Keep original bytes if image metadata/conversion fails
+      }
+    }
+
+    const subdir = path.join(this.assets_dir, digest.slice(0, 2));
+    fs.mkdirSync(subdir, { recursive: true });
+    const outFile = path.join(subdir, `${digest}${ext}`);
+    if (!fs.existsSync(outFile)) {
+      fs.writeFileSync(outFile, storedBytes);
+    }
+
+    const relpath = `_assets/${digest.slice(0, 2)}/${digest}${ext}`;
+    const now = utcNowIso();
+
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO assets
+        (sha256, relpath, original_mime, stored_mime, width, height, size_bytes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        digest,
+        relpath,
+        mime || storedMime,
+        storedMime,
+        width,
+        height,
+        storedBytes.length,
+        now
+      );
 
     return {
       sha256: digest,
       relpath,
       mime: storedMime,
-      width: 0,
-      height: 0,
-      size_bytes: rawBytes.length,
+      width,
+      height,
+      size_bytes: storedBytes.length,
       alt: alt || filename || "image",
       deduplicated: false,
     };
   }
 
-  storeAssetDataUrl(
+  async storeAssetDataUrl(
     dataUrl: string,
     filename = "",
     alt = ""
-  ): StoredAttachmentMeta | null {
+  ): Promise<StoredAttachmentMeta | null> {
     if (!dataUrl) return null;
     let mime = "image/png";
     let b64Part = dataUrl;
@@ -397,20 +700,32 @@ export class ArchiveStorage {
     try {
       const raw = Buffer.from(b64Part, "base64");
       if (raw.length === 0) return null;
-      return this.storeAssetBytes(raw, mime, filename, alt);
+      return await this.storeAssetBytes(raw, mime, filename, alt);
     } catch {
       return null;
     }
   }
 
-  getAsset(assetPath: string): StoredAssetRecord | null {
-    const clean = assetPath.replace(/^\/+/, "");
+  resolveAssetFile(assetPath: string): { filePath: string; mime: string } | null {
+    let clean = assetPath.replace(/^\/+/, "");
     if (!clean || clean.includes("..")) return null;
-    const normalized = clean.startsWith("_assets/") ? clean : `_assets/${clean}`;
-    return this.assetsByRelpath.get(normalized) || null;
+    if (clean.startsWith("_assets/")) {
+      clean = clean.slice("_assets/".length);
+    }
+    const target = path.resolve(this.assets_dir, clean);
+    const rootResolved = path.resolve(this.assets_dir);
+    if (!target.startsWith(rootResolved + path.sep) || !fs.existsSync(target)) {
+      return null;
+    }
+    const rel = `_assets/${clean.replace(/\\/g, "/")}`;
+    const row = this.db
+      .prepare("SELECT stored_mime FROM assets WHERE relpath = ?")
+      .get(rel) as Record<string, unknown> | undefined;
+    const mime = row?.stored_mime ? String(row.stored_mime) : guessMimeFromFilename(target);
+    return { filePath: target, mime };
   }
 
-  upsertConversation(params: UpsertConversationParams): UpsertResult {
+  async upsertConversation(params: UpsertConversationParams): Promise<UpsertResult> {
     const platformKey =
       (params.platform || "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") ||
       "unknown";
@@ -426,13 +741,15 @@ export class ArchiveStorage {
     const createdAt = params.created_at || now;
     const updatedAt = params.updated_at || now;
 
-    const indexKey = `${platformKey}::${acctKey}::${extId}`;
-    const existingId = this.convKeyIndex.get(indexKey);
-    const existing = existingId !== undefined ? this.conversations.get(existingId) : undefined;
+    const existingRow = this.db
+      .prepare(
+        "SELECT * FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?"
+      )
+      .get(platformKey, acctKey, extId) as Record<string, unknown> | undefined;
 
     let targetFolderRelpath: string;
-    if (existing) {
-      targetFolderRelpath = existing.folder_relpath;
+    if (existingRow) {
+      targetFolderRelpath = String(existingRow.folder_relpath);
     } else {
       const datePrefix = createdAt.length >= 10 ? createdAt.slice(0, 10) : now.slice(0, 10);
       const folderName = `${datePrefix}_${sanitizeFilename(cleanTitle)}_${shortHash(extId, 6)}`;
@@ -450,26 +767,38 @@ export class ArchiveStorage {
       const role = String(msg.role || "assistant").trim().toLowerCase();
       const speaker = String(msg.speaker || "").trim();
       let contentMd = String(msg.content ?? msg.content_md ?? "").trim();
-      const msgCreated = String(msg.created_at || "");
+      const rawCreated = String(msg.created_at || "").trim();
       const storedAttachments: StoredAttachmentMeta[] = [];
 
       for (const att of msg.attachments || []) {
         if (!att || typeof att !== "object") continue;
         let meta: StoredAttachmentMeta | null = null;
         if (att.data_url) {
-          meta = this.storeAssetDataUrl(att.data_url, att.filename || "", att.alt || "");
+          meta = await this.storeAssetDataUrl(att.data_url, att.filename || "", att.alt || "");
         } else if (att.raw_bytes) {
-          meta = this.storeAssetBytes(
+          meta = await this.storeAssetBytes(
             att.raw_bytes,
             att.mime || "",
             att.filename || "",
             att.alt || ""
+          );
+        } else if (att.local_path && fs.existsSync(att.local_path)) {
+          const rawFile = fs.readFileSync(att.local_path);
+          const fname = path.basename(att.local_path);
+          meta = await this.storeAssetBytes(
+            rawFile,
+            att.mime || guessMimeFromFilename(fname),
+            fname,
+            att.alt || fname
           );
         } else if (att.relpath) {
           meta = {
             sha256: att.sha256 || "",
             relpath: att.relpath,
             mime: att.mime || "image/png",
+            width: 0,
+            height: 0,
+            size_bytes: 0,
             alt: att.alt || "image",
           };
         }
@@ -494,12 +823,24 @@ export class ArchiveStorage {
         16
       );
 
+      // Determine timestamp_source: explicit DOM/import source > captured fallback
+      let timestampSource: "source" | "captured";
+      if (!rawCreated) {
+        timestampSource = "captured";
+      } else if (msg.timestamp_source === "source" || msg.timestamp_source === "captured") {
+        timestampSource = msg.timestamp_source;
+      } else {
+        timestampSource = sourceType === "web" || sourceType === "web_captured" ? "captured" : "source";
+      }
+
       normalizedMsgs.push({
         seq: normalizedMsgs.length,
         role,
         speaker,
         content_md: contentMd,
-        created_at: msgCreated,
+        created_at: rawCreated || now,
+        first_seen_at: now,
+        timestamp_source: timestampSource,
         attachments: storedAttachments,
         msg_hash: msgHash,
       });
@@ -518,38 +859,358 @@ export class ArchiveStorage {
       24
     );
 
-    if (existing && existing.content_hash === contentHash) {
-      return {
-        status: "unchanged",
-        conversation_id: existing.id,
-        platform: platformKey,
-        account_id: acctKey,
-        folder_relpath: existing.folder_relpath,
-        message_count: normalizedMsgs.length,
-      };
+    // Check if an existing conversation has identical content AND no timestamp upgrades needed
+    if (
+      existingRow &&
+      String(existingRow.content_hash) === contentHash &&
+      Number(existingRow.is_deleted || 0) === 0
+    ) {
+      const incomingHasSourceTs = normalizedMsgs.some((m) => m.timestamp_source === "source");
+      if (!incomingHasSourceTs) {
+        return {
+          status: "unchanged",
+          conversation_id: Number(existingRow.id),
+          platform: platformKey,
+          account_id: acctKey,
+          folder_relpath: String(existingRow.folder_relpath),
+          message_count: normalizedMsgs.length,
+        };
+      }
+      const existingCaptured = this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM messages WHERE conversation_id = ? AND is_deleted = 0 AND timestamp_source = 'captured'"
+        )
+        .get(Number(existingRow.id)) as Record<string, unknown>;
+      if (Number(existingCaptured?.cnt || 0) === 0) {
+        return {
+          status: "unchanged",
+          conversation_id: Number(existingRow.id),
+          platform: platformKey,
+          account_id: acctKey,
+          folder_relpath: String(existingRow.folder_relpath),
+          message_count: normalizedMsgs.length,
+        };
+      }
     }
 
-    if (existing) {
-      existing.title = cleanTitle;
-      existing.url = url;
-      existing.source_type = sourceType;
-      existing.updated_at = updatedAt;
-      existing.message_count = normalizedMsgs.length;
-      existing.content_hash = contentHash;
-      existing.messages = normalizedMsgs;
+    if (existingRow) {
+      const convId = Number(existingRow.id);
+      const prevActiveRows = this.db
+        .prepare(
+          "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC"
+        )
+        .all(convId) as Array<Record<string, unknown>>;
+      const prevDeletedRows = this.db
+        .prepare(
+          "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 1 ORDER BY deleted_at ASC, seq ASC"
+        )
+        .all(convId) as Array<Record<string, unknown>>;
+
+      const prevMsgs = prevActiveRows.map(toStoredMessage);
+      const deletedMsgs: DeletedMessageRecord[] = prevDeletedRows.map(toDeletedMessage);
+
+      const prevQueuesByHash = new Map<string, StoredMessage[]>();
+      const prevQueuesByLoose = new Map<string, StoredMessage[]>();
+      for (const pm of prevMsgs) {
+        const hList = prevQueuesByHash.get(pm.msg_hash) || [];
+        hList.push(pm);
+        prevQueuesByHash.set(pm.msg_hash, hList);
+
+        const looseKey = `${pm.role}::${normalizeForLooseMatch(pm.content_md)}`;
+        const lList = prevQueuesByLoose.get(looseKey) || [];
+        lList.push(pm);
+        prevQueuesByLoose.set(looseKey, lList);
+      }
+
+      const matchedPrev = new Set<StoredMessage>();
+      const matchedNextIndices = new Set<number>();
+      let enrichedCount = 0;
+      let editedCount = 0;
+      let deletedCount = 0;
+
+      const applyMatchedPrevious = (nm: StoredMessage, prev: StoredMessage) => {
+        nm.first_seen_at = prev.first_seen_at || prev.created_at || now;
+        if (prev.edited_at) nm.edited_at = prev.edited_at;
+        if (prev.previous_versions && prev.previous_versions.length > 0) {
+          nm.previous_versions = [...prev.previous_versions];
+        }
+        // Live-capture x official-import timestamp enrichment:
+        // Upgrade "captured" -> "source" when official import provides a real platform timestamp,
+        // and NEVER downgrade an existing "source" timestamp to a "captured" one!
+        if (prev.timestamp_source === "captured" && nm.timestamp_source === "source" && nm.created_at) {
+          enrichedCount += 1;
+          this.recordEvent({
+            event_type: "timestamp_enriched",
+            occurred_at: nm.created_at,
+            conversation_id: convId,
+            platform: platformKey,
+            account_id: acctKey,
+            conversation_title: cleanTitle,
+            role: nm.role,
+            speaker: nm.speaker,
+            seq: nm.seq,
+            content_preview: `以官方匯入時間補齊：${prev.created_at} → ${nm.created_at}`,
+          });
+        } else if (prev.timestamp_source === "source" || nm.timestamp_source === "captured") {
+          nm.created_at = prev.created_at;
+          nm.timestamp_source = prev.timestamp_source;
+        }
+      };
+
+      // Pass 1a: exact msg_hash match
+      normalizedMsgs.forEach((nm, idx) => {
+        const q = prevQueuesByHash.get(nm.msg_hash);
+        if (q && q.length > 0) {
+          const prev = q.shift()!;
+          matchedPrev.add(prev);
+          matchedNextIndices.add(idx);
+          applyMatchedPrevious(nm, prev);
+        }
+      });
+
+      // Pass 1b: loose role+normalized-text match (handles web live-capture vs official import minor diffs)
+      normalizedMsgs.forEach((nm, idx) => {
+        if (matchedNextIndices.has(idx)) return;
+        const looseKey = `${nm.role}::${normalizeForLooseMatch(nm.content_md)}`;
+        const q = prevQueuesByLoose.get(looseKey);
+        if (q) {
+          const prev = q.find((candidate) => !matchedPrev.has(candidate));
+          if (prev) {
+            matchedPrev.add(prev);
+            matchedNextIndices.add(idx);
+            applyMatchedPrevious(nm, prev);
+          }
+        }
+      });
+
+      const unmatchedPrevBySeqRole = new Map<string, StoredMessage>();
+      for (const pm of prevMsgs) {
+        if (!matchedPrev.has(pm)) {
+          unmatchedPrevBySeqRole.set(`${pm.seq}::${pm.role}`, pm);
+        }
+      }
+
+      // Pass 2: edits (same seq + role) and new additions
+      normalizedMsgs.forEach((nm, idx) => {
+        if (matchedNextIndices.has(idx)) return;
+        const slotKey = `${nm.seq}::${nm.role}`;
+        const prevSlot = unmatchedPrevBySeqRole.get(slotKey);
+        if (prevSlot) {
+          matchedPrev.add(prevSlot);
+          unmatchedPrevBySeqRole.delete(slotKey);
+          nm.first_seen_at = prevSlot.first_seen_at || prevSlot.created_at || now;
+          if (prevSlot.timestamp_source === "source" || nm.timestamp_source === "captured") {
+            nm.created_at = prevSlot.created_at;
+            nm.timestamp_source = prevSlot.timestamp_source;
+          }
+          nm.edited_at = now;
+          nm.previous_versions = [
+            ...(prevSlot.previous_versions || []),
+            {
+              content_md: prevSlot.content_md,
+              edited_at: now,
+              msg_hash: prevSlot.msg_hash,
+            },
+          ];
+          editedCount += 1;
+          this.recordEvent({
+            event_type: "message_edited",
+            occurred_at: now,
+            conversation_id: convId,
+            platform: platformKey,
+            account_id: acctKey,
+            conversation_title: cleanTitle,
+            role: nm.role,
+            speaker: nm.speaker,
+            seq: nm.seq,
+            content_preview: nm.content_md.slice(0, 140),
+            previous_content: prevSlot.content_md,
+            new_content: nm.content_md,
+          });
+        } else {
+          this.recordEvent({
+            event_type: "message_added",
+            occurred_at: nm.created_at || now,
+            conversation_id: convId,
+            platform: platformKey,
+            account_id: acctKey,
+            conversation_title: cleanTitle,
+            role: nm.role,
+            speaker: nm.speaker,
+            seq: nm.seq,
+            content_preview: nm.content_md.slice(0, 140),
+            new_content: nm.content_md,
+          });
+        }
+      });
+
+      // Pass 3: append-only soft-delete for any previous active messages missing from new snapshot
+      for (const pm of prevMsgs) {
+        if (matchedPrev.has(pm)) continue;
+        deletedMsgs.push({
+          ...pm,
+          deleted_at: now,
+        });
+        deletedCount += 1;
+        this.recordEvent({
+          event_type: "message_deleted",
+          occurred_at: now,
+          conversation_id: convId,
+          platform: platformKey,
+          account_id: acctKey,
+          conversation_title: cleanTitle,
+          role: pm.role,
+          speaker: pm.speaker,
+          seq: pm.seq,
+          content_preview: pm.content_md.slice(0, 140),
+          previous_content: pm.content_md,
+        });
+      }
+
+      const wasDeleted = Number(existingRow.is_deleted || 0) === 1;
+      if (wasDeleted) {
+        this.recordEvent({
+          event_type: "conversation_restored",
+          occurred_at: now,
+          conversation_id: convId,
+          platform: platformKey,
+          account_id: acctKey,
+          conversation_title: cleanTitle,
+        });
+      }
+
+      // Preserve earliest created_at (e.g. if official import has earlier historical created_at)
+      const existingCreated = String(existingRow.created_at || "");
+      const mergedCreatedAt =
+        sourceType === "import" && params.created_at && (!existingCreated || params.created_at < existingCreated)
+          ? params.created_at
+          : existingCreated || createdAt;
+      const mergedUrl = url || String(existingRow.url || "");
+      const mergedSourceType =
+        String(existingRow.source_type) === "web" && sourceType === "import"
+          ? "web+import"
+          : String(existingRow.source_type) === "import" && sourceType === "web"
+            ? "web+import"
+            : sourceType;
+
+      this.db.exec("BEGIN IMMEDIATE;");
+      try {
+        this.db
+          .prepare(
+            `UPDATE conversations
+             SET title = ?, url = ?, source_type = ?, created_at = ?, updated_at = ?,
+                 is_deleted = 0, deleted_at = '', message_count = ?, deleted_message_count = ?, content_hash = ?
+             WHERE id = ?`
+          )
+          .run(
+            cleanTitle,
+            mergedUrl,
+            mergedSourceType,
+            mergedCreatedAt,
+            updatedAt,
+            normalizedMsgs.length,
+            deletedMsgs.length,
+            contentHash,
+            convId
+          );
+
+        this.replaceConversationMessages(convId, normalizedMsgs, deletedMsgs);
+        this.updateFts(convId, platformKey, acctKey, cleanTitle, normalizedMsgs, deletedMsgs);
+        this.db.exec("COMMIT;");
+      } catch (err) {
+        this.db.exec("ROLLBACK;");
+        throw err;
+      }
+
+      this.writeFiles({
+        folder_relpath: targetFolderRelpath,
+        platform: platformKey,
+        account_id: acctKey,
+        external_id: extId,
+        title: cleanTitle,
+        url: mergedUrl,
+        source_type: mergedSourceType,
+        created_at: mergedCreatedAt,
+        updated_at: updatedAt,
+        is_deleted: false,
+        deleted_at: "",
+        messages: normalizedMsgs,
+        deleted_messages: deletedMsgs,
+      });
+
       return {
         status: "updated",
-        conversation_id: existing.id,
+        conversation_id: convId,
         platform: platformKey,
         account_id: acctKey,
-        folder_relpath: existing.folder_relpath,
+        folder_relpath: targetFolderRelpath,
         message_count: normalizedMsgs.length,
+        enriched_timestamps: enrichedCount,
+        deleted_detected: deletedCount,
+        edited_detected: editedCount,
       };
     }
 
-    const convId = this.nextConvId++;
-    const conv: StoredConversation = {
-      id: convId,
+    // Create brand-new conversation
+    let convId = 0;
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const insertRes = this.db
+        .prepare(
+          `INSERT INTO conversations
+           (platform, account_id, external_id, title, url, source_type, created_at, updated_at, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, 0, ?, ?)`
+        )
+        .run(
+          platformKey,
+          acctKey,
+          extId,
+          cleanTitle,
+          url,
+          sourceType,
+          createdAt,
+          updatedAt,
+          normalizedMsgs.length,
+          targetFolderRelpath,
+          contentHash
+        );
+      convId = Number(insertRes.lastInsertRowid);
+      this.replaceConversationMessages(convId, normalizedMsgs, []);
+      this.updateFts(convId, platformKey, acctKey, cleanTitle, normalizedMsgs, []);
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+
+    this.recordEvent({
+      event_type: "conversation_created",
+      occurred_at: createdAt,
+      conversation_id: convId,
+      platform: platformKey,
+      account_id: acctKey,
+      conversation_title: cleanTitle,
+      content_preview: `${normalizedMsgs.length} 則訊息`,
+    });
+
+    for (const m of normalizedMsgs) {
+      this.recordEvent({
+        event_type: "message_added",
+        occurred_at: m.created_at || createdAt,
+        conversation_id: convId,
+        platform: platformKey,
+        account_id: acctKey,
+        conversation_title: cleanTitle,
+        role: m.role,
+        speaker: m.speaker,
+        seq: m.seq,
+        content_preview: m.content_md.slice(0, 140),
+        new_content: m.content_md,
+      });
+    }
+
+    this.writeFiles({
+      folder_relpath: targetFolderRelpath,
       platform: platformKey,
       account_id: acctKey,
       external_id: extId,
@@ -558,14 +1219,11 @@ export class ArchiveStorage {
       source_type: sourceType,
       created_at: createdAt,
       updated_at: updatedAt,
-      message_count: normalizedMsgs.length,
-      folder_relpath: targetFolderRelpath,
-      content_hash: contentHash,
+      is_deleted: false,
+      deleted_at: "",
       messages: normalizedMsgs,
-    };
-
-    this.conversations.set(convId, conv);
-    this.convKeyIndex.set(indexKey, convId);
+      deleted_messages: [],
+    });
 
     return {
       status: "created",
@@ -577,134 +1235,555 @@ export class ArchiveStorage {
     };
   }
 
+  private replaceConversationMessages(
+    convId: number,
+    activeMsgs: StoredMessage[],
+    deletedMsgs: DeletedMessageRecord[]
+  ): void {
+    this.db.prepare("DELETE FROM messages WHERE conversation_id = ?").run(convId);
+    const ins = this.db.prepare(
+      `INSERT INTO messages
+       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, timestamp_source, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const m of activeMsgs) {
+      ins.run(
+        convId,
+        m.seq,
+        m.role,
+        m.speaker,
+        m.content_md,
+        m.created_at,
+        m.first_seen_at,
+        m.timestamp_source,
+        m.edited_at || "",
+        JSON.stringify(m.previous_versions || []),
+        0,
+        "",
+        JSON.stringify(m.attachments || []),
+        m.msg_hash
+      );
+    }
+
+    for (const dm of deletedMsgs) {
+      ins.run(
+        convId,
+        dm.seq,
+        dm.role,
+        dm.speaker,
+        dm.content_md,
+        dm.created_at,
+        dm.first_seen_at,
+        dm.timestamp_source,
+        dm.edited_at || "",
+        JSON.stringify(dm.previous_versions || []),
+        1,
+        dm.deleted_at,
+        JSON.stringify(dm.attachments || []),
+        dm.msg_hash
+      );
+    }
+  }
+
+  private updateFts(
+    convId: number,
+    platform: string,
+    accountId: string,
+    title: string,
+    activeMsgs: StoredMessage[],
+    deletedMsgs: DeletedMessageRecord[]
+  ): void {
+    const fullText = [
+      ...activeMsgs.map((m) => m.content_md),
+      ...deletedMsgs.map((m) => m.content_md),
+    ].join("\n\n");
+    this.db.prepare("DELETE FROM conversations_fts WHERE conversation_id = ?").run(convId);
+    this.db
+      .prepare(
+        "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+      )
+      .run(convId, platform, accountId, title, fullText);
+  }
+
+  private writeFiles(conv: {
+    folder_relpath: string;
+    platform: string;
+    account_id: string;
+    external_id: string;
+    title: string;
+    url: string;
+    source_type: string;
+    created_at: string;
+    updated_at: string;
+    is_deleted: boolean;
+    deleted_at: string;
+    messages: StoredMessage[];
+    deleted_messages: DeletedMessageRecord[];
+  }): void {
+    const convDir = path.join(this.archive_dir, conv.folder_relpath);
+    fs.mkdirSync(convDir, { recursive: true });
+    const depth = conv.folder_relpath.split("/").filter(Boolean).length;
+    const relPrefix = "../".repeat(depth);
+
+    const safeYamlTitle = conv.title.replace(/"/g, '\\"');
+    const lines: string[] = [
+      "---",
+      `platform: "${conv.platform}"`,
+      `account_id: "${conv.account_id}"`,
+      `external_id: "${conv.external_id}"`,
+      `title: "${safeYamlTitle}"`,
+      `url: "${conv.url}"`,
+      `source_type: "${conv.source_type}"`,
+      `created_at: "${conv.created_at}"`,
+      `updated_at: "${conv.updated_at}"`,
+      `is_deleted: ${conv.is_deleted ? "true" : "false"}`,
+      ...(conv.deleted_at ? [`deleted_at: "${conv.deleted_at}"`] : []),
+      `message_count: ${conv.messages.length}`,
+      `deleted_message_count: ${conv.deleted_messages.length}`,
+      "---",
+      "",
+      `# ${conv.title}${conv.account_id !== "default" ? ` (${conv.account_id})` : ""}`,
+      "",
+    ];
+
+    const roleDisplay: Record<string, string> = {
+      user: "User",
+      assistant: PLATFORM_LABELS[conv.platform] || conv.platform,
+      system: "System",
+      tool: "Tool",
+    };
+
+    for (const m of conv.messages) {
+      const label = m.speaker || roleDisplay[m.role] || m.role;
+      const tsTag = m.timestamp_source === "captured" ? " (captured)" : "";
+      const ts = m.created_at ? ` · \`${m.created_at}\`${tsTag}` : "";
+      const edited = m.edited_at ? ` · *(edited ${m.edited_at})*` : "";
+      lines.push(`## ${label}${ts}${edited}`);
+      lines.push("");
+      if (m.content_md) {
+        lines.push(m.content_md);
+        lines.push("");
+      }
+      for (const att of m.attachments || []) {
+        if (!att.relpath) continue;
+        const mdPath = `${relPrefix}${att.relpath}`;
+        if (m.content_md.includes(mdPath)) continue;
+        const alt = att.alt || "attachment";
+        if ((att.mime || "").startsWith("image/")) {
+          lines.push(`![${alt}](${mdPath})`);
+        } else {
+          lines.push(`[${alt}](${mdPath})`);
+        }
+        lines.push("");
+      }
+      if (m.previous_versions && m.previous_versions.length > 0) {
+        lines.push("<details><summary>Previous Versions</summary>");
+        lines.push("");
+        m.previous_versions.forEach((v, idx) => {
+          lines.push(`- **Version ${idx + 1}** (edited \`${v.edited_at}\`):`);
+          lines.push("");
+          lines.push(v.content_md);
+          lines.push("");
+        });
+        lines.push("</details>");
+        lines.push("");
+      }
+    }
+
+    if (conv.deleted_messages.length > 0) {
+      lines.push("---");
+      lines.push("");
+      lines.push(`## Deleted Messages Archive (${conv.deleted_messages.length})`);
+      lines.push("");
+      for (const dm of conv.deleted_messages) {
+        const label = dm.speaker || roleDisplay[dm.role] || dm.role;
+        lines.push(
+          `### [DELETED ${dm.deleted_at}] ${label} · originally \`${dm.created_at || dm.first_seen_at}\``
+        );
+        lines.push("");
+        lines.push(dm.content_md);
+        lines.push("");
+      }
+    }
+
+    fs.writeFileSync(path.join(convDir, "conversation.md"), `${lines.join("\n").trimEnd()}\n`, "utf8");
+
+    if (this.save_raw_json) {
+      fs.writeFileSync(
+        path.join(convDir, "raw.json"),
+        `${JSON.stringify(conv, null, 2)}\n`,
+        "utf8"
+      );
+    }
+  }
+
+  softDeleteConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+    const existing = this.getConversation(convId);
+    if (!existing) return null;
+    if (!existing.is_deleted) {
+      const now = utcNowIso();
+      this.db
+        .prepare("UPDATE conversations SET is_deleted = 1, deleted_at = ? WHERE id = ?")
+        .run(now, convId);
+      this.recordEvent({
+        event_type: "conversation_deleted",
+        occurred_at: now,
+        conversation_id: existing.id,
+        platform: existing.platform,
+        account_id: existing.account_id,
+        conversation_title: existing.title,
+        content_preview: `軟刪除整篇對話（原含 ${existing.message_count} 則訊息）`,
+      });
+      this.writeFiles({ ...existing, is_deleted: true, deleted_at: now });
+    }
+    return this.getConversation(convId);
+  }
+
+  restoreConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+    const existing = this.getConversation(convId);
+    if (!existing) return null;
+    if (existing.is_deleted) {
+      const now = utcNowIso();
+      this.db
+        .prepare("UPDATE conversations SET is_deleted = 0, deleted_at = '' WHERE id = ?")
+        .run(convId);
+      this.recordEvent({
+        event_type: "conversation_restored",
+        occurred_at: now,
+        conversation_id: existing.id,
+        platform: existing.platform,
+        account_id: existing.account_id,
+        conversation_title: existing.title,
+        content_preview: `已還原對話（含 ${existing.message_count} 則訊息）`,
+      });
+      this.writeFiles({ ...existing, is_deleted: false, deleted_at: "" });
+    }
+    return this.getConversation(convId);
+  }
+
   listConversations(options: {
     platform?: string;
     query?: string;
     account_id?: string;
+    include_deleted?: boolean;
     limit?: number;
     offset?: number;
   }): { items: ConversationSummary[]; total: number } {
     const platform = (options.platform || "").trim();
     const accountId = (options.account_id || "").trim();
     const query = (options.query || "").trim();
+    const includeDeleted = Boolean(options.include_deleted);
     const limit = Math.max(1, Math.min(200, options.limit ?? 50));
     const offset = Math.max(0, options.offset ?? 0);
 
-    const lowerQuery = query.toLowerCase();
-    const queryTerms = lowerQuery.split(/\s+/).filter(Boolean);
+    let rows: Array<Record<string, unknown>> = [];
+    let total = 0;
 
-    const matched: StoredConversation[] = [];
-    for (const conv of this.conversations.values()) {
-      if (platform && conv.platform !== platform) continue;
-      if (accountId && conv.account_id !== accountId) continue;
-
-      if (query) {
-        const haystack = [
-          conv.title,
-          conv.account_id,
-          ...conv.messages.map((m) => m.content_md),
-        ]
-          .join("\n")
-          .toLowerCase();
-
-        const isSubstringMatch = haystack.includes(lowerQuery);
-        const isAllTermsMatch =
-          queryTerms.length > 0 && queryTerms.every((term) => haystack.includes(term));
-
-        if (!isSubstringMatch && !isAllTermsMatch) continue;
+    if (query) {
+      const hasCjk = /[\u4e00-\u9fff\u3400-\u4dbf\u3040-\u30ff]/.test(query);
+      if (!hasCjk) {
+        const terms = query
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((t) => `"${t.replace(/"/g, "")}"`);
+        if (terms.length > 0) {
+          const ftsQuery = terms.join(" AND ");
+          const clauses = ["conversations_fts MATCH ?"];
+          const params: Array<string | number> = [ftsQuery];
+          if (!includeDeleted) clauses.push("c.is_deleted = 0");
+          if (platform) {
+            clauses.push("c.platform = ?");
+            params.push(platform);
+          }
+          if (accountId) {
+            clauses.push("c.account_id = ?");
+            params.push(accountId);
+          }
+          const where = `WHERE ${clauses.join(" AND ")}`;
+          const cntRow = this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM conversations_fts JOIN conversations c ON c.id = conversations_fts.conversation_id ${where}`
+            )
+            .get(...params) as Record<string, unknown>;
+          total = Number(cntRow?.cnt || 0);
+          if (total > 0) {
+            rows = this.db
+              .prepare(
+                `SELECT c.*, snippet(conversations_fts, 4, '<mark>', '</mark>', '…', 24) AS snippet
+                 FROM conversations_fts
+                 JOIN conversations c ON c.id = conversations_fts.conversation_id
+                 ${where}
+                 ORDER BY c.updated_at DESC, c.id DESC
+                 LIMIT ? OFFSET ?`
+              )
+              .all(...params, limit, offset) as Array<Record<string, unknown>>;
+          }
+        }
       }
 
-      matched.push(conv);
+      if (hasCjk || total === 0) {
+        const likePat = `%${query}%`;
+        const clauses = [
+          "(c.title LIKE ? OR c.account_id LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ?))",
+        ];
+        const params: Array<string | number> = [likePat, likePat, likePat];
+        if (!includeDeleted) clauses.push("c.is_deleted = 0");
+        if (platform) {
+          clauses.push("c.platform = ?");
+          params.push(platform);
+        }
+        if (accountId) {
+          clauses.push("c.account_id = ?");
+          params.push(accountId);
+        }
+        const where = `WHERE ${clauses.join(" AND ")}`;
+        const cntRow = this.db
+          .prepare(`SELECT COUNT(*) AS cnt FROM conversations c ${where}`)
+          .get(...params) as Record<string, unknown>;
+        total = Number(cntRow?.cnt || 0);
+        rows = this.db
+          .prepare(
+            `SELECT c.*, '' AS snippet FROM conversations c ${where} ORDER BY c.updated_at DESC, c.id DESC LIMIT ? OFFSET ?`
+          )
+          .all(...params, limit, offset) as Array<Record<string, unknown>>;
+      }
+    } else {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (!includeDeleted) clauses.push("is_deleted = 0");
+      if (platform) {
+        clauses.push("platform = ?");
+        params.push(platform);
+      }
+      if (accountId) {
+        clauses.push("account_id = ?");
+        params.push(accountId);
+      }
+      const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+      const cntRow = this.db
+        .prepare(`SELECT COUNT(*) AS cnt FROM conversations ${where}`)
+        .get(...params) as Record<string, unknown>;
+      total = Number(cntRow?.cnt || 0);
+      rows = this.db
+        .prepare(
+          `SELECT *, '' AS snippet FROM conversations ${where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?`
+        )
+        .all(...params, limit, offset) as Array<Record<string, unknown>>;
     }
 
-    matched.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || b.id - a.id);
-
-    const total = matched.length;
-    const paged = matched.slice(offset, offset + limit).map((c) => ({
-      id: c.id,
-      platform: c.platform,
-      account_id: c.account_id,
-      external_id: c.external_id,
-      title: c.title,
-      url: c.url,
-      source_type: c.source_type,
-      created_at: c.created_at,
-      updated_at: c.updated_at,
-      message_count: c.message_count,
-      folder_relpath: c.folder_relpath,
-      content_hash: c.content_hash,
-      snippet: query ? buildSearchSnippet(c, query) : "",
+    const items: ConversationSummary[] = rows.map((r) => ({
+      id: Number(r.id),
+      platform: String(r.platform),
+      account_id: String(r.account_id || "default"),
+      external_id: String(r.external_id),
+      title: String(r.title),
+      url: String(r.url || ""),
+      source_type: String(r.source_type || "web"),
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+      is_deleted: Number(r.is_deleted || 0) === 1,
+      deleted_at: String(r.deleted_at || ""),
+      message_count: Number(r.message_count || 0),
+      deleted_message_count: Number(r.deleted_message_count || 0),
+      folder_relpath: String(r.folder_relpath),
+      content_hash: String(r.content_hash),
+      snippet: String(r.snippet || ""),
     }));
 
-    return { items: paged, total };
+    return { items, total };
   }
 
-  getConversation(convId: number): StoredConversation | null {
-    const conv = this.conversations.get(convId);
+  getConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+    const conv = this.db
+      .prepare("SELECT * FROM conversations WHERE id = ?")
+      .get(convId) as Record<string, unknown> | undefined;
     if (!conv) return null;
+
+    const activeRows = this.db
+      .prepare("SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC")
+      .all(convId) as Array<Record<string, unknown>>;
+    const deletedRows = this.db
+      .prepare(
+        "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 1 ORDER BY deleted_at ASC, seq ASC"
+      )
+      .all(convId) as Array<Record<string, unknown>>;
+    const eventRows = this.db
+      .prepare("SELECT * FROM audit_events WHERE conversation_id = ? ORDER BY id DESC LIMIT 200")
+      .all(convId) as Array<Record<string, unknown>>;
+
     return {
-      ...conv,
-      messages: conv.messages.map((m) => ({
-        ...m,
-        attachments: [...m.attachments],
-      })),
+      id: Number(conv.id),
+      platform: String(conv.platform),
+      account_id: String(conv.account_id || "default"),
+      external_id: String(conv.external_id),
+      title: String(conv.title),
+      url: String(conv.url || ""),
+      source_type: String(conv.source_type || "web"),
+      created_at: String(conv.created_at),
+      updated_at: String(conv.updated_at),
+      is_deleted: Number(conv.is_deleted || 0) === 1,
+      deleted_at: String(conv.deleted_at || ""),
+      message_count: activeRows.length,
+      deleted_message_count: deletedRows.length,
+      folder_relpath: String(conv.folder_relpath),
+      content_hash: String(conv.content_hash),
+      messages: activeRows.map(toStoredMessage),
+      deleted_messages: deletedRows.map(toDeletedMessage),
+      events: eventRows.map(this.rowToAuditEvent),
+    };
+  }
+
+  private rowToAuditEvent(r: Record<string, unknown>): AuditEvent {
+    const ev: AuditEvent = {
+      id: Number(r.id),
+      event_type: String(r.event_type) as AuditEventType,
+      occurred_at: String(r.occurred_at),
+      recorded_at: String(r.recorded_at),
+      conversation_id: Number(r.conversation_id),
+      platform: String(r.platform),
+      account_id: String(r.account_id || "default"),
+      conversation_title: String(r.conversation_title),
+    };
+    if (r.role) ev.role = String(r.role);
+    if (r.speaker) ev.speaker = String(r.speaker);
+    if (Number(r.seq) >= 0) ev.seq = Number(r.seq);
+    if (r.content_preview) ev.content_preview = String(r.content_preview);
+    if (r.previous_content) ev.previous_content = String(r.previous_content);
+    if (r.new_content) ev.new_content = String(r.new_content);
+    return ev;
+  }
+
+  listEvents(options?: {
+    conversation_id?: number;
+    event_type?: string;
+    platform?: string;
+    account_id?: string;
+    limit?: number;
+    offset?: number;
+  }): { items: AuditEvent[]; total: number } {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (options?.conversation_id !== undefined) {
+      clauses.push("conversation_id = ?");
+      params.push(options.conversation_id);
+    }
+    if (options?.event_type) {
+      clauses.push("event_type = ?");
+      params.push(options.event_type);
+    }
+    if (options?.platform) {
+      clauses.push("platform = ?");
+      params.push(options.platform);
+    }
+    if (options?.account_id) {
+      clauses.push("account_id = ?");
+      params.push(options.account_id);
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, options?.limit ?? 100));
+    const offset = Math.max(0, options?.offset ?? 0);
+
+    const cntRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM audit_events ${where}`)
+      .get(...params) as Record<string, unknown>;
+    const rows = this.db
+      .prepare(`SELECT * FROM audit_events ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...params, limit, offset) as Array<Record<string, unknown>>;
+
+    return {
+      items: rows.map((r) => this.rowToAuditEvent(r)),
+      total: Number(cntRow?.cnt || 0),
+    };
+  }
+
+  exportEventsJsonl(options?: {
+    conversation_id?: number;
+    event_type?: string;
+    platform?: string;
+    account_id?: string;
+  }): { filename: string; content: string; recordCount: number } {
+    const { items } = this.listEvents({ ...options, limit: 500, offset: 0 });
+    const ordered = items.slice().reverse();
+    const lines = ordered.map((e) => JSON.stringify(e));
+    return {
+      filename: "audit_events.jsonl",
+      content: lines.length > 0 ? `${lines.join("\n")}\n` : "",
+      recordCount: lines.length,
     };
   }
 
   getStats(): {
     total_conversations: number;
+    deleted_conversations: number;
     total_messages: number;
+    deleted_messages: number;
+    total_events: number;
     total_self_messages: number;
     total_self_chars: number;
     total_assets: number;
     assets_size_bytes: number;
     archive_dir: string;
+    db_path: string;
     by_platform: Array<{ platform: string; cnt: number; msgs: number }>;
     accounts: string[];
   } {
-    let totalMessages = 0;
-    let totalSelfMessages = 0;
-    let totalSelfChars = 0;
-    const byPlatformMap = new Map<string, { cnt: number; msgs: number }>();
-    const accountSet = new Set<string>();
-
-    for (const conv of this.conversations.values()) {
-      totalMessages += conv.messages.length;
-      const channelType = inferChannelType(conv.platform);
-      if (channelType !== "activity") {
-        for (const m of conv.messages) {
-          if (m.role === "user") {
-            totalSelfMessages += 1;
-            totalSelfChars += m.content_md.length;
-          }
-        }
-      }
-      accountSet.add(conv.account_id);
-      const entry = byPlatformMap.get(conv.platform) || { cnt: 0, msgs: 0 };
-      entry.cnt += 1;
-      entry.msgs += conv.message_count;
-      byPlatformMap.set(conv.platform, entry);
-    }
-
-    let assetsSizeBytes = 0;
-    for (const asset of this.assetsByHash.values()) {
-      assetsSizeBytes += asset.size_bytes;
-    }
-
-    const byPlatform = Array.from(byPlatformMap.entries())
-      .map(([platform, v]) => ({ platform, cnt: v.cnt, msgs: v.msgs }))
-      .sort((a, b) => b.cnt - a.cnt);
+    const convCounts = this.db
+      .prepare(
+        "SELECT SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END) AS active_cnt, SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) AS del_cnt FROM conversations"
+      )
+      .get() as Record<string, unknown>;
+    const msgCounts = this.db
+      .prepare(
+        `SELECT
+           SUM(CASE WHEN m.is_deleted = 0 AND c.is_deleted = 0 THEN 1 ELSE 0 END) AS active_msgs,
+           SUM(CASE WHEN m.is_deleted = 1 THEN 1 ELSE 0 END) AS del_msgs
+         FROM messages m JOIN conversations c ON c.id = m.conversation_id`
+      )
+      .get() as Record<string, unknown>;
+    const selfCounts = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(m.content_md)), 0) AS chars
+         FROM messages m JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.is_deleted = 0 AND c.is_deleted = 0 AND m.role = 'user'
+           AND c.platform NOT IN ('youtube', 'chrome', 'google_activity')`
+      )
+      .get() as Record<string, unknown>;
+    const eventCount = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM audit_events")
+      .get() as Record<string, unknown>;
+    const assetRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM assets")
+      .get() as Record<string, unknown>;
+    const byPlatformRows = this.db
+      .prepare(
+        "SELECT platform, COUNT(*) AS cnt, SUM(message_count) AS msgs FROM conversations WHERE is_deleted = 0 GROUP BY platform ORDER BY cnt DESC"
+      )
+      .all() as Array<Record<string, unknown>>;
+    const accountRows = this.db
+      .prepare("SELECT DISTINCT account_id FROM conversations ORDER BY account_id ASC")
+      .all() as Array<Record<string, unknown>>;
 
     return {
-      total_conversations: this.conversations.size,
-      total_messages: totalMessages,
-      total_self_messages: totalSelfMessages,
-      total_self_chars: totalSelfChars,
-      total_assets: this.assetsByHash.size,
-      assets_size_bytes: assetsSizeBytes,
+      total_conversations: Number(convCounts?.active_cnt || 0),
+      deleted_conversations: Number(convCounts?.del_cnt || 0),
+      total_messages: Number(msgCounts?.active_msgs || 0),
+      deleted_messages: Number(msgCounts?.del_msgs || 0),
+      total_events: Number(eventCount?.cnt || 0),
+      total_self_messages: Number(selfCounts?.cnt || 0),
+      total_self_chars: Number(selfCounts?.chars || 0),
+      total_assets: Number(assetRow?.cnt || 0),
+      assets_size_bytes: Number(assetRow?.total_bytes || 0),
       archive_dir: this.archive_dir,
-      by_platform: byPlatform,
-      accounts: Array.from(accountSet).sort(),
+      db_path: this.db_path,
+      by_platform: byPlatformRows.map((r) => ({
+        platform: String(r.platform),
+        cnt: Number(r.cnt || 0),
+        msgs: Number(r.msgs || 0),
+      })),
+      accounts: accountRows.map((r) => String(r.account_id || "default")),
     };
   }
 
@@ -717,19 +1796,38 @@ export class ArchiveStorage {
     const platformFilter = (options?.platform || "").trim();
     const accountFilter = (options?.account_id || "").trim();
 
-    const lines: string[] = [];
-    const convs = Array.from(this.conversations.values()).sort(
-      (a, b) => a.created_at.localeCompare(b.created_at) || a.id - b.id
+    const clauses = ["is_deleted = 0"];
+    const params: string[] = [];
+    if (platformFilter) {
+      clauses.push("platform = ?");
+      params.push(platformFilter);
+    }
+    if (accountFilter) {
+      clauses.push("account_id = ?");
+      params.push(accountFilter);
+    }
+
+    const convs = this.db
+      .prepare(`SELECT * FROM conversations WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC, id ASC`)
+      .all(...params) as Array<Record<string, unknown>>;
+    const getMsgs = this.db.prepare(
+      "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC"
     );
 
+    const lines: string[] = [];
     for (const conv of convs) {
-      if (platformFilter && conv.platform !== platformFilter) continue;
-      if (accountFilter && conv.account_id !== accountFilter) continue;
+      const convId = Number(conv.id);
+      const platform = String(conv.platform);
+      const accountId = String(conv.account_id || "default");
+      const externalId = String(conv.external_id);
+      const title = String(conv.title);
+      const convCreated = String(conv.created_at);
+      const channelType = inferChannelType(platform);
 
-      const channelType = inferChannelType(conv.platform);
+      const msgs = (getMsgs.all(convId) as Array<Record<string, unknown>>).map(toStoredMessage);
       let lastNonSelfText = "";
 
-      for (const m of conv.messages) {
+      for (const m of msgs) {
         const speakerRole =
           channelType === "activity"
             ? "activity"
@@ -740,9 +1838,9 @@ export class ArchiveStorage {
                 : "ai";
         const speakerName =
           m.speaker ||
-          (speakerRole === "self" ? "Me" : PLATFORM_LABELS[conv.platform] || conv.platform);
+          (speakerRole === "self" ? "Me" : PLATFORM_LABELS[platform] || platform);
         const uid = shortHash(
-          `${conv.platform}|${conv.account_id}|${conv.external_id}|${m.seq}|${m.msg_hash}`,
+          `${platform}|${accountId}|${externalId}|${m.seq}|${m.msg_hash}`,
           24
         );
 
@@ -751,11 +1849,13 @@ export class ArchiveStorage {
             lines.push(
               JSON.stringify({
                 uid,
-                ts: m.created_at || conv.created_at,
-                platform: conv.platform,
-                account_id: conv.account_id,
+                ts: m.created_at || convCreated,
+                first_seen_at: m.first_seen_at,
+                timestamp_source: m.timestamp_source,
+                platform,
+                account_id: accountId,
                 channel_type: channelType,
-                room_name: conv.title,
+                room_name: title,
                 prompt_context: lastNonSelfText,
                 self_text: m.content_md,
               })
@@ -767,12 +1867,14 @@ export class ArchiveStorage {
           lines.push(
             JSON.stringify({
               uid,
-              ts: m.created_at || conv.created_at,
-              platform: conv.platform,
-              account_id: conv.account_id,
+              ts: m.created_at || convCreated,
+              first_seen_at: m.first_seen_at,
+              timestamp_source: m.timestamp_source,
+              platform,
+              account_id: accountId,
               channel_type: channelType,
-              room_id: conv.external_id,
-              room_name: conv.title,
+              room_id: externalId,
+              room_name: title,
               speaker_role: speakerRole,
               speaker_name: speakerName,
               text: m.content_md,

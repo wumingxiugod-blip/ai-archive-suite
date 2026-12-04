@@ -403,7 +403,7 @@ function extractDeepSeekFragments(
   return { text: parts.join("\n\n").trim(), roleOverride, attachments };
 }
 
-function importMetaJson(
+async function importMetaJson(
   storage: ArchiveStorage,
   rawData: Record<string, unknown>,
   sourcePath: string,
@@ -412,7 +412,7 @@ function importMetaJson(
   summary: ImportSummary,
   entryMap?: Map<string, IZipEntry>,
   platformOverride = "auto"
-): string | null {
+): Promise<string | null> {
   if (!Array.isArray(rawData.messages)) return null;
   const data = fixMetaMojibake(rawData);
   const pathLower = sourcePath.toLowerCase().replace(/\\/g, "/");
@@ -495,7 +495,7 @@ function importMetaJson(
     return platform;
   }
 
-  const res = storage.upsertConversation({
+  const res = await storage.upsertConversation({
     platform,
     account_id: accountId,
     external_id: threadPath,
@@ -509,12 +509,12 @@ function importMetaJson(
   return platform;
 }
 
-function importDiscordPackageZip(
+async function importDiscordPackageZip(
   storage: ArchiveStorage,
   entries: IZipEntry[],
   accountId: string,
   summary: ImportSummary
-): void {
+): Promise<void> {
   let indexMap: Record<string, string> = {};
   const idxEntry = entries.find((e) => e.entryName.toLowerCase().endsWith("messages/index.json"));
   if (idxEntry) {
@@ -570,7 +570,7 @@ function importDiscordPackageZip(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "discord",
       account_id: accountId,
       external_id: `ch_${chId}`,
@@ -584,13 +584,13 @@ function importDiscordPackageZip(
   }
 }
 
-function importDiscordExporterJson(
+async function importDiscordExporterJson(
   storage: ArchiveStorage,
   data: Record<string, unknown>,
   accountId: string,
   selfNames: Set<string>,
   summary: ImportSummary
-): void {
+): Promise<void> {
   if (!isDiscordExporterJson(data)) {
     throw new Error("不是有效的 DiscordChatExporter JSON 檔案。");
   }
@@ -634,7 +634,7 @@ function importDiscordExporterJson(
     return;
   }
 
-  const res = storage.upsertConversation({
+  const res = await storage.upsertConversation({
     platform: "discord",
     account_id: accountId,
     external_id: `ch_${chId}`,
@@ -657,14 +657,14 @@ function lineTo24h(hh: number, ampmZh?: string, ampmEn?: string): number {
   return hh;
 }
 
-function importLineText(
+async function importLineText(
   storage: ArchiveStorage,
   text: string,
   filename: string,
   accountId: string,
   selfNames: Set<string>,
   summary: ImportSummary
-): void {
+): Promise<void> {
   const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
   if (lines.length === 0) {
     summary.skipped += 1;
@@ -732,7 +732,7 @@ function importLineText(
     return;
   }
 
-  const res = storage.upsertConversation({
+  const res = await storage.upsertConversation({
     platform: "line",
     account_id: accountId,
     external_id: `line_${roomName}`,
@@ -745,13 +745,13 @@ function importLineText(
   bumpSummary(summary, res.status);
 }
 
-function importChatGpt(
+async function importChatGpt(
   storage: ArchiveStorage,
   items: unknown[],
   accountId: string,
   summary: ImportSummary,
   zipFilesByBase?: Map<string, IZipEntry>
-): void {
+): Promise<void> {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const conv = item as Record<string, unknown>;
@@ -820,7 +820,7 @@ function importChatGpt(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "chatgpt",
       account_id: accountId,
       external_id: convId,
@@ -835,12 +835,12 @@ function importChatGpt(
   }
 }
 
-function importClaude(
+async function importClaude(
   storage: ArchiveStorage,
   items: unknown[],
   accountId: string,
   summary: ImportSummary
-): void {
+): Promise<void> {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const conv = item as Record<string, unknown>;
@@ -876,7 +876,7 @@ function importClaude(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "claude",
       account_id: accountId,
       external_id: cid,
@@ -891,12 +891,12 @@ function importClaude(
   }
 }
 
-function importDeepSeek(
+async function importDeepSeek(
   storage: ArchiveStorage,
   items: unknown[],
   accountId: string,
   summary: ImportSummary
-): void {
+): Promise<void> {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     const conv = item as Record<string, unknown>;
@@ -940,7 +940,7 @@ function importDeepSeek(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "deepseek",
       account_id: accountId,
       external_id: cid,
@@ -955,13 +955,13 @@ function importDeepSeek(
   }
 }
 
-function importDeepSeekV3(
+async function importDeepSeekV3(
   storage: ArchiveStorage,
   conv: Record<string, unknown>,
   accountId: string,
   summary: ImportSummary,
   entryMap?: Map<string, IZipEntry>
-): void {
+): Promise<void> {
   const cid = String(conv.id || "");
   const title = String(conv.title || "DeepSeek Conversation");
   const rawMsgs = Array.isArray(conv.messages)
@@ -1003,7 +1003,7 @@ function importDeepSeekV3(
     return;
   }
 
-  const res = storage.upsertConversation({
+  const res = await storage.upsertConversation({
     platform: "deepseek",
     account_id: accountId,
     external_id: cid,
@@ -1017,13 +1017,13 @@ function importDeepSeekV3(
   bumpSummary(summary, res.status);
 }
 
-function importGrok(
+async function importGrok(
   storage: ArchiveStorage,
   data: Record<string, unknown>,
   accountId: string,
   summary: ImportSummary,
   entryMap?: Map<string, IZipEntry>
-): void {
+): Promise<void> {
   const assetMap = new Map<string, IZipEntry>();
   if (entryMap) {
     for (const [zp, entry] of entryMap.entries()) {
@@ -1101,7 +1101,7 @@ function importGrok(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "grok",
       account_id: accountId,
       external_id: cid,
@@ -1184,12 +1184,12 @@ function extractQwenContent(msg: Record<string, unknown>, role: string): string 
   return parts.join("\n\n").trim();
 }
 
-function importQwen(
+async function importQwen(
   storage: ArchiveStorage,
   data: unknown,
   accountId: string,
   summary: ImportSummary
-): void {
+): Promise<void> {
   const convs =
     typeof data === "object" && data !== null && !Array.isArray(data)
       ? (data as Record<string, unknown>).data
@@ -1236,7 +1236,7 @@ function importQwen(
       continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "qwen",
       account_id: accountId,
       external_id: cid,
@@ -1251,12 +1251,12 @@ function importQwen(
   }
 }
 
-function importAiArchiveRaw(
+async function importAiArchiveRaw(
   storage: ArchiveStorage,
   data: Record<string, unknown>,
   accountId: string,
   summary: ImportSummary
-): string {
+): Promise<string> {
   const platform = String(data.platform || "unknown").toLowerCase();
   const extId = String(data.external_id || "");
   const title = String(data.title || `${platform} Conversation`);
@@ -1277,7 +1277,7 @@ function importAiArchiveRaw(
     return platform;
   }
 
-  const res = storage.upsertConversation({
+  const res = await storage.upsertConversation({
     platform,
     account_id: String(data.account_id || accountId || "default"),
     external_id: extId,
@@ -1292,14 +1292,15 @@ function importAiArchiveRaw(
   return platform;
 }
 
-function importGeminiTakeout(
+async function importGeminiTakeout(
   storage: ArchiveStorage,
   items: unknown[],
   accountId: string,
   summary: ImportSummary
-): void {
-  items.forEach((rawEntry, idx) => {
-    if (!rawEntry || typeof rawEntry !== "object") return;
+): Promise<void> {
+  for (let idx = 0; idx < items.length; idx++) {
+    const rawEntry = items[idx];
+    if (!rawEntry || typeof rawEntry !== "object") continue;
     const entry = rawEntry as Record<string, unknown>;
     let prompt = String(entry.title || "").trim();
     if (prompt.startsWith("Prompted ")) {
@@ -1319,10 +1320,10 @@ function importGeminiTakeout(
     if (resp) messages.push({ role: "assistant", content: resp, created_at: ts });
     if (messages.length === 0) {
       summary.skipped += 1;
-      return;
+      continue;
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "gemini",
       account_id: accountId,
       external_id: `takeout_${ts}_${idx}`,
@@ -1333,16 +1334,16 @@ function importGeminiTakeout(
       updated_at: ts,
     });
     bumpSummary(summary, res.status);
-  });
+  }
 }
 
-function importTakeoutHtml(
+async function importTakeoutHtml(
   storage: ArchiveStorage,
   htmlText: string,
   sourcePath: string,
   accountId: string,
   summary: ImportSummary
-): string | null {
+): Promise<string | null> {
   const lowPath = sourcePath.toLowerCase();
   let platform = "gemini";
   if (lowPath.includes("ai mode") || lowPath.includes("ai 模式") || lowPath.includes("ai_mode")) {
@@ -1357,24 +1358,25 @@ function importTakeoutHtml(
   if (cells.length === 0) return null;
 
   let importedAny = false;
-  cells.forEach((cell, idx) => {
+  for (let idx = 0; idx < cells.length; idx++) {
+    const cell = cells[idx];
     const contentMatches = Array.from(
       cell.matchAll(/<div class="content-cell[^"]*">([\s\S]*?)<\/div>/gi)
     );
-    if (contentMatches.length === 0) return;
+    if (contentMatches.length === 0) continue;
 
     const mainMd = htmlFragmentToMarkdown(contentMatches[0][1]);
-    if (!mainMd) return;
+    if (!mainMd) continue;
 
     const lines = mainMd.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length === 0) return;
+    if (lines.length === 0) continue;
 
-    let prompt = lines[0]
+    const prompt = lines[0]
       .replace(/^(Prompted|已輸入提示詞|Searched for|已搜尋)\s*/i, "")
       .trim();
     const rest = lines.slice(1).join("\n\n").trim();
 
-    if (!prompt && !rest) return;
+    if (!prompt && !rest) continue;
 
     const messages: MessageInput[] = [];
     if (prompt) {
@@ -1384,7 +1386,7 @@ function importTakeoutHtml(
       messages.push({ role: "assistant", content: rest, created_at: "" });
     }
 
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform,
       account_id: accountId,
       external_id: `takeout_html_${path.posix.basename(sourcePath)}_${idx}`,
@@ -1394,17 +1396,17 @@ function importTakeoutHtml(
     });
     bumpSummary(summary, res.status);
     importedAny = true;
-  });
+  }
 
   return importedAny ? platform : null;
 }
 
-function importChromeHistoryJson(
+async function importChromeHistoryJson(
   storage: ArchiveStorage,
   data: { "Browser History": Array<Record<string, unknown>> },
   accountId: string,
   summary: ImportSummary
-): void {
+): Promise<void> {
   const entries = data["Browser History"] || [];
   if (entries.length === 0) {
     summary.skipped += 1;
@@ -1431,7 +1433,7 @@ function importChromeHistoryJson(
   }
 
   for (const [day, messages] of byDay.entries()) {
-    const res = storage.upsertConversation({
+    const res = await storage.upsertConversation({
       platform: "chrome",
       account_id: accountId,
       external_id: `chrome_history_${day}`,
@@ -1445,7 +1447,7 @@ function importChromeHistoryJson(
   }
 }
 
-function dispatchAiJson(
+async function dispatchAiJson(
   storage: ArchiveStorage,
   data: unknown,
   platformHint: string,
@@ -1453,7 +1455,7 @@ function dispatchAiJson(
   summary: ImportSummary,
   zipFilesByBase?: Map<string, IZipEntry>,
   entryMap?: Map<string, IZipEntry>
-): string | null {
+): Promise<string | null> {
   const autoDetected = detectAiFormat(data);
   const detected =
     ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(platformHint)
@@ -1463,49 +1465,49 @@ function dispatchAiJson(
       : autoDetected;
 
   if (detected === "grok" && data && typeof data === "object" && !Array.isArray(data)) {
-    importGrok(storage, data as Record<string, unknown>, accountId, summary, entryMap);
+    await importGrok(storage, data as Record<string, unknown>, accountId, summary, entryMap);
     return "grok";
   }
   if (detected === "qwen") {
-    importQwen(storage, data, accountId, summary);
+    await importQwen(storage, data, accountId, summary);
     return "qwen";
   }
   if (detected === "deepseek_v3" && data && typeof data === "object" && !Array.isArray(data)) {
-    importDeepSeekV3(storage, data as Record<string, unknown>, accountId, summary, entryMap);
+    await importDeepSeekV3(storage, data as Record<string, unknown>, accountId, summary, entryMap);
     return "deepseek";
   }
   if (detected === "ai_archive" && data && typeof data === "object" && !Array.isArray(data)) {
-    return importAiArchiveRaw(storage, data as Record<string, unknown>, accountId, summary);
+    return await importAiArchiveRaw(storage, data as Record<string, unknown>, accountId, summary);
   }
 
   if (!Array.isArray(data)) return null;
   if (detected === "chatgpt") {
-    importChatGpt(storage, data, accountId, summary, zipFilesByBase);
+    await importChatGpt(storage, data, accountId, summary, zipFilesByBase);
     return "chatgpt";
   }
   if (detected === "claude") {
-    importClaude(storage, data, accountId, summary);
+    await importClaude(storage, data, accountId, summary);
     return "claude";
   }
   if (detected === "deepseek") {
-    importDeepSeek(storage, data, accountId, summary);
+    await importDeepSeek(storage, data, accountId, summary);
     return "deepseek";
   }
   if (detected === "gemini") {
-    importGeminiTakeout(storage, data, accountId, summary);
+    await importGeminiTakeout(storage, data, accountId, summary);
     return "gemini";
   }
   return null;
 }
 
-export function importArchiveBytes(
+export async function importArchiveBytes(
   storage: ArchiveStorage,
   filename: string,
   rawBytes: Buffer,
   platformHint = "auto",
   accountId = "default",
   selfNamesRaw = ""
-): ImportSummary {
+): Promise<ImportSummary> {
   const nameLower = (filename || "").toLowerCase();
   const acct = sanitizeAccountId(accountId);
   const selfNames = parseSelfNames(selfNamesRaw);
@@ -1539,7 +1541,7 @@ export function importArchiveBytes(
       );
     if (isDiscordPkg) {
       const before = summary.created + summary.updated + summary.unchanged;
-      importDiscordPackageZip(storage, entries, acct, summary);
+      await importDiscordPackageZip(storage, entries, acct, summary);
       if (summary.created + summary.updated + summary.unchanged > before) {
         detectedSet.add("discord");
       }
@@ -1559,13 +1561,21 @@ export function importArchiveBytes(
       }
 
       if (isMetaJson(data)) {
-        const plat = importMetaJson(storage, data, entry.entryName, acct, selfNames, summary, entryMap);
+        const plat = await importMetaJson(
+          storage,
+          data,
+          entry.entryName,
+          acct,
+          selfNames,
+          summary,
+          entryMap
+        );
         if (plat) detectedSet.add(plat);
       } else if (isDiscordExporterJson(data)) {
-        importDiscordExporterJson(storage, data, acct, selfNames, summary);
+        await importDiscordExporterJson(storage, data, acct, selfNames, summary);
         detectedSet.add("discord");
       } else if (isChromeHistoryJson(data)) {
-        importChromeHistoryJson(storage, data, acct, summary);
+        await importChromeHistoryJson(storage, data, acct, summary);
         detectedSet.add("chrome");
       } else {
         const det = detectAiFormat(data);
@@ -1575,7 +1585,7 @@ export function importArchiveBytes(
             platformHint
           )
         ) {
-          const used = dispatchAiJson(
+          const used = await dispatchAiJson(
             storage,
             data,
             platformHint,
@@ -1597,13 +1607,13 @@ export function importArchiveBytes(
       if (low.endsWith(".txt")) {
         const text = entry.getData().toString("utf8");
         if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
-          importLineText(storage, text, base, acct, selfNames, summary);
+          await importLineText(storage, text, base, acct, selfNames, summary);
           detectedSet.add("line");
         }
       } else if (low.endsWith(".html") || low.endsWith(".htm")) {
         const htmlText = entry.getData().toString("utf8");
         if (htmlText.includes("outer-cell")) {
-          const plat = importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
+          const plat = await importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
           if (plat) detectedSet.add(plat);
         }
       }
@@ -1616,7 +1626,7 @@ export function importArchiveBytes(
     }
   } else if (nameLower.endsWith(".html") || nameLower.endsWith(".htm")) {
     const htmlText = rawBytes.toString("utf8");
-    const plat = importTakeoutHtml(storage, htmlText, filename, acct, summary);
+    const plat = await importTakeoutHtml(storage, htmlText, filename, acct, summary);
     if (!plat) {
       throw new Error("無法辨識的 HTML 格式。目前 HTML 支援 Google Takeout (Gemini / AI Mode / 我的活動) 匯出檔。");
     }
@@ -1624,7 +1634,7 @@ export function importArchiveBytes(
   } else if (nameLower.endsWith(".txt")) {
     const text = rawBytes.toString("utf8");
     if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
-      importLineText(storage, text, filename, acct, selfNames, summary);
+      await importLineText(storage, text, filename, acct, selfNames, summary);
       detectedSet.add("line");
     } else {
       throw new Error("無法辨識的 TXT 格式。目前 TXT 僅支援 LINE 官方匯出聊天紀錄。");
@@ -1641,7 +1651,7 @@ export function importArchiveBytes(
       ["meta", "instagram", "facebook", "messenger"].includes(platformHint) ||
       isMetaJson(data)
     ) {
-      const plat = importMetaJson(
+      const plat = await importMetaJson(
         storage,
         data as Record<string, unknown>,
         filename,
@@ -1653,13 +1663,13 @@ export function importArchiveBytes(
       );
       if (plat) detectedSet.add(plat);
     } else if (platformHint === "discord" || isDiscordExporterJson(data)) {
-      importDiscordExporterJson(storage, data as Record<string, unknown>, acct, selfNames, summary);
+      await importDiscordExporterJson(storage, data as Record<string, unknown>, acct, selfNames, summary);
       detectedSet.add("discord");
     } else if (isChromeHistoryJson(data)) {
-      importChromeHistoryJson(storage, data, acct, summary);
+      await importChromeHistoryJson(storage, data, acct, summary);
       detectedSet.add("chrome");
     } else {
-      const used = dispatchAiJson(storage, data, platformHint, acct, summary);
+      const used = await dispatchAiJson(storage, data, platformHint, acct, summary);
       if (!used) {
         throw new Error(
           "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger)、DiscordChatExporter、Chrome History。"

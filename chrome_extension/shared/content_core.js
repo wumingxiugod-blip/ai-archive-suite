@@ -17,6 +17,7 @@
   let autoSyncEnabled = true;
   let accountOverrides = {};
   let batchRunning = false;
+  const messageFirstSeenMap = new Map();
 
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     chrome.storage.local.get({ autoSync: true, accountOverrides: {} }, (res) => {
@@ -223,6 +224,19 @@
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
     const title = adapter.getTitle(messages);
     const externalId = adapter.getConversationId(location.href, messages);
+
+    // Stamp per-message first-seen ISO timestamp so every web message keeps its send/capture time
+    const captureIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+    messages.forEach((m, idx) => {
+      if (m.created_at) return;
+      const key = `${accountId}|${externalId}|${idx}|${m.role || "assistant"}|${(m.content || "").slice(0, 80)}`;
+      if (!messageFirstSeenMap.has(key)) {
+        messageFirstSeenMap.set(key, captureIso);
+      }
+      m.created_at = messageFirstSeenMap.get(key);
+      m.timestamp_source = "captured";
+    });
+
     const attSig = messages.map(m => `${(m.content || "").length}:${(m.attachments || []).length}`).join(",");
     const sig = `${accountId}|${externalId}|${title}|${messages.length}|${attSig}`;
 

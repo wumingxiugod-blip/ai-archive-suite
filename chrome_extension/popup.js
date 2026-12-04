@@ -1,6 +1,7 @@
 document.addEventListener("DOMContentLoaded", async () => {
   const statusPill = document.getElementById("daemonStatus");
   const pagePlatform = document.getElementById("pagePlatform");
+  const apiBaseInput = document.getElementById("apiBaseInput");
   const accountIdInput = document.getElementById("accountIdInput");
   const queueCount = document.getElementById("queueCount");
   const toggleAutoSync = document.getElementById("toggleAutoSync");
@@ -9,10 +10,45 @@ document.addEventListener("DOMContentLoaded", async () => {
   const batchLog = document.getElementById("batchLog");
 
   let activePlatform = null;
+  let resolvedApiBase = "http://127.0.0.1:18765";
 
-  const stored = await chrome.storage.local.get({ autoSync: true, offlineQueue: [], accountOverrides: {} });
+  const stored = await chrome.storage.local.get({
+    autoSync: true,
+    offlineQueue: [],
+    accountOverrides: {},
+    apiBase: "",
+    lastWorkingApiBase: ""
+  });
   toggleAutoSync.checked = stored.autoSync !== false;
   queueCount.textContent = `${(stored.offlineQueue || []).length} 筆`;
+  resolvedApiBase = (stored.apiBase || stored.lastWorkingApiBase || "http://127.0.0.1:18765").replace(/\/+$/, "");
+  apiBaseInput.value = stored.apiBase || "";
+
+  function checkHealth() {
+    statusPill.textContent = "檢查中...";
+    chrome.runtime.sendMessage({ type: "CHECK_HEALTH" }, (res) => {
+      if (res && res.apiBase) {
+        resolvedApiBase = res.apiBase;
+        if (!apiBaseInput.value.trim()) {
+          apiBaseInput.placeholder = res.apiBase;
+        }
+      }
+      if (res && res.online) {
+        statusPill.textContent = "後台已連線";
+        statusPill.className = "pill online";
+      } else {
+        statusPill.textContent = "後台未啟動";
+        statusPill.className = "pill offline";
+      }
+    });
+  }
+
+  apiBaseInput.addEventListener("change", async () => {
+    const val = apiBaseInput.value.trim().replace(/\/+$/, "");
+    await chrome.storage.local.set({ apiBase: val });
+    statusMsg.textContent = val ? `已切換後台網址為 ${val}` : "已切回自動偵測 (18765 / 3000)";
+    checkHealth();
+  });
 
   toggleAutoSync.addEventListener("change", () => {
     chrome.storage.local.set({ autoSync: toggleAutoSync.checked });
@@ -30,15 +66,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusMsg.textContent = val ? `已將 ${activePlatform} 帳號標記為「${val}」` : "已切回自動偵測帳號";
   });
 
-  chrome.runtime.sendMessage({ type: "CHECK_HEALTH" }, (res) => {
-    if (res && res.online) {
-      statusPill.textContent = "後台已連線";
-      statusPill.className = "pill online";
-    } else {
-      statusPill.textContent = "後台未啟動";
-      statusPill.className = "pill offline";
-    }
-  });
+  checkHealth();
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (tab && tab.id) {
@@ -123,6 +151,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   document.getElementById("btnOpenDashboard").addEventListener("click", () => {
-    chrome.tabs.create({ url: "http://127.0.0.1:18765" });
+    chrome.tabs.create({ url: resolvedApiBase || "http://127.0.0.1:18765" });
   });
 });

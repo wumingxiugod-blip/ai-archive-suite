@@ -180,6 +180,62 @@
       color: var(--text); padding: 10px 16px; border-radius: 10px; font-size: 13px;
       display: none; z-index: 60; box-shadow: 0 8px 24px rgba(0,0,0,0.4);
     }
+    button.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+    button.danger:hover { background: rgba(239, 68, 68, 0.28); }
+    button.ok { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+    button.ok:hover { background: rgba(34, 197, 94, 0.28); }
+    .del-pill {
+      display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35);
+      margin-left: 4px;
+    }
+    .edit-pill {
+      display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: rgba(234, 179, 8, 0.18); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.35);
+      margin-left: 4px;
+    }
+    .ts-tag {
+      font-size: 10px; padding: 1px 5px; border-radius: 4px; margin-left: 6px;
+      background: rgba(148, 163, 184, 0.15); color: var(--muted); font-weight: 500;
+    }
+    .msg.deleted {
+      background: rgba(127, 29, 29, 0.22); border-color: rgba(239, 68, 68, 0.45);
+    }
+    .deleted-section-title {
+      max-width: 920px; width: 100%; margin: 12px auto 0 auto;
+      font-size: 12px; font-weight: 700; color: #fca5a5;
+      border-top: 1px dashed rgba(239, 68, 68, 0.4); padding-top: 14px;
+    }
+    .version-box {
+      margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(15, 23, 42, 0.55); border: 1px solid var(--border); font-size: 12px;
+    }
+    .version-box summary { cursor: pointer; color: #fde047; font-weight: 600; }
+    .version-item { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); color: var(--muted); white-space: pre-wrap; }
+    .reader-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .filter-toggle {
+      display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted);
+      cursor: pointer; user-select: none;
+    }
+    .events-modal { width: 680px; max-width: 95vw; max-height: 85vh; display: flex; flex-direction: column; }
+    .events-list {
+      flex: 1; overflow-y: auto; max-height: 52vh; margin-top: 10px;
+      display: flex; flex-direction: column; gap: 8px; padding-right: 4px;
+    }
+    .event-row {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; font-size: 12px; cursor: pointer;
+    }
+    .event-row:hover { border-color: var(--accent); }
+    .event-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 4px; }
+    .event-type-tag {
+      font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
+      background: rgba(59, 130, 246, 0.18); color: #93c5fd;
+    }
+    .event-type-tag.del { background: rgba(239, 68, 68, 0.2); color: #fca5a5; }
+    .event-type-tag.edit { background: rgba(234, 179, 8, 0.2); color: #fde047; }
+    .event-type-tag.ok { background: rgba(34, 197, 94, 0.2); color: #86efac; }
+    .event-diff { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--panel-2); color: var(--muted); white-space: pre-wrap; word-break: break-word; }
   </style>
 </head>
 <body>
@@ -191,6 +247,7 @@
     <div class="toolbar">
       <button id="btnScanDesktop">掃描桌面端 AI</button>
       <button id="btnOpenImport">匯入官方備份</button>
+      <button id="btnOpenEvents">時間軸／刪除紀錄</button>
       <button id="btnOpenExport">匯出語料 JSONL</button>
       <button id="btnOpenSettings">儲存設定</button>
       <button class="primary" id="btnRefresh">重新整理</button>
@@ -210,7 +267,10 @@
       </div>
       <div class="stats-bar">
         <span id="statsText">載入中...</span>
-        <span id="assetsText"></span>
+        <label class="filter-toggle" title="顯示已軟刪除的對話">
+          <input type="checkbox" id="includeDeletedToggle" />
+          <span>顯示已刪除</span>
+        </label>
       </div>
       <div class="conv-list" id="convList"></div>
     </aside>
@@ -221,7 +281,11 @@
           <h2 id="readerTitle"></h2>
           <div class="reader-sub" id="readerSub"></div>
         </div>
-        <button id="btnCopyMd">複製 Markdown</button>
+        <div class="reader-actions">
+          <button id="btnCopyMd">複製 Markdown</button>
+          <button class="danger" id="btnDeleteConv">刪除對話</button>
+          <button class="ok" id="btnRestoreConv" style="display:none;">還原對話</button>
+        </div>
       </div>
       <div class="messages" id="readerBody">
         <div class="empty-state">
@@ -327,6 +391,37 @@
     </div>
   </div>
 
+  <!-- Audit Events / Timeline Modal -->
+  <div class="modal-backdrop" id="eventsModal">
+    <div class="modal events-modal">
+      <h3>傳送與刪除時間軸紀錄 (Audit Log)</h3>
+      <p style="font-size:12px;color:var(--muted);margin-top:0;">
+        自動記錄每則訊息的首次偵測／傳送時間，以及訊息修改、訊息刪除與對話軟刪除／還原的精準時間點。
+      </p>
+      <div class="search-row" style="align-items:center;">
+        <select id="eventsTypeFilter" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--text);font-size:13px;">
+          <option value="">全部事件</option>
+          <option value="message_added">傳送／新增訊息</option>
+          <option value="message_edited">修改訊息</option>
+          <option value="message_deleted">刪除訊息</option>
+          <option value="timestamp_enriched">補齊官方時間</option>
+          <option value="conversation_deleted">刪除對話</option>
+          <option value="conversation_restored">還原對話</option>
+          <option value="conversation_created">建立對話</option>
+        </select>
+        <label class="filter-toggle">
+          <input type="checkbox" id="eventsOnlyCurrentConv" />
+          <span>僅看目前對話</span>
+        </label>
+        <button id="btnDownloadEvents">匯出 JSONL</button>
+      </div>
+      <div class="events-list" id="eventsList"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button onclick="closeModals()">關閉</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -341,8 +436,24 @@
     let currentPlatform = "";
     let currentAccount = "";
     let currentQuery = "";
+    let includeDeleted = false;
     let currentConv = null;
     let searchTimer = null;
+
+    function fmtTs(iso) {
+      if (!iso) return "";
+      return String(iso).slice(0, 19).replace("T", " ");
+    }
+
+    const EVENT_LABELS = {
+      conversation_created: ["建立對話", "ok"],
+      message_added: ["傳送／新增訊息", ""],
+      message_edited: ["修改訊息", "edit"],
+      message_deleted: ["刪除訊息", "del"],
+      timestamp_enriched: ["補齊官方時間", "ok"],
+      conversation_deleted: ["刪除對話", "del"],
+      conversation_restored: ["還原對話", "ok"]
+    };
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -402,8 +513,11 @@
     async function loadStats() {
       const res = await fetch("/api/stats");
       const data = await res.json();
-      document.getElementById("statsText").textContent = `${data.total_conversations} 篇對話 · ${data.total_messages} 則訊息`;
-      document.getElementById("assetsText").textContent = `${data.total_assets} 個附件 (${formatBytes(data.assets_size_bytes)})`;
+      const delHint = (data.deleted_conversations || data.deleted_messages)
+        ? ` · 已刪 ${data.deleted_conversations || 0} 篇 / ${data.deleted_messages || 0} 則`
+        : "";
+      document.getElementById("statsText").textContent =
+        `${data.total_conversations} 篇 · ${data.total_messages} 則${delHint}`;
 
       // Populate account filter dropdown
       const sel = document.getElementById("accountFilter");
@@ -430,6 +544,7 @@
       if (currentPlatform) params.set("platform", currentPlatform);
       if (currentAccount) params.set("account_id", currentAccount);
       if (currentQuery) params.set("q", currentQuery);
+      if (includeDeleted) params.set("include_deleted", "true");
       const res = await fetch("/api/conversations?" + params.toString());
       const data = await res.json();
       const list = document.getElementById("convList");
@@ -442,8 +557,11 @@
         const div = document.createElement("div");
         div.className = "conv-item" + (currentConv && currentConv.id === item.id ? " active" : "");
         const acctBadge = `<span class="acct-pill">${escapeHtml(item.account_id || "default")}</span>`;
+        const delBadge = item.is_deleted
+          ? `<span class="del-pill">已刪除</span>`
+          : (item.deleted_message_count > 0 ? `<span class="del-pill">含 ${item.deleted_message_count} 則已刪</span>` : "");
         div.innerHTML = `
-          <div class="conv-title">${escapeHtml(item.title)}</div>
+          <div class="conv-title">${escapeHtml(item.title)}${delBadge}</div>
           <div class="conv-meta">
             <span>${escapeHtml(item.platform)}${acctBadge} · ${item.message_count} 則</span>
             <span>${escapeHtml((item.updated_at || "").slice(0, 16).replace("T", " "))}</span>
@@ -461,8 +579,14 @@
       currentConv = conv;
       document.getElementById("readerHeader").style.display = "flex";
       document.getElementById("readerTitle").textContent = conv.title;
+      document.getElementById("btnDeleteConv").style.display = conv.is_deleted ? "none" : "inline-block";
+      document.getElementById("btnRestoreConv").style.display = conv.is_deleted ? "inline-block" : "none";
+
       const linkHtml = conv.url ? ` · <a href="${escapeHtml(conv.url)}" target="_blank" rel="noopener">開啟原連結</a>` : "";
-      document.getElementById("readerSub").innerHTML = `${escapeHtml(conv.platform)} <span class="acct-pill">${escapeHtml(conv.account_id || "default")}</span> (${escapeHtml(conv.source_type)}) · 路徑：<code>${escapeHtml(conv.folder_relpath)}</code>${linkHtml}`;
+      const delStatusHtml = conv.is_deleted
+        ? ` · <span class="del-pill">於 ${escapeHtml(fmtTs(conv.deleted_at))} 軟刪除</span>`
+        : "";
+      document.getElementById("readerSub").innerHTML = `${escapeHtml(conv.platform)} <span class="acct-pill">${escapeHtml(conv.account_id || "default")}</span> (${escapeHtml(conv.source_type)}) · 路徑：<code>${escapeHtml(conv.folder_relpath)}</code>${linkHtml}${delStatusHtml}`;
 
       const body = document.getElementById("readerBody");
       body.innerHTML = "";
@@ -479,16 +603,94 @@
             }
           }
         });
+
+        const tsBadge = m.timestamp_source === "captured"
+          ? `<span class="ts-tag">自動紀錄</span>`
+          : "";
+        const editBadge = m.edited_at
+          ? `<span class="edit-pill">已修改 ${escapeHtml(fmtTs(m.edited_at))}</span>`
+          : "";
+
+        let versionsHtml = "";
+        if (m.previous_versions && m.previous_versions.length) {
+          const items = m.previous_versions.map((v, i) =>
+            `<div class="version-item"><strong>舊版 #${i + 1}（修改於 ${escapeHtml(fmtTs(v.edited_at))}）</strong>\n${escapeHtml(v.content_md)}</div>`
+          ).join("");
+          versionsHtml = `<details class="version-box"><summary>查看修改前歷史版本（共 ${m.previous_versions.length} 筆）</summary>${items}</details>`;
+        }
+
         card.innerHTML = `
           <div class="msg-role">
-            <span>${escapeHtml(m.role)}</span>
-            <span>${escapeHtml((m.created_at || "").slice(0, 19).replace("T", " "))}</span>
+            <span>${escapeHtml(m.speaker || m.role)}${editBadge}</span>
+            <span>${escapeHtml(fmtTs(m.created_at || m.first_seen_at))}${tsBadge}</span>
           </div>
-          <div class="msg-body">${renderMarkdown(m.content_md)}${attHtml ? `<div class="att-grid">${attHtml}</div>` : ""}</div>
+          <div class="msg-body">${renderMarkdown(m.content_md)}${attHtml ? `<div class="att-grid">${attHtml}</div>` : ""}${versionsHtml}</div>
         `;
         body.appendChild(card);
       });
+
+      if (conv.deleted_messages && conv.deleted_messages.length) {
+        const titleEl = document.createElement("div");
+        titleEl.className = "deleted-section-title";
+        titleEl.textContent = `已偵測到被刪除的訊息（已保留 ${conv.deleted_messages.length} 則）`;
+        body.appendChild(titleEl);
+
+        conv.deleted_messages.forEach(dm => {
+          const card = document.createElement("div");
+          card.className = "msg deleted";
+          card.innerHTML = `
+            <div class="msg-role">
+              <span>${escapeHtml(dm.speaker || dm.role)} <span class="del-pill">刪除於 ${escapeHtml(fmtTs(dm.deleted_at))}</span></span>
+              <span>原傳送：${escapeHtml(fmtTs(dm.created_at || dm.first_seen_at))}</span>
+            </div>
+            <div class="msg-body">${renderMarkdown(dm.content_md)}</div>
+          `;
+          body.appendChild(card);
+        });
+      }
+
       loadConversations();
+    }
+
+    async function loadEventsModal() {
+      const eventType = document.getElementById("eventsTypeFilter").value;
+      const onlyConv = document.getElementById("eventsOnlyCurrentConv").checked;
+      const params = new URLSearchParams({ limit: "200" });
+      if (eventType) params.set("event_type", eventType);
+      if (onlyConv && currentConv) params.set("conversation_id", String(currentConv.id));
+      const res = await fetch("/api/events?" + params.toString());
+      const data = await res.json();
+      const box = document.getElementById("eventsList");
+      box.innerHTML = "";
+      if (!data.items || !data.items.length) {
+        box.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無符合條件的時間軸事件紀錄</div>`;
+        return;
+      }
+      data.items.forEach(ev => {
+        const [label, cls] = EVENT_LABELS[ev.event_type] || [ev.event_type, ""];
+        const row = document.createElement("div");
+        row.className = "event-row";
+        let detailHtml = "";
+        if (ev.event_type === "message_edited") {
+          detailHtml = `<div class="event-diff">原內容：${escapeHtml((ev.previous_content || "").slice(0, 200))}\n新內容：${escapeHtml((ev.new_content || "").slice(0, 200))}</div>`;
+        } else if (ev.event_type === "message_deleted" && ev.previous_content) {
+          detailHtml = `<div class="event-diff">被刪除內容：${escapeHtml(ev.previous_content.slice(0, 260))}</div>`;
+        } else if (ev.content_preview) {
+          detailHtml = `<div style="color:var(--muted);margin-top:4px;">${escapeHtml(ev.content_preview)}</div>`;
+        }
+        row.innerHTML = `
+          <div class="event-head">
+            <span><span class="event-type-tag ${cls}">${escapeHtml(label)}</span> <strong>${escapeHtml(ev.conversation_title)}</strong> (${escapeHtml(ev.platform)}${ev.role ? " · " + escapeHtml(ev.role) : ""})</span>
+            <span style="color:var(--muted);">${escapeHtml(fmtTs(ev.occurred_at))}</span>
+          </div>
+          ${detailHtml}
+        `;
+        row.onclick = () => {
+          closeModals();
+          openConversation(ev.conversation_id);
+        };
+        box.appendChild(row);
+      });
     }
 
     function closeModals() {
@@ -506,6 +708,53 @@
       currentAccount = e.target.value;
       loadConversations();
     });
+    document.getElementById("includeDeletedToggle").addEventListener("change", (e) => {
+      includeDeleted = e.target.checked;
+      loadConversations();
+    });
+    document.getElementById("eventsTypeFilter").addEventListener("change", loadEventsModal);
+    document.getElementById("eventsOnlyCurrentConv").addEventListener("change", loadEventsModal);
+
+    document.getElementById("btnOpenEvents").onclick = () => {
+      document.getElementById("eventsModal").classList.add("open");
+      loadEventsModal();
+    };
+    document.getElementById("btnDownloadEvents").onclick = () => {
+      const eventType = document.getElementById("eventsTypeFilter").value;
+      const onlyConv = document.getElementById("eventsOnlyCurrentConv").checked;
+      const params = new URLSearchParams();
+      if (eventType) params.set("event_type", eventType);
+      if (onlyConv && currentConv) params.set("conversation_id", String(currentConv.id));
+      const link = document.createElement("a");
+      link.href = "/api/export/events" + (params.toString() ? "?" + params.toString() : "");
+      link.download = "audit_events.jsonl";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      showToast("已開始下載時間軸紀錄 JSONL！");
+    };
+    document.getElementById("btnDeleteConv").onclick = async () => {
+      if (!currentConv) return;
+      const res = await fetch(`/api/conversations/${currentConv.id}`, { method: "DELETE" });
+      if (res.ok) {
+        const data = await res.json();
+        currentConv = data.conversation;
+        showToast("已軟刪除對話（已記錄時間，可隨時還原）");
+        loadStats();
+        openConversation(currentConv.id);
+      }
+    };
+    document.getElementById("btnRestoreConv").onclick = async () => {
+      if (!currentConv) return;
+      const res = await fetch(`/api/conversations/${currentConv.id}/restore`, { method: "POST" });
+      if (res.ok) {
+        const data = await res.json();
+        currentConv = data.conversation;
+        showToast("已還原對話！");
+        loadStats();
+        openConversation(currentConv.id);
+      }
+    };
 
     document.getElementById("btnRefresh").onclick = () => { loadStats(); loadConversations(); showToast("已更新清單"); };
     document.getElementById("btnScanDesktop").onclick = async () => {
