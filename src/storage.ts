@@ -1,17 +1,26 @@
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import AdmZip from "adm-zip";
+import type { Writable } from "node:stream";
 import sharp from "sharp";
 import {
   detectSensitivePatterns,
+  redactPrivacyText,
   sanitizeBranches,
   sanitizeCitations,
   sanitizeModelParams,
 } from "./detectors.ts";
 import type { CitationItem, ConversationBranch } from "./detectors.ts";
+import { ARCHIVE_SCHEMA_VERSION, ensureFutureMeReadme, SCHEMA_MIGRATIONS } from "./schema_doc.ts";
+import {
+  isTimestampInTaipeiRange,
+  isValidDateString,
+  parseTimestampMs,
+  toTaipeiDate,
+  toTaipeiTime,
+} from "./time.ts";
 
 export type { CitationItem, ConversationBranch };
 
@@ -38,17 +47,22 @@ export const PLATFORM_LABELS: Record<string, string> = {
   youtube: "YouTube",
   chrome: "Chrome",
   google_activity: "Google Activity",
+  notes: "個人筆記／草稿",
 };
 
 const MAX_PREVIOUS_VERSIONS = 20;
 
 const SOCIAL_PLATFORMS = new Set(["instagram", "facebook", "messenger", "discord", "line"]);
 const ACTIVITY_PLATFORMS = new Set(["youtube", "chrome", "google_activity"]);
+const NOTES_PLATFORMS = new Set(["notes"]);
 
-export function inferChannelType(platform: string): "ai" | "social" | "activity" {
+export type ChannelType = "ai" | "social" | "activity" | "notes";
+
+export function inferChannelType(platform: string): ChannelType {
   const key = (platform || "").toLowerCase();
   if (SOCIAL_PLATFORMS.has(key)) return "social";
   if (ACTIVITY_PLATFORMS.has(key)) return "activity";
+  if (NOTES_PLATFORMS.has(key)) return "notes";
   return "ai";
 }
 
@@ -138,6 +152,7 @@ export interface AttachmentInput {
 export interface StoredAttachmentMeta {
   sha256: string;
   relpath: string;
+  thumb_relpath?: string;
   mime: string;
   width: number;
   height: number;
@@ -153,12 +168,118 @@ export interface IntegrityCheckResult {
   db_size_bytes: number;
 }
 
-export interface BackupZipResult {
-  filename: string;
-  buffer: Buffer;
-  integrity: IntegrityCheckResult;
-  files_count: number;
+export interface RawImportRecord {
+  id: number;
+  platform: string;
+  account_id: string;
+  original_filename: string;
+  vault_relpath: string;
+  sha256: string;
   size_bytes: number;
+  imported_at: string;
+  created_count: number;
+  updated_count: number;
+  unchanged_count: number;
+  skipped_count: number;
+}
+
+export interface MaintenanceRunRecord {
+  id: number;
+  task_type: string;
+  status: "ok" | "warning" | "error";
+  summary: string;
+  details: Record<string, unknown>;
+  ran_at: string;
+}
+
+export interface LifeStageRecord {
+  id: number;
+  name: string;
+  start_date: string;
+  end_date: string;
+  color: string;
+  note: string;
+  created_at: string;
+}
+
+export interface PersonAliasRecord {
+  id: number;
+  person_id: number;
+  platform: string;
+  speaker_name: string;
+}
+
+export interface PersonRecord {
+  id: number;
+  display_name: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+  aliases: PersonAliasRecord[];
+  message_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface SpeakerSuggestion {
+  platform: string;
+  speaker_name: string;
+  message_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface TimelineDaySummary {
+  date: string;
+  message_count: number;
+  captured_count: number;
+  platforms: string[];
+  life_stages: Array<{ id: number; name: string; color: string }>;
+}
+
+export interface TimelineMessageItem {
+  id: number;
+  conversation_id: number;
+  conversation_title: string;
+  platform: string;
+  account_id: string;
+  channel_type: ChannelType;
+  seq: number;
+  role: string;
+  speaker: string;
+  person_id?: number;
+  person_name?: string;
+  person_note?: string;
+  content_md: string;
+  created_at: string;
+  first_seen_at: string;
+  taipei_date: string;
+  taipei_time: string;
+  timestamp_source: "source" | "captured";
+  model_name?: string;
+  sensitive_tags?: string[];
+  attachments: StoredAttachmentMeta[];
+}
+
+export interface PlatformHealthItem {
+  platform: string;
+  label: string;
+  channel_type: ChannelType;
+  total_conversations: number;
+  total_messages: number;
+  last_collected_at: string;
+  days_since_last: number | null;
+  messages_last_7d: number;
+  zero_capture_events_7d: number;
+  is_stale: boolean;
+}
+
+export interface ExportReminderItem {
+  platform: string;
+  label: string;
+  last_official_import_at: string;
+  days_since_import: number | null;
+  overdue: boolean;
 }
 
 export interface MessageInput {
@@ -548,34 +669,48 @@ function toDeletedMessage(row: Record<string, unknown>): DeletedMessageRecord {
 export class ArchiveStorage {
   archive_dir: string;
   assets_dir: string;
+  imports_raw_dir: string;
   db_path: string;
   convert_images_to_webp: boolean;
+  keep_original_images: boolean;
   webp_quality: number;
   save_raw_json: boolean;
+  schema_version: number;
   lastIntegrityCheck: IntegrityCheckResult;
 
   private db: DatabaseSync;
 
   constructor(options?: {
     archive_dir?: string;
+    db_path?: string;
     convert_images_to_webp?: boolean;
+    keep_original_images?: boolean;
     webp_quality?: number;
     save_raw_json?: boolean;
+    skip_readme_write?: boolean;
   }) {
     this.archive_dir = path.resolve(options?.archive_dir || path.resolve(process.cwd(), "AI_Archive"));
     this.assets_dir = path.join(this.archive_dir, "_assets");
-    this.db_path = path.join(this.archive_dir, "archive.db");
+    this.imports_raw_dir = path.join(this.archive_dir, "_imports_raw");
+    this.db_path = path.resolve(options?.db_path || path.join(this.archive_dir, "archive.db"));
+    this.schema_version = ARCHIVE_SCHEMA_VERSION;
 
     fs.mkdirSync(this.archive_dir, { recursive: true });
     fs.mkdirSync(this.assets_dir, { recursive: true });
+    fs.mkdirSync(path.dirname(this.db_path), { recursive: true });
 
     this.convert_images_to_webp = options?.convert_images_to_webp ?? true;
+    this.keep_original_images = options?.keep_original_images ?? true;
     this.webp_quality = options?.webp_quality ?? 88;
     this.save_raw_json = options?.save_raw_json ?? true;
 
     this.db = new DatabaseSync(this.db_path);
     this.initDb();
     this.lastIntegrityCheck = this.checkIntegrity();
+
+    if (!options?.skip_readme_write) {
+      ensureFutureMeReadme(this.archive_dir);
+    }
   }
 
   close(): void {
@@ -618,81 +753,12 @@ export class ArchiveStorage {
     }
   }
 
-  createBackupZip(configPath?: string): BackupZipResult {
-    const integrity = this.checkIntegrity();
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-backup-"));
-    const snapshotPath = path.join(tmpDir, "archive.db");
-    const stamp = utcNowIso().replace(/[-:]/g, "").replace("T", "-").replace("Z", "");
-    const filename = `ai-archive-backup-${stamp}.zip`;
-
-    try {
-      // Online WAL-safe SQLite snapshot via VACUUM INTO
-      const escapedSnapshotPath = snapshotPath.replace(/'/g, "''");
-      this.db.exec(`VACUUM INTO '${escapedSnapshotPath}';`);
-
-      const zip = new AdmZip();
-      let filesCount = 0;
-
-      zip.addLocalFile(snapshotPath, "", "archive.db");
-      filesCount += 1;
-
-      // Include _assets directory recursively
-      const addDirRecursive = (dirPath: string, zipPrefix: string) => {
-        if (!fs.existsSync(dirPath)) return;
-        const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-        for (const entry of entries) {
-          const full = path.join(dirPath, entry.name);
-          const relZip = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
-          if (entry.isDirectory()) {
-            addDirRecursive(full, relZip);
-          } else if (entry.isFile()) {
-            const zipDir = path.posix.dirname(relZip);
-            zip.addLocalFile(full, zipDir === "." ? "" : zipDir, entry.name);
-            filesCount += 1;
-          }
-        }
-      };
-      addDirRecursive(this.assets_dir, "_assets");
-
-      // Include config.json if it exists
-      if (configPath && fs.existsSync(configPath)) {
-        zip.addLocalFile(configPath, "", "config.json");
-        filesCount += 1;
-      }
-
-      const stats = this.getStats();
-      const manifest = {
-        backup_format: "ai-archive-suite-backup-v1",
-        created_at: utcNowIso(),
-        integrity,
-        stats: {
-          total_conversations: stats.total_conversations,
-          deleted_conversations: stats.deleted_conversations,
-          total_messages: stats.total_messages,
-          deleted_messages: stats.deleted_messages,
-          total_events: stats.total_events,
-          total_assets: stats.total_assets,
-        },
-        includes_config: Boolean(configPath && fs.existsSync(configPath)),
-      };
-      zip.addFile("backup_manifest.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"));
-      filesCount += 1;
-
-      const buffer = zip.toBuffer();
-      return {
-        filename,
-        buffer,
-        integrity,
-        files_count: filesCount,
-        size_bytes: buffer.length,
-      };
-    } finally {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+  /**
+   * Creates an online WAL-safe SQLite snapshot at snapshotPath via VACUUM INTO.
+   */
+  createVacuumSnapshot(snapshotPath: string): void {
+    const escapedSnapshotPath = path.resolve(snapshotPath).replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escapedSnapshotPath}';`);
   }
 
   private initDb(): void {
@@ -761,6 +827,7 @@ export class ArchiveStorage {
       CREATE TABLE IF NOT EXISTS assets (
         sha256 TEXT PRIMARY KEY,
         relpath TEXT NOT NULL,
+        thumb_relpath TEXT NOT NULL DEFAULT '',
         original_mime TEXT DEFAULT '',
         stored_mime TEXT DEFAULT '',
         width INTEGER DEFAULT 0,
@@ -789,10 +856,94 @@ export class ArchiveStorage {
 
       CREATE INDEX IF NOT EXISTS idx_audit_conv ON audit_events(conversation_id, id DESC);
       CREATE INDEX IF NOT EXISTS idx_audit_type ON audit_events(event_type, id DESC);
+
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT ''
+      );
+
+      CREATE TABLE IF NOT EXISTS raw_imports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        original_filename TEXT NOT NULL,
+        vault_relpath TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        imported_at TEXT NOT NULL,
+        created_count INTEGER NOT NULL DEFAULT 0,
+        updated_count INTEGER NOT NULL DEFAULT 0,
+        unchanged_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_raw_imports_plat ON raw_imports(platform, imported_at DESC);
+
+      CREATE TABLE IF NOT EXISTS maintenance_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_type TEXT NOT NULL,
+        status TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        details_json TEXT NOT NULL DEFAULT '{}',
+        ran_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_maint_type ON maintenance_runs(task_type, id DESC);
+
+      CREATE TABLE IF NOT EXISTS adapter_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        platform TEXT NOT NULL,
+        account_id TEXT NOT NULL DEFAULT 'default',
+        event_type TEXT NOT NULL,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        url TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '',
+        recorded_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_adapter_events_plat ON adapter_events(platform, recorded_at DESC);
+
+      CREATE TABLE IF NOT EXISTS life_stages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        start_date TEXT NOT NULL,
+        end_date TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '#3b82f6',
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS people (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        display_name TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS person_aliases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        person_id INTEGER NOT NULL,
+        platform TEXT NOT NULL,
+        speaker_name TEXT NOT NULL,
+        UNIQUE(platform, speaker_name),
+        FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_person_aliases_pid ON person_aliases(person_id);
     `);
 
     this.migrateColumnsIfNeeded();
+    this.ensureSchemaVersion();
     this.ensureFtsTable();
+  }
+
+  private ensureSchemaVersion(): void {
+    const now = utcNowIso();
+    const ins = this.db.prepare(
+      "INSERT OR IGNORE INTO schema_meta (version, applied_at, summary) VALUES (?, ?, ?)"
+    );
+    for (const m of SCHEMA_MIGRATIONS) {
+      ins.run(m.version, now, m.summary);
+    }
+    this.db.exec(`PRAGMA user_version = ${ARCHIVE_SCHEMA_VERSION};`);
   }
 
   private migrateColumnsIfNeeded(): void {
@@ -844,6 +995,15 @@ export class ArchiveStorage {
     ];
     for (const [col, sql] of msgMigrations) {
       if (!msgCols.has(col)) this.db.exec(sql);
+    }
+
+    const assetCols = new Set(
+      (this.db.prepare("PRAGMA table_info(assets)").all() as Array<Record<string, unknown>>).map(
+        (r) => String(r.name)
+      )
+    );
+    if (!assetCols.has("thumb_relpath")) {
+      this.db.exec("ALTER TABLE assets ADD COLUMN thumb_relpath TEXT NOT NULL DEFAULT '';");
     }
 
     const evCols = new Set(
@@ -975,17 +1135,20 @@ export class ArchiveStorage {
   ): Promise<StoredAttachmentMeta | null> {
     if (!rawBytes || rawBytes.length === 0) return null;
 
+    // Always deduplicate by bit-exact original SHA-256 (A2)
     const digest = crypto.createHash("sha256").update(rawBytes).digest("hex");
     const existing = this.db
       .prepare(
-        "SELECT sha256, relpath, original_mime, stored_mime, width, height, size_bytes FROM assets WHERE sha256 = ?"
+        "SELECT sha256, relpath, thumb_relpath, original_mime, stored_mime, width, height, size_bytes FROM assets WHERE sha256 = ?"
       )
       .get(digest) as Record<string, unknown> | undefined;
 
     if (existing) {
+      const thumbRel = String(existing.thumb_relpath || "");
       return {
         sha256: String(existing.sha256),
         relpath: String(existing.relpath),
+        ...(thumbRel ? { thumb_relpath: thumbRel } : {}),
         mime: String(existing.stored_mime || mime),
         width: Number(existing.width || 0),
         height: Number(existing.height || 0),
@@ -997,17 +1160,17 @@ export class ArchiveStorage {
 
     let storedBytes = rawBytes;
     const sniffed = sniffMimeFromBytes(rawBytes);
-    let storedMime =
+    const originalMime =
       mime ||
       (filename ? guessMimeFromFilename(filename) : "") ||
       sniffed?.mime ||
       "application/octet-stream";
-    if (storedMime === "application/octet-stream" && sniffed) {
-      storedMime = sniffed.mime;
-    }
+    let storedMime =
+      originalMime === "application/octet-stream" && sniffed ? sniffed.mime : originalMime;
     let ext = guessExtension(storedMime, filename);
     let width = 0;
     let height = 0;
+    let thumbRelpath = "";
 
     const isRasterImage =
       storedMime.startsWith("image/") &&
@@ -1029,7 +1192,18 @@ export class ArchiveStorage {
           const webpBuf = await sharp(rawBytes)
             .webp({ quality: this.webp_quality, effort: 4 })
             .toBuffer();
-          if (webpBuf.length > 0 && webpBuf.length < rawBytes.length) {
+          if (this.keep_original_images) {
+            // A2: Preserve original bytes bit-for-bit; write WebP ONLY as a derived thumbnail
+            if (webpBuf.length > 0) {
+              const thumbsDir = path.join(this.assets_dir, "thumbs");
+              fs.mkdirSync(thumbsDir, { recursive: true });
+              const thumbFile = path.join(thumbsDir, `${digest}.webp`);
+              if (!fs.existsSync(thumbFile)) {
+                fs.writeFileSync(thumbFile, webpBuf);
+              }
+              thumbRelpath = `_assets/thumbs/${digest}.webp`;
+            }
+          } else if (webpBuf.length > 0 && webpBuf.length < rawBytes.length) {
             storedBytes = webpBuf;
             storedMime = "image/webp";
             ext = ".webp";
@@ -1053,13 +1227,14 @@ export class ArchiveStorage {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO assets
-        (sha256, relpath, original_mime, stored_mime, width, height, size_bytes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        (sha256, relpath, thumb_relpath, original_mime, stored_mime, width, height, size_bytes, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         digest,
         relpath,
-        mime || storedMime,
+        thumbRelpath,
+        originalMime,
         storedMime,
         width,
         height,
@@ -1070,6 +1245,7 @@ export class ArchiveStorage {
     return {
       sha256: digest,
       relpath,
+      ...(thumbRelpath ? { thumb_relpath: thumbRelpath } : {}),
       mime: storedMime,
       width,
       height,
@@ -2129,6 +2305,7 @@ export class ArchiveStorage {
 
     const lines: string[] = [
       "---",
+      `schema_version: ${ARCHIVE_SCHEMA_VERSION}`,
       `platform: "${yamlEscape(conv.platform)}"`,
       `account_id: "${yamlEscape(conv.account_id)}"`,
       `external_id: "${yamlEscape(conv.external_id)}"`,
@@ -2295,7 +2472,7 @@ export class ArchiveStorage {
     if (this.save_raw_json) {
       fs.writeFileSync(
         path.join(convDir, "raw.json"),
-        `${JSON.stringify(conv, null, 2)}\n`,
+        `${JSON.stringify({ schema_version: ARCHIVE_SCHEMA_VERSION, ...conv }, null, 2)}\n`,
         "utf8"
       );
     }
@@ -2917,6 +3094,7 @@ export class ArchiveStorage {
   }
 
   getStats(): {
+    schema_version: number;
     total_conversations: number;
     deleted_conversations: number;
     sensitive_conversations: number;
@@ -2931,7 +3109,7 @@ export class ArchiveStorage {
     integrity: IntegrityCheckResult;
     archive_dir: string;
     db_path: string;
-    by_platform: Array<{ platform: string; cnt: number; msgs: number }>;
+    by_platform: Array<{ platform: string; cnt: number; msgs: number; last_collected_at: string }>;
     accounts: string[];
   } {
     const convCounts = this.db
@@ -2967,7 +3145,12 @@ export class ArchiveStorage {
       .get() as Record<string, unknown>;
     const byPlatformRows = this.db
       .prepare(
-        "SELECT platform, COUNT(*) AS cnt, SUM(message_count) AS msgs FROM conversations WHERE is_deleted = 0 GROUP BY platform ORDER BY cnt DESC"
+        `SELECT platform, COUNT(*) AS cnt, SUM(message_count) AS msgs,
+                MAX(COALESCE(NULLIF(last_seen_at, ''), updated_at)) AS last_collected_at
+         FROM conversations
+         WHERE is_deleted = 0
+         GROUP BY platform
+         ORDER BY cnt DESC`
       )
       .all() as Array<Record<string, unknown>>;
     const accountRows = this.db
@@ -2982,6 +3165,7 @@ export class ArchiveStorage {
     }
 
     return {
+      schema_version: ARCHIVE_SCHEMA_VERSION,
       total_conversations: Number(convCounts?.active_cnt || 0),
       deleted_conversations: Number(convCounts?.del_cnt || 0),
       sensitive_conversations: Number(convCounts?.sens_cnt || 0),
@@ -3000,8 +3184,1294 @@ export class ArchiveStorage {
         platform: String(r.platform),
         cnt: Number(r.cnt || 0),
         msgs: Number(r.msgs || 0),
+        last_collected_at: String(r.last_collected_at || ""),
       })),
       accounts: accountRows.map((r) => String(r.account_id || "default")),
+    };
+  }
+
+  // ==================== A1: DB Rebuild Support ====================
+
+  indexAssetRecord(rec: {
+    sha256: string;
+    relpath: string;
+    thumb_relpath?: string;
+    original_mime?: string;
+    stored_mime?: string;
+    width?: number;
+    height?: number;
+    size_bytes?: number;
+    created_at?: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO assets
+         (sha256, relpath, thumb_relpath, original_mime, stored_mime, width, height, size_bytes, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.sha256,
+        rec.relpath,
+        rec.thumb_relpath || "",
+        rec.original_mime || "",
+        rec.stored_mime || "",
+        rec.width || 0,
+        rec.height || 0,
+        rec.size_bytes || 0,
+        rec.created_at || utcNowIso()
+      );
+  }
+
+  importRebuiltConversation(conv: {
+    folder_relpath: string;
+    platform: string;
+    account_id: string;
+    external_id: string;
+    title: string;
+    url: string;
+    source_type: string;
+    model_name: string;
+    system_prompt: string;
+    custom_instructions: string;
+    project_name: string;
+    model_params: Record<string, string | number | boolean>;
+    branches: ConversationBranch[];
+    created_at: string;
+    updated_at: string;
+    last_seen_at: string;
+    is_deleted: boolean;
+    deleted_at: string;
+    messages: StoredMessage[];
+    deleted_messages: DeletedMessageRecord[];
+  }): number {
+    const cleanModelParams = sanitizeModelParams(conv.model_params);
+    const cleanBranches = sanitizeBranches(conv.branches);
+    const sensitiveSet = new Set<string>();
+    for (const m of conv.messages) {
+      for (const t of m.sensitive_tags || detectSensitivePatterns(m.content_md)) sensitiveSet.add(t);
+    }
+    for (const dm of conv.deleted_messages) {
+      for (const t of dm.sensitive_tags || detectSensitivePatterns(dm.content_md)) sensitiveSet.add(t);
+    }
+    for (const b of cleanBranches) {
+      for (const bm of b.messages) {
+        for (const t of bm.sensitive_tags || detectSensitivePatterns(bm.content_md)) sensitiveSet.add(t);
+      }
+    }
+    for (const t of detectSensitivePatterns(conv.system_prompt)) sensitiveSet.add(t);
+    for (const t of detectSensitivePatterns(conv.custom_instructions)) sensitiveSet.add(t);
+    const sensitiveTypes = Array.from(sensitiveSet).sort();
+
+    const contentHash = shortHash(
+      JSON.stringify({
+        title: conv.title,
+        account_id: conv.account_id,
+        model_name: conv.model_name,
+        system_prompt: conv.system_prompt,
+        custom_instructions: conv.custom_instructions,
+        project_name: conv.project_name,
+        model_params: cleanModelParams,
+        branches_count: cleanBranches.length,
+        branches_ids: cleanBranches.map((b) => `${b.branch_id}:${b.messages.length}`),
+        msgs: conv.messages.map(
+          (m) =>
+            `${m.msg_hash}:${m.missing_strikes || 0}:${m.partial_missing_strikes || 0}:${m.model_name || ""}:${(m.citations || []).length}`
+        ),
+      }),
+      24
+    );
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const res = this.db
+        .prepare(
+          `INSERT INTO conversations
+           (platform, account_id, external_id, title, url, source_type, model_name, system_prompt, custom_instructions, project_name, model_params_json, has_sensitive, sensitive_types_json, branches_json, created_at, updated_at, last_seen_at, sidebar_missing_strikes, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          conv.platform,
+          conv.account_id,
+          conv.external_id,
+          conv.title,
+          sanitizeExternalUrl(conv.url),
+          conv.source_type,
+          conv.model_name,
+          conv.system_prompt,
+          conv.custom_instructions,
+          conv.project_name,
+          JSON.stringify(cleanModelParams),
+          sensitiveTypes.length > 0 ? 1 : 0,
+          JSON.stringify(sensitiveTypes),
+          JSON.stringify(cleanBranches),
+          conv.created_at,
+          conv.updated_at,
+          conv.last_seen_at || conv.updated_at,
+          conv.is_deleted ? 1 : 0,
+          conv.deleted_at || "",
+          conv.messages.length,
+          conv.deleted_messages.length,
+          conv.folder_relpath,
+          contentHash
+        );
+      const convId = Number(res.lastInsertRowid);
+      this.replaceConversationMessages(convId, conv.messages, conv.deleted_messages);
+      this.updateFts(
+        convId,
+        conv.platform,
+        conv.account_id,
+        conv.title,
+        conv.messages,
+        conv.deleted_messages,
+        cleanBranches,
+        conv.system_prompt
+      );
+      this.db.exec("COMMIT;");
+      return convId;
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  getRebuildComparisonSnapshot(): {
+    active_conversations: number;
+    deleted_conversations: number;
+    active_messages: number;
+    deleted_messages: number;
+    conversation_hashes: Record<string, string>;
+  } {
+    const convs = this.db
+      .prepare(
+        "SELECT id, platform, account_id, external_id, is_deleted FROM conversations ORDER BY platform, account_id, external_id"
+      )
+      .all() as Array<Record<string, unknown>>;
+    const getMsgs = this.db.prepare(
+      "SELECT role, speaker, content_md, is_deleted FROM messages WHERE conversation_id = ? ORDER BY is_deleted ASC, seq ASC"
+    );
+
+    let activeConversations = 0;
+    let deletedConversations = 0;
+    let activeMessages = 0;
+    let deletedMessages = 0;
+    const conversationHashes: Record<string, string> = {};
+
+    for (const c of convs) {
+      const isDel = Number(c.is_deleted || 0) === 1;
+      if (isDel) deletedConversations += 1;
+      else activeConversations += 1;
+
+      const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
+      const activeList: string[] = [];
+      const deletedList: string[] = [];
+      for (const m of msgs) {
+        const sig = `${String(m.role)}:${String(m.speaker)}:${String(m.content_md).trim()}`;
+        if (Number(m.is_deleted || 0) === 1) {
+          deletedMessages += 1;
+          deletedList.push(sig);
+        } else {
+          if (!isDel) activeMessages += 1;
+          activeList.push(sig);
+        }
+      }
+      const key = `${String(c.platform)}/${String(c.account_id)}/${String(c.external_id)}`;
+      conversationHashes[key] = shortHash(
+        JSON.stringify({ is_deleted: isDel, active: activeList, deleted: deletedList }),
+        24
+      );
+    }
+
+    return {
+      active_conversations: activeConversations,
+      deleted_conversations: deletedConversations,
+      active_messages: activeMessages,
+      deleted_messages: deletedMessages,
+      conversation_hashes: conversationHashes,
+    };
+  }
+
+  // ==================== A3 & B3: Raw Official Imports Vault ====================
+
+  recordRawImport(rec: Omit<RawImportRecord, "id">): RawImportRecord {
+    const res = this.db
+      .prepare(
+        `INSERT INTO raw_imports
+         (platform, account_id, original_filename, vault_relpath, sha256, size_bytes, imported_at, created_count, updated_count, unchanged_count, skipped_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.platform,
+        rec.account_id,
+        rec.original_filename,
+        rec.vault_relpath,
+        rec.sha256,
+        rec.size_bytes,
+        rec.imported_at,
+        rec.created_count,
+        rec.updated_count,
+        rec.unchanged_count,
+        rec.skipped_count
+      );
+    return { id: Number(res.lastInsertRowid), ...rec };
+  }
+
+  listRawImports(limit = 50): RawImportRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM raw_imports ORDER BY id DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      platform: String(r.platform),
+      account_id: String(r.account_id || "default"),
+      original_filename: String(r.original_filename),
+      vault_relpath: String(r.vault_relpath),
+      sha256: String(r.sha256),
+      size_bytes: Number(r.size_bytes || 0),
+      imported_at: String(r.imported_at),
+      created_count: Number(r.created_count || 0),
+      updated_count: Number(r.updated_count || 0),
+      unchanged_count: Number(r.unchanged_count || 0),
+      skipped_count: Number(r.skipped_count || 0),
+    }));
+  }
+
+  // ==================== A1 & A4: Maintenance Runs ====================
+
+  recordMaintenanceRun(input: {
+    task_type: string;
+    status: "ok" | "warning" | "error";
+    summary: string;
+    details?: unknown;
+    ran_at?: string;
+  }): MaintenanceRunRecord {
+    const ranAt = input.ran_at || utcNowIso();
+    const res = this.db
+      .prepare(
+        `INSERT INTO maintenance_runs (task_type, status, summary, details_json, ran_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.task_type,
+        input.status,
+        input.summary,
+        JSON.stringify(input.details ?? {}),
+        ranAt
+      );
+    return {
+      id: Number(res.lastInsertRowid),
+      task_type: input.task_type,
+      status: input.status,
+      summary: input.summary,
+      details: (input.details as Record<string, unknown>) || {},
+      ran_at: ranAt,
+    };
+  }
+
+  getLatestMaintenanceRuns(): Record<string, MaintenanceRunRecord> {
+    const rows = this.db
+      .prepare(
+        `SELECT m.* FROM maintenance_runs m
+         INNER JOIN (
+           SELECT task_type, MAX(id) AS max_id FROM maintenance_runs GROUP BY task_type
+         ) latest ON latest.max_id = m.id`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const out: Record<string, MaintenanceRunRecord> = {};
+    for (const r of rows) {
+      const taskType = String(r.task_type);
+      out[taskType] = {
+        id: Number(r.id),
+        task_type: taskType,
+        status: (String(r.status) as "ok" | "warning" | "error") || "ok",
+        summary: String(r.summary || ""),
+        details: parseJsonSafe<Record<string, unknown>>(r.details_json, {}),
+        ran_at: String(r.ran_at || ""),
+      };
+    }
+    return out;
+  }
+
+  listMaintenanceRuns(limit = 30): MaintenanceRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM maintenance_runs ORDER BY id DESC LIMIT ?")
+      .all(Math.max(1, Math.min(200, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      task_type: String(r.task_type),
+      status: (String(r.status) as "ok" | "warning" | "error") || "ok",
+      summary: String(r.summary || ""),
+      details: parseJsonSafe<Record<string, unknown>>(r.details_json, {}),
+      ran_at: String(r.ran_at || ""),
+    }));
+  }
+
+  // ==================== B2 & B3: Collection Health & Export Reminders ====================
+
+  recordAdapterEvent(input: {
+    platform: string;
+    account_id?: string;
+    event_type: string;
+    message_count?: number;
+    url?: string;
+    detail?: string;
+  }): void {
+    const plat = (input.platform || "unknown").trim().toLowerCase().slice(0, 60);
+    const acct = sanitizeAccountId(input.account_id);
+    this.db
+      .prepare(
+        `INSERT INTO adapter_events (platform, account_id, event_type, message_count, url, detail, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        plat,
+        acct,
+        String(input.event_type || "zero_messages").slice(0, 60),
+        Math.max(0, Math.round(input.message_count ?? 0)),
+        sanitizeExternalUrl(input.url),
+        String(input.detail || "").slice(0, 400),
+        utcNowIso()
+      );
+  }
+
+  getCollectionHealth(options?: {
+    staleDays?: number;
+    exportReminderDays?: number;
+    nowMs?: number;
+  }): {
+    platforms: PlatformHealthItem[];
+    stale_platforms: PlatformHealthItem[];
+    export_reminders: ExportReminderItem[];
+    overdue_exports: ExportReminderItem[];
+  } {
+    const staleDays = Math.max(1, options?.staleDays ?? 14);
+    const exportReminderDays = Math.max(7, options?.exportReminderDays ?? 120);
+    const nowMs = options?.nowMs ?? Date.now();
+    const sevenDaysAgoIso = new Date(nowMs - 7 * 86400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    const convStats = this.db
+      .prepare(
+        `SELECT platform,
+                COUNT(*) AS total_conversations,
+                COALESCE(SUM(message_count), 0) AS total_messages,
+                MAX(COALESCE(NULLIF(last_seen_at, ''), updated_at)) AS last_collected_at
+         FROM conversations
+         WHERE is_deleted = 0
+         GROUP BY platform
+         ORDER BY last_collected_at DESC`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const weeklyRows = this.db
+      .prepare(
+        `SELECT c.platform, COUNT(*) AS cnt
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.is_deleted = 0 AND c.is_deleted = 0
+           AND COALESCE(NULLIF(m.first_seen_at, ''), m.created_at) >= ?
+         GROUP BY c.platform`
+      )
+      .all(sevenDaysAgoIso) as Array<Record<string, unknown>>;
+    const weeklyMap = new Map<string, number>();
+    for (const r of weeklyRows) weeklyMap.set(String(r.platform), Number(r.cnt || 0));
+
+    const zeroRows = this.db
+      .prepare(
+        `SELECT platform, COUNT(*) AS cnt
+         FROM adapter_events
+         WHERE event_type = 'zero_messages' AND recorded_at >= ?
+         GROUP BY platform`
+      )
+      .all(sevenDaysAgoIso) as Array<Record<string, unknown>>;
+    const zeroMap = new Map<string, number>();
+    for (const r of zeroRows) zeroMap.set(String(r.platform), Number(r.cnt || 0));
+
+    const rawPlatformItems: PlatformHealthItem[] = convStats.map((r) => {
+      const plat = String(r.platform);
+      const lastIso = String(r.last_collected_at || "");
+      const lastMs = parseTimestampMs(lastIso);
+      const daysSince = lastMs !== null ? Math.max(0, Math.floor((nowMs - lastMs) / 86400_000)) : null;
+      return {
+        platform: plat,
+        label: PLATFORM_LABELS[plat] || plat,
+        channel_type: inferChannelType(plat),
+        total_conversations: Number(r.total_conversations || 0),
+        total_messages: Number(r.total_messages || 0),
+        last_collected_at: lastIso,
+        days_since_last: daysSince,
+        messages_last_7d: weeklyMap.get(plat) || 0,
+        zero_capture_events_7d: zeroMap.get(plat) || 0,
+        is_stale: false,
+      };
+    });
+
+    const seenPlatforms = new Set(rawPlatformItems.map((p) => p.platform));
+    for (const [plat, zeroCnt] of zeroMap.entries()) {
+      if (seenPlatforms.has(plat)) continue;
+      rawPlatformItems.push({
+        platform: plat,
+        label: PLATFORM_LABELS[plat] || plat,
+        channel_type: inferChannelType(plat),
+        total_conversations: 0,
+        total_messages: 0,
+        last_collected_at: "",
+        days_since_last: null,
+        messages_last_7d: 0,
+        zero_capture_events_7d: zeroCnt,
+        is_stale: false,
+      });
+    }
+
+    // B2: Alert if platform X has no new data for > staleDays WHILE at least one other platform is active
+    const anyOtherPlatformActive = rawPlatformItems.some(
+      (p) => p.days_since_last !== null && p.days_since_last <= staleDays
+    );
+    for (const p of rawPlatformItems) {
+      if (anyOtherPlatformActive && p.days_since_last !== null && p.days_since_last > staleDays) {
+        p.is_stale = true;
+      }
+    }
+
+    // B3: Official export reminders (track major official-export platforms)
+    const rawImportDates = this.db
+      .prepare(
+        `SELECT platform, MAX(imported_at) AS last_imp FROM raw_imports GROUP BY platform`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const convImportDates = this.db
+      .prepare(
+        `SELECT platform, MAX(updated_at) AS last_imp
+         FROM conversations
+         WHERE source_type IN ('import', 'web+import')
+         GROUP BY platform`
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const lastImportMap = new Map<string, string>();
+    const bumpLatest = (plat: string, iso: string) => {
+      if (!iso) return;
+      const cur = lastImportMap.get(plat);
+      if (!cur || iso > cur) lastImportMap.set(plat, iso);
+    };
+    for (const r of rawImportDates) {
+      const rawPlat = String(r.platform || "");
+      for (const p of rawPlat.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)) {
+        bumpLatest(p, String(r.last_imp || ""));
+      }
+    }
+    for (const r of convImportDates) {
+      bumpLatest(String(r.platform || "").toLowerCase(), String(r.last_imp || ""));
+    }
+
+    const trackedExportPlatforms = [
+      { key: "chatgpt", label: "ChatGPT", aliases: ["chatgpt"] },
+      { key: "claude", label: "Claude", aliases: ["claude"] },
+      { key: "google", label: "Google (Gemini / Takeout)", aliases: ["gemini", "google_ai", "youtube", "chrome", "google_activity"] },
+      { key: "meta", label: "Meta (IG / FB / Messenger)", aliases: ["instagram", "facebook", "messenger", "meta"] },
+      { key: "discord", label: "Discord", aliases: ["discord"] },
+      { key: "line", label: "LINE", aliases: ["line"] },
+    ];
+
+    const activePlatformsSet = new Set(rawPlatformItems.map((p) => p.platform));
+    const exportReminders: ExportReminderItem[] = trackedExportPlatforms.map((item) => {
+      let latest = "";
+      for (const a of item.aliases) {
+        const candidate = lastImportMap.get(a) || "";
+        if (candidate && (!latest || candidate > latest)) latest = candidate;
+      }
+      const lastMs = parseTimestampMs(latest);
+      const daysSince = lastMs !== null ? Math.max(0, Math.floor((nowMs - lastMs) / 86400_000)) : null;
+      const hasAnyData = item.aliases.some((a) => activePlatformsSet.has(a));
+      const overdue =
+        daysSince !== null ? daysSince >= exportReminderDays : hasAnyData;
+      return {
+        platform: item.key,
+        label: item.label,
+        last_official_import_at: latest,
+        days_since_import: daysSince,
+        overdue,
+      };
+    });
+
+    return {
+      platforms: rawPlatformItems,
+      stale_platforms: rawPlatformItems.filter((p) => p.is_stale),
+      export_reminders: exportReminders,
+      overdue_exports: exportReminders.filter((e) => e.overdue),
+    };
+  }
+
+  // ==================== C2: Life Stages ====================
+
+  listLifeStages(): LifeStageRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM life_stages ORDER BY start_date ASC, id ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      name: String(r.name),
+      start_date: String(r.start_date),
+      end_date: String(r.end_date),
+      color: String(r.color || "#3b82f6"),
+      note: String(r.note || ""),
+      created_at: String(r.created_at),
+    }));
+  }
+
+  getLifeStage(id: number): LifeStageRecord | null {
+    const r = this.db.prepare("SELECT * FROM life_stages WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!r) return null;
+    return {
+      id: Number(r.id),
+      name: String(r.name),
+      start_date: String(r.start_date),
+      end_date: String(r.end_date),
+      color: String(r.color || "#3b82f6"),
+      note: String(r.note || ""),
+      created_at: String(r.created_at),
+    };
+  }
+
+  createLifeStage(input: {
+    name: string;
+    start_date: string;
+    end_date: string;
+    color?: string;
+    note?: string;
+  }): LifeStageRecord {
+    const name = String(input.name || "").trim().slice(0, 80);
+    if (!name) throw new Error("請輸入人生階段名稱。");
+    if (!isValidDateString(input.start_date) || !isValidDateString(input.end_date)) {
+      throw new Error("日期格式須為 YYYY-MM-DD（Asia/Taipei）。");
+    }
+    if (input.start_date > input.end_date) {
+      throw new Error("開始日期不可晚於結束日期。");
+    }
+    const color = /^#[0-9a-fA-F]{6}$/.test(String(input.color || ""))
+      ? String(input.color)
+      : "#3b82f6";
+    const note = String(input.note || "").trim().slice(0, 400);
+    const createdAt = utcNowIso();
+    const res = this.db
+      .prepare(
+        "INSERT INTO life_stages (name, start_date, end_date, color, note, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+      )
+      .run(name, input.start_date, input.end_date, color, note, createdAt);
+    return {
+      id: Number(res.lastInsertRowid),
+      name,
+      start_date: input.start_date,
+      end_date: input.end_date,
+      color,
+      note,
+      created_at: createdAt,
+    };
+  }
+
+  updateLifeStage(
+    id: number,
+    input: Partial<{ name: string; start_date: string; end_date: string; color: string; note: string }>
+  ): LifeStageRecord | null {
+    const existing = this.getLifeStage(id);
+    if (!existing) return null;
+    const name = input.name !== undefined ? String(input.name).trim().slice(0, 80) : existing.name;
+    const startDate = input.start_date !== undefined ? String(input.start_date) : existing.start_date;
+    const endDate = input.end_date !== undefined ? String(input.end_date) : existing.end_date;
+    const color =
+      input.color !== undefined && /^#[0-9a-fA-F]{6}$/.test(input.color)
+        ? input.color
+        : existing.color;
+    const note = input.note !== undefined ? String(input.note).trim().slice(0, 400) : existing.note;
+    if (!name) throw new Error("請輸入人生階段名稱。");
+    if (!isValidDateString(startDate) || !isValidDateString(endDate)) {
+      throw new Error("日期格式須為 YYYY-MM-DD。");
+    }
+    if (startDate > endDate) throw new Error("開始日期不可晚於結束日期。");
+
+    this.db
+      .prepare(
+        "UPDATE life_stages SET name = ?, start_date = ?, end_date = ?, color = ?, note = ? WHERE id = ?"
+      )
+      .run(name, startDate, endDate, color, note, id);
+    return this.getLifeStage(id);
+  }
+
+  deleteLifeStage(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM life_stages WHERE id = ?").run(id);
+    return Number(res.changes || 0) > 0;
+  }
+
+  // ==================== C3: People Directory & Cross-Platform Identity ====================
+
+  private getAliasStatsMap(): Map<string, { count: number; first: string; last: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT c.platform, m.speaker,
+                COUNT(*) AS cnt,
+                MIN(COALESCE(NULLIF(m.created_at, ''), m.first_seen_at)) AS first_ts,
+                MAX(COALESCE(NULLIF(m.created_at, ''), m.first_seen_at)) AS last_ts
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.is_deleted = 0 AND c.is_deleted = 0 AND m.speaker != ''
+         GROUP BY c.platform, m.speaker`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const map = new Map<string, { count: number; first: string; last: string }>();
+    for (const r of rows) {
+      map.set(`${String(r.platform)}::${String(r.speaker)}`, {
+        count: Number(r.cnt || 0),
+        first: String(r.first_ts || ""),
+        last: String(r.last_ts || ""),
+      });
+    }
+    return map;
+  }
+
+  listPeople(): PersonRecord[] {
+    const peopleRows = this.db
+      .prepare("SELECT * FROM people ORDER BY updated_at DESC, id ASC")
+      .all() as Array<Record<string, unknown>>;
+    const aliasRows = this.db
+      .prepare("SELECT * FROM person_aliases ORDER BY platform ASC, speaker_name ASC")
+      .all() as Array<Record<string, unknown>>;
+    const statsMap = this.getAliasStatsMap();
+
+    const aliasesByPerson = new Map<number, PersonAliasRecord[]>();
+    for (const a of aliasRows) {
+      const pid = Number(a.person_id);
+      const list = aliasesByPerson.get(pid) || [];
+      list.push({
+        id: Number(a.id),
+        person_id: pid,
+        platform: String(a.platform),
+        speaker_name: String(a.speaker_name),
+      });
+      aliasesByPerson.set(pid, list);
+    }
+
+    return peopleRows
+      .map((p) => {
+        const pid = Number(p.id);
+        const aliases = aliasesByPerson.get(pid) || [];
+        let messageCount = 0;
+        let firstSeen = "";
+        let lastSeen = "";
+        for (const al of aliases) {
+          const st = statsMap.get(`${al.platform}::${al.speaker_name}`);
+          if (!st) continue;
+          messageCount += st.count;
+          if (st.first && (!firstSeen || st.first < firstSeen)) firstSeen = st.first;
+          if (st.last && (!lastSeen || st.last > lastSeen)) lastSeen = st.last;
+        }
+        return {
+          id: pid,
+          display_name: String(p.display_name),
+          note: String(p.note || ""),
+          created_at: String(p.created_at),
+          updated_at: String(p.updated_at),
+          aliases,
+          message_count: messageCount,
+          first_seen_at: firstSeen,
+          last_seen_at: lastSeen,
+        };
+      })
+      .sort((a, b) => b.message_count - a.message_count || a.display_name.localeCompare(b.display_name));
+  }
+
+  createPerson(input: {
+    display_name: string;
+    note?: string;
+    aliases?: Array<{ platform: string; speaker_name: string }>;
+  }): PersonRecord {
+    const displayName = String(input.display_name || "").trim().slice(0, 120);
+    if (!displayName) throw new Error("請輸入人物顯示名稱。");
+    const note = String(input.note || "").trim().slice(0, 400);
+    const now = utcNowIso();
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    let personId = 0;
+    try {
+      const res = this.db
+        .prepare("INSERT INTO people (display_name, note, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run(displayName, note, now, now);
+      personId = Number(res.lastInsertRowid);
+      const insAlias = this.db.prepare(
+        "INSERT OR REPLACE INTO person_aliases (person_id, platform, speaker_name) VALUES (?, ?, ?)"
+      );
+      for (const al of input.aliases || []) {
+        const plat = String(al.platform || "").trim().toLowerCase();
+        const spk = String(al.speaker_name || "").trim();
+        if (plat && spk) {
+          insAlias.run(personId, plat, spk);
+        }
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+
+    return this.listPeople().find((p) => p.id === personId)!;
+  }
+
+  updatePerson(
+    id: number,
+    input: {
+      display_name?: string;
+      note?: string;
+      aliases?: Array<{ platform: string; speaker_name: string }>;
+    }
+  ): PersonRecord | null {
+    const existing = this.db.prepare("SELECT * FROM people WHERE id = ?").get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) return null;
+
+    const displayName =
+      input.display_name !== undefined
+        ? String(input.display_name).trim().slice(0, 120)
+        : String(existing.display_name);
+    if (!displayName) throw new Error("人物名稱不可為空。");
+    const note =
+      input.note !== undefined ? String(input.note).trim().slice(0, 400) : String(existing.note || "");
+    const now = utcNowIso();
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.db
+        .prepare("UPDATE people SET display_name = ?, note = ?, updated_at = ? WHERE id = ?")
+        .run(displayName, note, now, id);
+      if (Array.isArray(input.aliases)) {
+        this.db.prepare("DELETE FROM person_aliases WHERE person_id = ?").run(id);
+        const insAlias = this.db.prepare(
+          "INSERT OR REPLACE INTO person_aliases (person_id, platform, speaker_name) VALUES (?, ?, ?)"
+        );
+        for (const al of input.aliases) {
+          const plat = String(al.platform || "").trim().toLowerCase();
+          const spk = String(al.speaker_name || "").trim();
+          if (plat && spk) {
+            insAlias.run(id, plat, spk);
+          }
+        }
+      }
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+
+    return this.listPeople().find((p) => p.id === id) || null;
+  }
+
+  deletePerson(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM people WHERE id = ?").run(id);
+    return Number(res.changes || 0) > 0;
+  }
+
+  /**
+   * Lists the Top N (default 20) unmapped speakers across all platforms to assist human tagging (C3).
+   */
+  getPeopleSuggestions(limit = 20): SpeakerSuggestion[] {
+    const rows = this.db
+      .prepare(
+        `SELECT c.platform, m.speaker AS speaker_name,
+                COUNT(*) AS message_count,
+                MIN(COALESCE(NULLIF(m.created_at, ''), m.first_seen_at)) AS first_seen_at,
+                MAX(COALESCE(NULLIF(m.created_at, ''), m.first_seen_at)) AS last_seen_at
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         LEFT JOIN person_aliases pa ON pa.platform = c.platform AND pa.speaker_name = m.speaker
+         WHERE m.is_deleted = 0 AND c.is_deleted = 0
+           AND m.speaker != ''
+           AND LOWER(m.speaker) NOT IN ('me', 'user', 'assistant', 'system', 'chrome')
+           AND pa.id IS NULL
+         GROUP BY c.platform, m.speaker
+         ORDER BY message_count DESC, last_seen_at DESC
+         LIMIT ?`
+      )
+      .all(Math.max(1, Math.min(100, limit))) as Array<Record<string, unknown>>;
+
+    return rows.map((r) => ({
+      platform: String(r.platform),
+      speaker_name: String(r.speaker_name),
+      message_count: Number(r.message_count || 0),
+      first_seen_at: String(r.first_seen_at || ""),
+      last_seen_at: String(r.last_seen_at || ""),
+    }));
+  }
+
+  getThirdPartyPrivacyNames(): string[] {
+    const names = new Set<string>();
+    const peopleRows = this.db.prepare("SELECT display_name FROM people").all() as Array<
+      Record<string, unknown>
+    >;
+    for (const r of peopleRows) {
+      const n = String(r.display_name || "").trim();
+      if (n.length >= 2) names.add(n);
+    }
+    const aliasRows = this.db.prepare("SELECT speaker_name FROM person_aliases").all() as Array<
+      Record<string, unknown>
+    >;
+    for (const r of aliasRows) {
+      const n = String(r.speaker_name || "").trim();
+      if (n.length >= 2) names.add(n);
+    }
+    const otherSpeakers = this.db
+      .prepare(
+        `SELECT DISTINCT m.speaker
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.is_deleted = 0 AND c.is_deleted = 0
+           AND m.role != 'user' AND m.speaker != ''
+           AND c.platform IN ('instagram', 'facebook', 'messenger', 'discord', 'line')`
+      )
+      .all() as Array<Record<string, unknown>>;
+    for (const r of otherSpeakers) {
+      const n = String(r.speaker || "").trim();
+      if (n.length >= 2) names.add(n);
+    }
+    return Array.from(names);
+  }
+
+  // ==================== C1: Browse by Date (Asia/Taipei) ====================
+
+  listTimelineDays(options?: {
+    start_date?: string;
+    end_date?: string;
+    platform?: string;
+    account_id?: string;
+    limit?: number;
+  }): TimelineDaySummary[] {
+    const clauses = ["m.is_deleted = 0", "c.is_deleted = 0"];
+    const params: Array<string | number> = [];
+    if (options?.platform) {
+      clauses.push("c.platform = ?");
+      params.push(options.platform);
+    }
+    if (options?.account_id) {
+      clauses.push("c.account_id = ?");
+      params.push(options.account_id);
+    }
+
+    const stages = this.listLifeStages();
+    const stmt = this.db.prepare(
+      `SELECT c.platform, m.created_at, m.first_seen_at, c.created_at AS conv_created_at, m.timestamp_source
+       FROM messages m
+       JOIN conversations c ON c.id = m.conversation_id
+       WHERE ${clauses.join(" AND ")}`
+    );
+
+    const dayMap = new Map<
+      string,
+      { message_count: number; captured_count: number; platforms: Set<string> }
+    >();
+    const rows = stmt.all(...params) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const effTs = String(r.created_at || r.first_seen_at || r.conv_created_at || "");
+      const tDate = toTaipeiDate(effTs);
+      if (!tDate) continue;
+      if (options?.start_date && isValidDateString(options.start_date) && tDate < options.start_date) {
+        continue;
+      }
+      if (options?.end_date && isValidDateString(options.end_date) && tDate > options.end_date) {
+        continue;
+      }
+      let bucket = dayMap.get(tDate);
+      if (!bucket) {
+        bucket = { message_count: 0, captured_count: 0, platforms: new Set() };
+        dayMap.set(tDate, bucket);
+      }
+      bucket.message_count += 1;
+      if (r.timestamp_source === "captured") bucket.captured_count += 1;
+      bucket.platforms.add(String(r.platform));
+    }
+
+    const limit = Math.max(1, Math.min(1000, options?.limit ?? 365));
+    return Array.from(dayMap.entries())
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, limit)
+      .map(([date, info]) => ({
+        date,
+        message_count: info.message_count,
+        captured_count: info.captured_count,
+        platforms: Array.from(info.platforms).sort(),
+        life_stages: stages
+          .filter((s) => date >= s.start_date && date <= s.end_date)
+          .map((s) => ({ id: s.id, name: s.name, color: s.color })),
+      }));
+  }
+
+  getTimelineMessages(options: {
+    date?: string;
+    start_date?: string;
+    end_date?: string;
+    platform?: string;
+    account_id?: string;
+    limit?: number;
+    offset?: number;
+  }): {
+    start_date: string;
+    end_date: string;
+    total: number;
+    captured_count: number;
+    life_stages: LifeStageRecord[];
+    items: TimelineMessageItem[];
+  } {
+    const startDate =
+      options.date && isValidDateString(options.date)
+        ? options.date
+        : options.start_date && isValidDateString(options.start_date)
+          ? options.start_date
+          : "";
+    const endDate =
+      options.date && isValidDateString(options.date)
+        ? options.date
+        : options.end_date && isValidDateString(options.end_date)
+          ? options.end_date
+          : startDate;
+
+    const clauses = ["m.is_deleted = 0", "c.is_deleted = 0"];
+    const params: Array<string | number> = [];
+    if (options.platform) {
+      clauses.push("c.platform = ?");
+      params.push(options.platform);
+    }
+    if (options.account_id) {
+      clauses.push("c.account_id = ?");
+      params.push(options.account_id);
+    }
+
+    // Build person alias lookup map
+    const personLookup = new Map<string, { id: number; name: string; note: string }>();
+    for (const person of this.listPeople()) {
+      for (const al of person.aliases) {
+        personLookup.set(`${al.platform}::${al.speaker_name}`, {
+          id: person.id,
+          name: person.display_name,
+          note: person.note,
+        });
+      }
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT m.*, c.platform, c.account_id, c.title AS conversation_title, c.created_at AS conv_created_at
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE ${clauses.join(" AND ")}`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const matched: Array<{ sortMs: number; item: TimelineMessageItem }> = [];
+    let capturedCount = 0;
+
+    for (const r of rows) {
+      const effTs = String(r.created_at || r.first_seen_at || r.conv_created_at || "");
+      const tDate = toTaipeiDate(effTs);
+      if (!tDate) continue;
+      if (startDate && tDate < startDate) continue;
+      if (endDate && tDate > endDate) continue;
+
+      const ms = parseTimestampMs(effTs) ?? 0;
+      const plat = String(r.platform);
+      const speaker = String(r.speaker || "");
+      const person = speaker ? personLookup.get(`${plat}::${speaker}`) : undefined;
+      const tsSource: "source" | "captured" = r.timestamp_source === "captured" ? "captured" : "source";
+      if (tsSource === "captured") capturedCount += 1;
+
+      const sensitiveTags = parseJsonSafe<string[]>(r.sensitive_tags_json, []).filter(Boolean);
+      matched.push({
+        sortMs: ms,
+        item: {
+          id: Number(r.id),
+          conversation_id: Number(r.conversation_id),
+          conversation_title: String(r.conversation_title),
+          platform: plat,
+          account_id: String(r.account_id || "default"),
+          channel_type: inferChannelType(plat),
+          seq: Number(r.seq || 0),
+          role: String(r.role || "assistant"),
+          speaker,
+          ...(person ? { person_id: person.id, person_name: person.name, person_note: person.note } : {}),
+          content_md: String(r.content_md || ""),
+          created_at: effTs,
+          first_seen_at: String(r.first_seen_at || effTs),
+          taipei_date: tDate,
+          taipei_time: toTaipeiTime(effTs),
+          timestamp_source: tsSource,
+          ...(r.model_name ? { model_name: String(r.model_name) } : {}),
+          ...(sensitiveTags.length > 0 ? { sensitive_tags: sensitiveTags } : {}),
+          attachments: parseJsonSafe<StoredAttachmentMeta[]>(r.attachments_json, []),
+        },
+      });
+    }
+
+    matched.sort((a, b) => a.sortMs - b.sortMs || a.item.conversation_id - b.item.conversation_id || a.item.seq - b.item.seq);
+
+    const limit = Math.max(1, Math.min(2000, options.limit ?? 500));
+    const offset = Math.max(0, options.offset ?? 0);
+    const paged = matched.slice(offset, offset + limit).map((m) => m.item);
+
+    const stages = this.listLifeStages().filter((s) => {
+      if (!startDate && !endDate) return true;
+      const effStart = startDate || "0000-01-01";
+      const effEnd = endDate || "9999-12-31";
+      return s.start_date <= effEnd && s.end_date >= effStart;
+    });
+
+    return {
+      start_date: startDate,
+      end_date: endDate,
+      total: matched.length,
+      captured_count: capturedCount,
+      life_stages: stages,
+      items: paged,
+    };
+  }
+
+  // ==================== B4 + C2 + C5: Streaming Corpus ETL ====================
+
+  private buildCorpusRecordsForConversation(
+    conv: Record<string, unknown>,
+    msgs: StoredMessage[],
+    options: {
+      mode: "self_only" | "all";
+      start_date?: string;
+      end_date?: string;
+      exclude_sensitive: boolean;
+      redact_privacy: boolean;
+      thirdPartyNames: string[];
+      personPlaceholders: Map<string, string>;
+      stages: LifeStageRecord[];
+    }
+  ): { lines: string[]; excludedSensitiveCount: number } {
+    const platform = String(conv.platform);
+    const accountId = String(conv.account_id || "default");
+    const externalId = String(conv.external_id);
+    const title = String(conv.title);
+    const convCreated = String(conv.created_at);
+    const convModelName = String(conv.model_name || "");
+    const convProjectName = String(conv.project_name || "");
+    const channelType = inferChannelType(platform);
+
+    const lines: string[] = [];
+    let excludedSensitiveCount = 0;
+    let lastNonSelfText = "";
+
+    const maybeRedact = (txt: string) =>
+      options.redact_privacy
+        ? redactPrivacyText(txt, {
+            thirdPartyNames: options.thirdPartyNames,
+            personPlaceholders: options.personPlaceholders,
+          })
+        : txt;
+
+    for (const m of msgs) {
+      const hasMsgSensitive = Boolean(m.sensitive_tags && m.sensitive_tags.length > 0);
+      if (options.exclude_sensitive && hasMsgSensitive) {
+        excludedSensitiveCount += 1;
+        if (m.role !== "user") lastNonSelfText = "";
+        continue;
+      }
+
+      const effTs = m.created_at || convCreated;
+      if (
+        (options.start_date || options.end_date) &&
+        !isTimestampInTaipeiRange(effTs, options.start_date, options.end_date)
+      ) {
+        if (m.role !== "user" && m.content_md.trim()) {
+          lastNonSelfText = m.content_md.slice(0, 1000);
+        }
+        continue;
+      }
+
+      const speakerRole =
+        channelType === "activity"
+          ? "activity"
+          : channelType === "notes"
+            ? "self"
+            : m.role === "user"
+              ? "self"
+              : channelType === "social"
+                ? "other"
+                : "ai";
+      let speakerName =
+        m.speaker || (speakerRole === "self" ? "Me" : PLATFORM_LABELS[platform] || platform);
+      if (options.redact_privacy && speakerRole === "other") {
+        const key = speakerName.toLowerCase();
+        let ph = options.personPlaceholders.get(key);
+        if (!ph) {
+          ph = `[PERSON_${options.personPlaceholders.size + 1}]`;
+          options.personPlaceholders.set(key, ph);
+        }
+        speakerName = ph;
+      }
+
+      const uid = shortHash(
+        `${platform}|${accountId}|${externalId}|${m.seq}|${m.msg_hash}`,
+        24
+      );
+      const effModel = m.model_name || convModelName;
+      const taipeiDate = toTaipeiDate(effTs);
+      const matchingStages = taipeiDate
+        ? options.stages
+            .filter((s) => taipeiDate >= s.start_date && taipeiDate <= s.end_date)
+            .map((s) => s.name)
+        : [];
+
+      if (options.mode === "self_only") {
+        if (speakerRole === "self" && m.content_md.trim()) {
+          lines.push(
+            JSON.stringify({
+              uid,
+              ts: effTs,
+              taipei_date: taipeiDate,
+              first_seen_at: m.first_seen_at,
+              timestamp_source: m.timestamp_source,
+              platform,
+              account_id: accountId,
+              channel_type: channelType,
+              room_name: maybeRedact(title),
+              ...(matchingStages.length > 0 ? { life_stages: matchingStages } : {}),
+              ...(effModel ? { model_name: effModel } : {}),
+              ...(convProjectName ? { project_name: convProjectName } : {}),
+              ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
+              prompt_context: maybeRedact(lastNonSelfText),
+              self_text: maybeRedact(m.content_md),
+            })
+          );
+        } else if (m.content_md.trim()) {
+          lastNonSelfText = m.content_md.slice(0, 1000);
+        }
+      } else {
+        lines.push(
+          JSON.stringify({
+            uid,
+            ts: effTs,
+            taipei_date: taipeiDate,
+            first_seen_at: m.first_seen_at,
+            timestamp_source: m.timestamp_source,
+            platform,
+            account_id: accountId,
+            channel_type: channelType,
+            room_id: externalId,
+            room_name: maybeRedact(title),
+            ...(matchingStages.length > 0 ? { life_stages: matchingStages } : {}),
+            ...(effModel ? { model_name: effModel } : {}),
+            ...(convProjectName ? { project_name: convProjectName } : {}),
+            ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
+            ...(m.citations && m.citations.length > 0 ? { citations: m.citations } : {}),
+            speaker_role: speakerRole,
+            speaker_name: speakerName,
+            text: maybeRedact(m.content_md),
+            media: m.attachments.map((a) => a.relpath).filter(Boolean),
+          })
+        );
+      }
+    }
+
+    return { lines, excludedSensitiveCount };
+  }
+
+  /**
+   * B4: True streaming JSONL corpus exporter — fetches conversations in bounded batches (50/page)
+   * and writes directly to any Writable stream with backpressure so memory stays flat.
+   */
+  async streamCorpusJsonl(
+    writable: Writable,
+    options?: {
+      mode?: "self_only" | "all";
+      platform?: string;
+      account_id?: string;
+      start_date?: string;
+      end_date?: string;
+      life_stage_id?: number;
+      exclude_sensitive?: boolean;
+      redact_privacy?: boolean;
+    }
+  ): Promise<{ filename: string; recordCount: number; excludedSensitiveCount: number }> {
+    const mode = options?.mode === "self_only" ? "self_only" : "all";
+    const platformFilter = (options?.platform || "").trim();
+    const accountFilter = (options?.account_id || "").trim();
+    const excludeSensitive = Boolean(options?.exclude_sensitive);
+    const redactPrivacy = Boolean(options?.redact_privacy);
+
+    let startDate = options?.start_date && isValidDateString(options.start_date) ? options.start_date : undefined;
+    let endDate = options?.end_date && isValidDateString(options.end_date) ? options.end_date : undefined;
+
+    if (options?.life_stage_id) {
+      const stage = this.getLifeStage(options.life_stage_id);
+      if (stage) {
+        startDate = startDate && startDate > stage.start_date ? startDate : stage.start_date;
+        endDate = endDate && endDate < stage.end_date ? endDate : stage.end_date;
+      }
+    }
+
+    const clauses = ["is_deleted = 0"];
+    const params: Array<string | number> = [];
+    if (platformFilter) {
+      clauses.push("platform = ?");
+      params.push(platformFilter);
+    }
+    if (accountFilter) {
+      clauses.push("account_id = ?");
+      params.push(accountFilter);
+    }
+
+    const pageSize = 50;
+    const convPageStmt = this.db.prepare(
+      `SELECT * FROM conversations WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC, id ASC LIMIT ? OFFSET ?`
+    );
+    const getMsgsStmt = this.db.prepare(
+      "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC"
+    );
+
+    const thirdPartyNames = redactPrivacy ? this.getThirdPartyPrivacyNames() : [];
+    const personPlaceholders = new Map<string, string>();
+    const stages = this.listLifeStages();
+
+    let offset = 0;
+    let recordCount = 0;
+    let excludedSensitiveCount = 0;
+
+    while (true) {
+      const convBatch = convPageStmt.all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+      if (convBatch.length === 0) break;
+
+      for (const conv of convBatch) {
+        const msgs = (getMsgsStmt.all(Number(conv.id)) as Array<Record<string, unknown>>).map(
+          toStoredMessage
+        );
+        const built = this.buildCorpusRecordsForConversation(conv, msgs, {
+          mode,
+          start_date: startDate,
+          end_date: endDate,
+          exclude_sensitive: excludeSensitive,
+          redact_privacy: redactPrivacy,
+          thirdPartyNames,
+          personPlaceholders,
+          stages,
+        });
+        excludedSensitiveCount += built.excludedSensitiveCount;
+        for (const line of built.lines) {
+          recordCount += 1;
+          if (!writable.write(`${line}\n`, "utf8")) {
+            await once(writable, "drain");
+          }
+        }
+      }
+
+      if (convBatch.length < pageSize) break;
+      offset += convBatch.length;
+      // Yield to event loop between batches so /api/health stays responsive
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    return {
+      filename: mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl",
+      recordCount,
+      excludedSensitiveCount,
     };
   }
 
@@ -3009,12 +4479,28 @@ export class ArchiveStorage {
     mode?: "self_only" | "all";
     platform?: string;
     account_id?: string;
+    start_date?: string;
+    end_date?: string;
+    life_stage_id?: number;
     exclude_sensitive?: boolean;
+    redact_privacy?: boolean;
   }): { filename: string; content: string; recordCount: number; excludedSensitiveCount: number } {
     const mode = options?.mode === "self_only" ? "self_only" : "all";
     const platformFilter = (options?.platform || "").trim();
     const accountFilter = (options?.account_id || "").trim();
     const excludeSensitive = Boolean(options?.exclude_sensitive);
+    const redactPrivacy = Boolean(options?.redact_privacy);
+
+    let startDate = options?.start_date && isValidDateString(options.start_date) ? options.start_date : undefined;
+    let endDate = options?.end_date && isValidDateString(options.end_date) ? options.end_date : undefined;
+
+    if (options?.life_stage_id) {
+      const stage = this.getLifeStage(options.life_stage_id);
+      if (stage) {
+        startDate = startDate && startDate > stage.start_date ? startDate : stage.start_date;
+        endDate = endDate && endDate < stage.end_date ? endDate : stage.end_date;
+      }
+    }
 
     const clauses = ["is_deleted = 0"];
     const params: string[] = [];
@@ -3034,95 +4520,27 @@ export class ArchiveStorage {
       "SELECT * FROM messages WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC"
     );
 
+    const thirdPartyNames = redactPrivacy ? this.getThirdPartyPrivacyNames() : [];
+    const personPlaceholders = new Map<string, string>();
+    const stages = this.listLifeStages();
+
     const lines: string[] = [];
     let excludedSensitiveCount = 0;
 
     for (const conv of convs) {
-      const convId = Number(conv.id);
-      const platform = String(conv.platform);
-      const accountId = String(conv.account_id || "default");
-      const externalId = String(conv.external_id);
-      const title = String(conv.title);
-      const convCreated = String(conv.created_at);
-      const convModelName = String(conv.model_name || "");
-      const convProjectName = String(conv.project_name || "");
-      const channelType = inferChannelType(platform);
-
-      const msgs = (getMsgs.all(convId) as Array<Record<string, unknown>>).map(toStoredMessage);
-      let lastNonSelfText = "";
-
-      for (const m of msgs) {
-        const hasMsgSensitive = Boolean(m.sensitive_tags && m.sensitive_tags.length > 0);
-        if (excludeSensitive && hasMsgSensitive) {
-          excludedSensitiveCount += 1;
-          // Clear prompt_context if the excluded message was non-self so secrets don't bleed into the next self_only prompt_context
-          if (m.role !== "user") lastNonSelfText = "";
-          continue;
-        }
-
-        const speakerRole =
-          channelType === "activity"
-            ? "activity"
-            : m.role === "user"
-              ? "self"
-              : channelType === "social"
-                ? "other"
-                : "ai";
-        const speakerName =
-          m.speaker ||
-          (speakerRole === "self" ? "Me" : PLATFORM_LABELS[platform] || platform);
-        const uid = shortHash(
-          `${platform}|${accountId}|${externalId}|${m.seq}|${m.msg_hash}`,
-          24
-        );
-        const effModel = m.model_name || convModelName;
-
-        if (mode === "self_only") {
-          if (speakerRole === "self" && m.content_md.trim()) {
-            lines.push(
-              JSON.stringify({
-                uid,
-                ts: m.created_at || convCreated,
-                first_seen_at: m.first_seen_at,
-                timestamp_source: m.timestamp_source,
-                platform,
-                account_id: accountId,
-                channel_type: channelType,
-                room_name: title,
-                ...(effModel ? { model_name: effModel } : {}),
-                ...(convProjectName ? { project_name: convProjectName } : {}),
-                ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
-                prompt_context: lastNonSelfText,
-                self_text: m.content_md,
-              })
-            );
-          } else if (m.content_md.trim()) {
-            lastNonSelfText = m.content_md.slice(0, 1000);
-          }
-        } else {
-          lines.push(
-            JSON.stringify({
-              uid,
-              ts: m.created_at || convCreated,
-              first_seen_at: m.first_seen_at,
-              timestamp_source: m.timestamp_source,
-              platform,
-              account_id: accountId,
-              channel_type: channelType,
-              room_id: externalId,
-              room_name: title,
-              ...(effModel ? { model_name: effModel } : {}),
-              ...(convProjectName ? { project_name: convProjectName } : {}),
-              ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
-              ...(m.citations && m.citations.length > 0 ? { citations: m.citations } : {}),
-              speaker_role: speakerRole,
-              speaker_name: speakerName,
-              text: m.content_md,
-              media: m.attachments.map((a) => a.relpath).filter(Boolean),
-            })
-          );
-        }
-      }
+      const msgs = (getMsgs.all(Number(conv.id)) as Array<Record<string, unknown>>).map(toStoredMessage);
+      const built = this.buildCorpusRecordsForConversation(conv, msgs, {
+        mode,
+        start_date: startDate,
+        end_date: endDate,
+        exclude_sensitive: excludeSensitive,
+        redact_privacy: redactPrivacy,
+        thirdPartyNames,
+        personPlaceholders,
+        stages,
+      });
+      excludedSensitiveCount += built.excludedSensitiveCount;
+      lines.push(...built.lines);
     }
 
     return {

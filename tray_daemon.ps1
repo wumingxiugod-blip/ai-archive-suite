@@ -1,158 +1,203 @@
-# AI Archive Suite — Windows System Tray Companion (Zero-Dependency PowerShell + .NET WinForms)
-# Runs the local Node.js archive daemon hidden in the background with automatic crash recovery
-# and provides a Windows notification-area tray icon for 24/7 resident archiving.
-
-param(
-  [string]$ProjectDir = $PSScriptRoot
-)
+# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
+# Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
 
 $ErrorActionPreference = "SilentlyContinue"
-
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-# Single-instance guard
+$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LogDir = Join-Path $ProjectDir "logs"
+if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
+$LogFile = Join-Path $LogDir "daemon.log"
+
+$ConfigPath = Join-Path $ProjectDir "config.json"
+$Port = 18765
+$ApiToken = ""
+
+function Reload-LocalConfig {
+    if (Test-Path $ConfigPath) {
+        try {
+            $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+            if ($cfg.port) { $script:Port = [int]$cfg.port }
+            if ($cfg.api_token) { $script:ApiToken = [string]$cfg.api_token }
+        } catch {}
+    }
+}
+Reload-LocalConfig
+$BaseUrl = "http://127.0.0.1:$Port"
+
+# Prevent duplicate tray instances using a named mutex
+$mutexName = "Global\AIArchiveSuiteTrayDaemon_$Port"
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, "Local\AIArchiveSuiteTrayMutex", [ref]$createdNew)
+$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
 if (-not $createdNew) {
-  exit 0
+    exit 0
 }
 
-Set-Location $ProjectDir
+$script:ServerProc = $null
+$script:Stopping = $false
+$script:LastAlertFingerprint = ""
 
-# Read host/port/archive_dir from config.json if present
-$hostAddr = "127.0.0.1"
-$portNum = 18765
-$archiveDir = Join-Path $ProjectDir "AI_Archive"
-$cfgPath = Join-Path $ProjectDir "config.json"
-if (Test-Path $cfgPath) {
-  try {
-    $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($cfg.host) { $hostAddr = [string]$cfg.host }
-    if ($cfg.port) { $portNum = [int]$cfg.port }
-    if ($cfg.archive_dir) { $archiveDir = [string]$cfg.archive_dir }
-  } catch {}
+function Write-Log($msg) {
+    $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
+    Add-Content -Path $LogFile -Value "[$ts] $msg"
 }
 
-$dashboardUrl = "http://${hostAddr}:${portNum}"
-$logFile = Join-Path $ProjectDir "daemon.log"
-$script:daemonProc = $null
-$script:shuttingDown = $false
-
-function Start-ArchiveDaemon {
-  if ($script:daemonProc -and -not $script:daemonProc.HasExited) {
-    return
-  }
-  $npmCmd = (Get-Command npm.cmd -ErrorAction SilentlyContinue)
-  $filePath = if ($npmCmd) { $npmCmd.Source } else { "cmd.exe" }
-  $arguments = if ($npmCmd) { "start" } else { "/c npm start" }
-
-  $psi = New-Object System.Diagnostics.ProcessStartInfo
-  $psi.FileName = $filePath
-  $psi.Arguments = $arguments
-  $psi.WorkingDirectory = $ProjectDir
-  $psi.UseShellExecute = $false
-  $psi.CreateNoWindow = $true
-  $psi.RedirectStandardOutput = $true
-  $psi.RedirectStandardError = $true
-
-  try {
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $script:daemonProc = $proc
-    $proc.BeginOutputReadLine()
-    $proc.BeginErrorReadLine()
-  } catch {
-    [System.Windows.Forms.MessageBox]::Show(
-      "無法啟動 AI Archive Suite 後台，請確認已安裝 Node.js 22.13+ 與執行過 npm install。",
-      "AI Archive Suite",
-      [System.Windows.Forms.MessageBoxButtons]::OK,
-      [System.Windows.Forms.MessageBoxIcon]::Error
-    ) | Out-Null
-  }
+function Invoke-ArchiveApi($method, $endpoint) {
+    Reload-LocalConfig
+    $headers = @{}
+    if ($script:ApiToken) { $headers["X-Archive-Token"] = $script:ApiToken }
+    return Invoke-RestMethod -Uri "$BaseUrl$endpoint" -Method $method -Headers $headers -TimeoutSec 20
 }
 
-function Stop-ArchiveDaemon {
-  if ($script:daemonProc -and -not $script:daemonProc.HasExited) {
+function Start-ArchiveServer {
+    if ($script:ServerProc -and -not $script:ServerProc.HasExited) { return }
+    Write-Log "Starting AI Archive Suite Node.js server on $BaseUrl ..."
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "cmd.exe"
+    $psi.Arguments = "/c npm start >> `"$LogFile`" 2>&1"
+    $psi.WorkingDirectory = $ProjectDir
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+    $script:ServerProc = [System.Diagnostics.Process]::Start($psi)
+}
+
+function Stop-ArchiveServer {
+    $script:Stopping = $true
+    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+        try {
+            & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
+        } catch {}
+    }
+    Write-Log "AI Archive Suite server stopped by user."
+}
+
+function Check-MaintenanceAlerts {
     try {
-      # Terminate process tree cleanly on Windows
-      Start-Process -FilePath "taskkill.exe" -ArgumentList "/PID $($script:daemonProc.Id) /T /F" -WindowStyle Hidden -Wait
-    } catch {}
-  }
-  $script:daemonProc = $null
+        $status = Invoke-ArchiveApi "GET" "/api/maintenance/status"
+        if (-not $status -or -not $status.alerts) { return }
+        $important = @($status.alerts | Where-Object { $_.severity -eq "critical" -or $_.severity -eq "warning" })
+        if ($important.Count -eq 0) {
+            $script:LastAlertFingerprint = ""
+            return
+        }
+        $fp = ($important | ForEach-Object { $_.code + ":" + $_.title }) -join "|"
+        if ($fp -eq $script:LastAlertFingerprint) { return }
+        $script:LastAlertFingerprint = $fp
+        $hasCritical = ($important | Where-Object { $_.severity -eq "critical" }).Count -gt 0
+        $first = $important[0]
+        $extra = if ($important.Count -gt 1) { "（另有 $($important.Count - 1) 項提醒，請開儀表板查看）" } else { "" }
+        $iconType = if ($hasCritical) { [System.Windows.Forms.ToolTipIcon]::Error } else { [System.Windows.Forms.ToolTipIcon]::Warning }
+        $tray.ShowBalloonTip(7000, "AI Archive 維護警示：$($first.title)", "$($first.detail)$extra", $iconType)
+        Write-Log "Maintenance alert surfaced: $($first.code) - $($first.title)"
+    } catch {
+        # Server may still be starting up
+    }
 }
 
-# Build tray icon (use extension icon if available, otherwise draw a crisp blue badge icon)
-function Get-TrayIcon {
-  $pngPath = Join-Path $ProjectDir "chrome_extension\icons\icon48.png"
-  if (Test-Path $pngPath) {
-    try {
-      $bmp = New-Object System.Drawing.Bitmap($pngPath)
-      return [System.Drawing.Icon]::FromHandle($bmp.GetHicon())
-    } catch {}
-  }
-  return [System.Drawing.SystemIcons]::Application
-}
-
-$notifyIcon = New-Object System.Windows.Forms.NotifyIcon
-$notifyIcon.Icon = Get-TrayIcon
-$notifyIcon.Text = "AI Archive Suite ($dashboardUrl)"
-$notifyIcon.Visible = $true
+# Build NotifyIcon
+$tray = New-Object System.Windows.Forms.NotifyIcon
+$tray.Icon = [System.Drawing.SystemIcons]::Application
+$tray.Text = "AI Archive Suite v3.0 終身封存背景運行中 ($BaseUrl)"
+$tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
 
-$itemOpen = New-Object System.Windows.Forms.ToolStripMenuItem("開啟儀表板 ($dashboardUrl)")
-$itemOpen.Add_Click({ Start-Process $dashboardUrl })
+$itemOpen = $menu.Items.Add("開啟本機封存儀表板")
+$itemOpen.Add_Click({ Start-Process $BaseUrl })
 
-$itemFolder = New-Object System.Windows.Forms.ToolStripMenuItem("開啟封存資料夾 (AI_Archive)")
-$itemFolder.Add_Click({
-  if (-not (Test-Path $archiveDir)) { New-Item -ItemType Directory -Path $archiveDir -Force | Out-Null }
-  Start-Process explorer.exe $archiveDir
-})
-
-$itemRestart = New-Object System.Windows.Forms.ToolStripMenuItem("重啟本機後台服務")
-$itemRestart.Add_Click({
-  Stop-ArchiveDaemon
-  Start-Sleep -Milliseconds 400
-  Start-ArchiveDaemon
-  $notifyIcon.ShowBalloonTip(2000, "AI Archive Suite", "本機後台服務已重新啟動。", [System.Windows.Forms.ToolTipIcon]::Info)
-})
-
-$itemExit = New-Object System.Windows.Forms.ToolStripMenuItem("停止後台並離開")
-$itemExit.Add_Click({
-  $script:shuttingDown = $true
-  Stop-ArchiveDaemon
-  $notifyIcon.Visible = $false
-  $notifyIcon.Dispose()
-  [System.Windows.Forms.Application]::Exit()
-})
-
-$menu.Items.Add($itemOpen) | Out-Null
-$menu.Items.Add($itemFolder) | Out-Null
-$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
-$menu.Items.Add($itemRestart) | Out-Null
-$menu.Items.Add($itemExit) | Out-Null
-
-$notifyIcon.ContextMenuStrip = $menu
-$notifyIcon.Add_DoubleClick({ Start-Process $dashboardUrl })
-
-# Watchdog timer: restart Node daemon if it unexpectedly exits
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 10000
-$timer.Add_Tick({
-  if (-not $script:shuttingDown) {
-    if (-not $script:daemonProc -or $script:daemonProc.HasExited) {
-      Start-ArchiveDaemon
+$itemBackup = $menu.Items.Add("立即執行異地備份")
+$itemBackup.Add_Click({
+    try {
+        $res = Invoke-ArchiveApi "POST" "/api/backup/run"
+        if ($res.ok) {
+            $tray.ShowBalloonTip(4000, "AI Archive 異地備份完成", "已成功同步所有異地備份目標與 SHA-256 清單。", [System.Windows.Forms.ToolTipIcon]::Info)
+        } else {
+            $tray.ShowBalloonTip(6000, "AI Archive 異地備份失敗", "部分或全部備份目標失敗，請開啟儀表板「封存維護中心」檢視。", [System.Windows.Forms.ToolTipIcon]::Error)
+        }
+    } catch {
+        $tray.ShowBalloonTip(5000, "AI Archive 異地備份失敗", "$($_.Exception.Message)", [System.Windows.Forms.ToolTipIcon]::Error)
     }
-  }
+})
+
+$itemVerify = $menu.Items.Add("立即校驗所有副本與重建驗證")
+$itemVerify.Add_Click({
+    try {
+        $rep = Invoke-ArchiveApi "POST" "/api/backup/verify"
+        $reb = Invoke-ArchiveApi "POST" "/api/maintenance/rebuild-verify"
+        if ($rep.ok -and $reb.ok) {
+            $tray.ShowBalloonTip(4500, "AI Archive 校驗全部通過", "異地副本 SHA-256 與資料庫重建驗證均正常。", [System.Windows.Forms.ToolTipIcon]::Info)
+        } else {
+            $tray.ShowBalloonTip(7000, "AI Archive 校驗發現異常", "請立即開啟儀表板「封存維護中心」檢視詳細異常清單！", [System.Windows.Forms.ToolTipIcon]::Error)
+        }
+    } catch {
+        $tray.ShowBalloonTip(5000, "AI Archive 校驗執行錯誤", "$($_.Exception.Message)", [System.Windows.Forms.ToolTipIcon]::Error)
+    }
+})
+
+$itemLog = $menu.Items.Add("開啟執行日誌 (daemon.log)")
+$itemLog.Add_Click({ if (Test-Path $LogFile) { Start-Process notepad.exe $LogFile } })
+
+$itemRestart = $menu.Items.Add("重新啟動背景服務")
+$itemRestart.Add_Click({
+    Write-Log "Manual restart requested."
+    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+        & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
+    }
+    Start-Sleep -Milliseconds 600
+    Start-ArchiveServer
+    $tray.ShowBalloonTip(2500, "AI Archive Suite", "背景封存服務已重新啟動。", [System.Windows.Forms.ToolTipIcon]::Info)
+})
+
+$menu.Items.Add("-") | Out-Null
+
+$itemExit = $menu.Items.Add("結束並停止封存服務")
+$itemExit.Add_Click({
+    Stop-ArchiveServer
+    $tray.Visible = $false
+    $tray.Dispose()
+    [System.Windows.Forms.Application]::Exit()
+})
+
+$tray.ContextMenuStrip = $menu
+$tray.Add_DoubleClick({ Start-Process $BaseUrl })
+
+# Start server immediately
+Start-ArchiveServer
+$tray.ShowBalloonTip(3000, "AI Archive Suite v3.0 已於背景啟動", "24/7 終身封存與自動維護排程運行中，雙擊系統匣圖示開啟儀表板。", [System.Windows.Forms.ToolTipIcon]::Info)
+
+# Health watchdog timer (auto-restart if Node crashes)
+$timer = New-Object System.Windows.Forms.Timer
+$timer.Interval = 15000
+$timer.Add_Tick({
+    if (-not $script:Stopping) {
+        if (-not $script:ServerProc -or $script:ServerProc.HasExited) {
+            Write-Log "Server process exited unexpectedly. Auto-restarting..."
+            Start-ArchiveServer
+        }
+    }
 })
 $timer.Start()
 
-Start-ArchiveDaemon
-$notifyIcon.ShowBalloonTip(2500, "AI Archive Suite 運行中", "24 小時背景封存已啟動：$dashboardUrl", [System.Windows.Forms.ToolTipIcon]::Info)
+# Maintenance & alert polling timer (every 10 minutes + initial check after 25s)
+$alertInitTimer = New-Object System.Windows.Forms.Timer
+$alertInitTimer.Interval = 25000
+$alertInitTimer.Add_Tick({
+    $alertInitTimer.Stop()
+    Check-MaintenanceAlerts
+})
+$alertInitTimer.Start()
+
+$alertTimer = New-Object System.Windows.Forms.Timer
+$alertTimer.Interval = 600000
+$alertTimer.Add_Tick({
+    if (-not $script:Stopping) {
+        Check-MaintenanceAlerts
+    }
+})
+$alertTimer.Start()
 
 [System.Windows.Forms.Application]::Run()
-
-$timer.Stop()
-Stop-ArchiveDaemon
 $mutex.ReleaseMutex()
 $mutex.Dispose()

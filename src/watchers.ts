@@ -2,482 +2,613 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { AppConfig } from "./config.ts";
-import { ArchiveStorage, guessMimeFromFilename } from "./storage.ts";
-import type { AttachmentInput, MessageInput } from "./storage.ts";
+import AdmZip from "adm-zip";
+import { ArchiveStorage, shortHash } from "./storage.ts";
+import type { MessageInput } from "./storage.ts";
 
-export interface WatcherScanResult {
-  status: string;
-  path?: string;
-  scanned_files?: number;
-  created?: number;
-  updated?: number;
-  unchanged?: number;
-  error?: string;
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
 }
 
-function safeCopyAndReadSqliteKv(dbPath: string): Record<string, string> {
-  if (!fs.existsSync(dbPath)) return {};
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-vscdb-"));
-  const dstDb = path.join(tmpDir, "state.vscdb");
-  const result: Record<string, string> = {};
-  let conn: DatabaseSync | null = null;
-  try {
-    fs.copyFileSync(dbPath, dstDb);
-    for (const suffix of ["-wal", "-shm"]) {
-      const side = `${dbPath}${suffix}`;
-      if (fs.existsSync(side)) {
+/**
+ * C4: Zero-dependency .docx plain-text extractor using AdmZip + word/document.xml parsing.
+ */
+export function extractDocxText(filePath: string): string {
+  const zip = new AdmZip(filePath);
+  const docEntry = zip.getEntry("word/document.xml");
+  if (!docEntry) return "";
+  const xml = docEntry.getData().toString("utf8");
+
+  const paragraphs: string[] = [];
+  const pMatches = xml.matchAll(/<w:p\b[^>]*>([\s\S]*?)<\/w:p>/g);
+  for (const m of pMatches) {
+    const inner = m[1]
+      .replace(/<w:tab\b[^>]*\/>/g, "\t")
+      .replace(/<w:(?:br|cr)\b[^>]*\/>/g, "\n");
+    const runs: string[] = [];
+    for (const tMatch of inner.matchAll(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g)) {
+      runs.push(decodeXmlEntities(tMatch[1]));
+    }
+    const line = runs.join("").trimEnd();
+    if (line.trim()) paragraphs.push(line);
+  }
+  return paragraphs.join("\n\n").trim();
+}
+
+const NOTES_IGNORED_DIRS = new Set([".git", "node_modules", ".obsidian", ".trash", "__pycache__"]);
+const NOTES_EXTENSIONS = new Set([".md", ".txt", ".docx"]);
+const MAX_NOTE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per note file
+
+/**
+ * C4: Scans configured personal writing/notes directories for .md, .txt, and .docx files,
+ * archiving them as the `notes` platform with stable `platform_msg_id` so every revision
+ * automatically preserves full `previous_versions` history.
+ */
+export async function scanNotesDirectories(
+  storage: ArchiveStorage,
+  dirs: string[]
+): Promise<number> {
+  let count = 0;
+  const resolvedArchive = path.resolve(storage.archive_dir);
+
+  for (const rawDir of dirs || []) {
+    const dir = String(rawDir || "").trim();
+    if (!dir || dir.includes("\0")) continue;
+    const rootDir = path.resolve(dir);
+    if (!fs.existsSync(rootDir)) continue;
+    // Never watch inside AI_Archive itself to avoid circular self-archiving
+    const relToArchive = path.relative(resolvedArchive, rootDir);
+    if (relToArchive === "" || (!relToArchive.startsWith("..") && !path.isAbsolute(relToArchive))) {
+      continue;
+    }
+
+    const walk = async (curDir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(curDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.name.startsWith("~$")) continue;
+        const fullPath = path.join(curDir, entry.name);
+        if (entry.isDirectory()) {
+          if (!NOTES_IGNORED_DIRS.has(entry.name)) {
+            await walk(fullPath);
+          }
+          continue;
+        }
+        if (!entry.isFile()) continue;
+
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!NOTES_EXTENSIONS.has(ext)) continue;
+
         try {
-          fs.copyFileSync(side, `${dstDb}${suffix}`);
+          const stat = fs.statSync(fullPath);
+          if (stat.size === 0 || stat.size > MAX_NOTE_FILE_BYTES) continue;
+
+          let content = "";
+          if (ext === ".docx") {
+            content = extractDocxText(fullPath);
+          } else {
+            content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "").trim();
+          }
+          if (!content) continue;
+
+          const relFromRoot = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+          const stableKey = `${path.basename(rootDir)}/${relFromRoot}`;
+          const extId = `note_${shortHash(stableKey, 16)}`;
+          const msgId = `note_body_${shortHash(stableKey, 12)}`;
+          const title = relFromRoot.replace(/\.(md|txt|docx)$/i, "");
+          const createdIso = (stat.birthtimeMs > 0 ? stat.birthtime : stat.mtime)
+            .toISOString()
+            .replace(/\.\d{3}Z$/, "Z");
+          const updatedIso = stat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z");
+
+          const res = await storage.upsertConversation({
+            platform: "notes",
+            account_id: path.basename(rootDir) || "default",
+            external_id: extId,
+            title,
+            messages: [
+              {
+                role: "user",
+                speaker: "Me",
+                content,
+                created_at: updatedIso,
+                timestamp_source: "source",
+                platform_msg_id: msgId,
+              },
+            ],
+            source_type: "notes_watcher",
+            created_at: createdIso,
+            updated_at: updatedIso,
+          });
+          if (res.status === "created" || res.status === "updated") {
+            count += 1;
+          }
         } catch {
-          // ignore locked sidecar
+          // Skip unreadable or temporarily locked note file
         }
       }
-    }
-    conn = new DatabaseSync(dstDb, { readOnly: true });
-    for (const tbl of ["ItemTable", "cursorDiskKV"]) {
+    };
+
+    await walk(rootDir);
+  }
+
+  return count;
+}
+
+function appDataRoots(): string[] {
+  const home = os.homedir();
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    if (process.env.APPDATA) candidates.push(process.env.APPDATA);
+    if (process.env.LOCALAPPDATA) candidates.push(process.env.LOCALAPPDATA);
+  } else if (process.platform === "darwin") {
+    candidates.push(path.join(home, "Library", "Application Support"));
+  } else {
+    candidates.push(path.join(home, ".config"));
+    candidates.push(path.join(home, ".local", "share"));
+  }
+  return candidates.filter((p) => fs.existsSync(p));
+}
+
+export interface WatcherScanResult {
+  status: "ok" | "path_not_found" | "skipped";
+  created: number;
+  updated: number;
+  unchanged: number;
+  scanned_files: number;
+}
+
+function emptyResult(status: WatcherScanResult["status"] = "ok"): WatcherScanResult {
+  return { status, created: 0, updated: 0, unchanged: 0, scanned_files: 0 };
+}
+
+function tallyUpsert(target: WatcherScanResult, status: string): void {
+  if (status === "created") target.created += 1;
+  else if (status === "updated") target.updated += 1;
+  else target.unchanged += 1;
+}
+
+function listWorkspaceStorageDbs(appName: string, customBase?: string): { foundRoot: boolean; dbs: string[] } {
+  const dbs: string[] = [];
+  let foundRoot = false;
+  const bases = customBase
+    ? [customBase]
+    : appDataRoots().map((r) => path.join(r, appName, "User"));
+
+  for (const base of bases) {
+    if (!fs.existsSync(base)) continue;
+    foundRoot = true;
+    const wsCandidates = [
+      path.join(base, "workspaceStorage"),
+      path.join(base, "User", "workspaceStorage"),
+      base,
+    ];
+    const seen = new Set<string>();
+    for (const wsRoot of wsCandidates) {
+      if (!fs.existsSync(wsRoot)) continue;
       try {
-        const rows = conn.prepare(`SELECT key, value FROM ${tbl}`).all() as Array<
-          Record<string, unknown>
-        >;
-        for (const r of rows) {
-          if (r.value !== null && r.value !== undefined) {
-            result[`${tbl}::${String(r.key)}`] = String(r.value);
+        for (const entry of fs.readdirSync(wsRoot, { withFileTypes: true })) {
+          if (!entry.isDirectory()) continue;
+          const dbPath = path.join(wsRoot, entry.name, "state.vscdb");
+          if (fs.existsSync(dbPath) && !seen.has(dbPath)) {
+            seen.add(dbPath);
+            dbs.push(dbPath);
           }
         }
       } catch {
-        // table may not exist in this DB
+        // Ignore permission issues
       }
     }
-  } catch {
-    return {};
-  } finally {
-    if (conn) {
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-    }
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {
-      // ignore
+    const globalDb = path.join(base, "globalStorage", "state.vscdb");
+    if (fs.existsSync(globalDb) && !seen.has(globalDb)) {
+      dbs.push(globalDb);
     }
   }
-  return result;
+  return { foundRoot, dbs };
 }
 
-function walkFiles(dir: string, predicate: (fp: string) => boolean, maxDepth = 5): string[] {
-  const out: string[] = [];
-  if (!fs.existsSync(dir)) return out;
-
-  const visit = (cur: string, depth: number) => {
-    if (depth > maxDepth) return;
-    let entries: fs.Dirent[];
+function readStateDbValues(dbPath: string, keyLike: string): Array<[string, string]> {
+  const tmpCopy = path.join(
+    os.tmpdir(),
+    `ai_arch_${shortHash(dbPath, 8)}_${Date.now()}.vscdb`
+  );
+  try {
+    fs.copyFileSync(dbPath, tmpCopy);
+    const db = new DatabaseSync(tmpCopy, { open: true });
     try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
-    } catch {
-      return;
+      const rows = db
+        .prepare("SELECT key, value FROM ItemTable WHERE key LIKE ?")
+        .all(keyLike) as Array<Record<string, unknown>>;
+      return rows.map((r) => [String(r.key ?? ""), String(r.value ?? "")]);
+    } finally {
+      db.close();
     }
-    for (const ent of entries) {
-      const full = path.join(cur, ent.name);
-      if (ent.isDirectory()) {
-        visit(full, depth + 1);
-      } else if (ent.isFile() && predicate(full)) {
-        out.push(full);
+  } catch {
+    return [];
+  } finally {
+    try {
+      if (fs.existsSync(tmpCopy)) fs.unlinkSync(tmpCopy);
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+}
+
+export async function scanCursor(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+  const { foundRoot, dbs } = listWorkspaceStorageDbs("Cursor", customPath || undefined);
+  if (!foundRoot) return emptyResult("path_not_found");
+  const out = emptyResult("ok");
+  for (const dbPath of dbs) {
+    out.scanned_files += 1;
+    const pairs = [
+      ...readStateDbValues(dbPath, "%aichat%"),
+      ...readStateDbValues(dbPath, "%composer%"),
+    ];
+    for (const [, rawVal] of pairs) {
+      let data: unknown;
+      try {
+        data = JSON.parse(rawVal);
+      } catch {
+        continue;
+      }
+      if (!data || typeof data !== "object") continue;
+      const obj = data as Record<string, unknown>;
+      const tabs = (obj.tabs || obj.allComposers || []) as unknown[];
+      if (!Array.isArray(tabs)) continue;
+
+      for (const rawTab of tabs) {
+        if (!rawTab || typeof rawTab !== "object") continue;
+        const tab = rawTab as Record<string, unknown>;
+        const tabId = String(tab.tabId || tab.composerId || "");
+        const title = String(tab.chatTitle || tab.name || "Cursor Chat").trim() || "Cursor Chat";
+        const bubbles = (tab.bubbles || tab.conversation || []) as unknown[];
+        if (!Array.isArray(bubbles)) continue;
+
+        const messages: MessageInput[] = [];
+        for (const rawB of bubbles) {
+          if (!rawB || typeof rawB !== "object") continue;
+          const b = rawB as Record<string, unknown>;
+          const rawType = String(b.type || b.role || "").toLowerCase();
+          const role =
+            rawType === "user" || rawType === "human" || b.type === 1 ? "user" : "assistant";
+          const text = String(b.text || b.rawText || b.content || "").trim();
+          if (text) messages.push({ role, content: text });
+        }
+
+        if (messages.length > 0) {
+          const res = await storage.upsertConversation({
+            platform: "cursor",
+            external_id: tabId || shortHash(`${dbPath}:${title}`, 12),
+            title,
+            messages,
+            source_type: "desktop",
+          });
+          tallyUpsert(out, res.status);
+        }
       }
     }
-  };
-
-  visit(dir, 0);
+  }
   return out;
 }
 
-function tsToIsoSafe(val: unknown): string {
-  if (typeof val === "number" && Number.isFinite(val) && val > 0) {
-    const ms = val > 1e12 ? val : val * 1000;
-    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
-  }
-  if (typeof val === "string" && val.trim()) return val.trim();
-  return "";
-}
+export async function scanAntigravity(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+  const home = os.homedir();
+  const candidates = customPath
+    ? [customPath]
+    : [
+        path.join(home, ".gemini", "antigravity"),
+        ...appDataRoots().map((r) => path.join(r, "Antigravity")),
+      ];
+  const existing = candidates.filter((p) => fs.existsSync(p));
+  if (existing.length === 0) return emptyResult("path_not_found");
 
-async function scanCursor(rootPath: string, storage: ArchiveStorage): Promise<WatcherScanResult> {
-  if (!rootPath || !fs.existsSync(rootPath)) {
-    return { status: "path_not_found", path: rootPath };
-  }
-  const dbFiles = walkFiles(rootPath, (fp) => path.basename(fp) === "state.vscdb", 4);
-  let created = 0;
-  let updated = 0;
-  let unchanged = 0;
-
-  for (const dbFile of dbFiles) {
-    const kv = safeCopyAndReadSqliteKv(dbFile);
-    const parentName = path.basename(path.dirname(dbFile));
-    for (const [k, rawVal] of Object.entries(kv)) {
-      if (
-        !k.includes("aiService.prompts") &&
-        !k.includes("aiService.generations") &&
-        !k.includes("composerData") &&
-        !k.includes("workbench.panel.aichat")
-      ) {
+  const out = emptyResult("ok");
+  const walkJson = async (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walkJson(full);
         continue;
       }
-      let parsed: unknown;
+      if (!entry.name.endsWith(".json")) continue;
+      out.scanned_files += 1;
       try {
-        parsed = JSON.parse(rawVal);
-      } catch {
-        continue;
-      }
+        const stat = fs.statSync(full);
+        if (stat.size > 15 * 1024 * 1024) continue;
+        const data = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
+        if (!data || typeof data !== "object" || Array.isArray(data)) continue;
+        const rawMsgs = data.messages || data.turns || data.history;
+        if (!Array.isArray(rawMsgs) || rawMsgs.length === 0) continue;
 
-      const tabs: Array<Record<string, unknown>> = [];
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        const obj = parsed as Record<string, unknown>;
-        if (Array.isArray(obj.tabs)) {
-          tabs.push(
-            ...obj.tabs.filter((t): t is Record<string, unknown> => Boolean(t && typeof t === "object"))
-          );
-        } else if (Array.isArray(obj.conversation) || Array.isArray(obj.bubbles)) {
-          tabs.push(obj);
-        }
-      }
-
-      for (const tab of tabs) {
-        const rawBubbles = (tab.bubbles || tab.conversation || []) as unknown[];
         const messages: MessageInput[] = [];
-        for (const b of rawBubbles) {
-          if (!b || typeof b !== "object") continue;
-          const bObj = b as Record<string, unknown>;
-          const bType = String(bObj.type || "").toLowerCase();
-          const role = bType === "user" || bObj.type === 1 ? "user" : "assistant";
-          const text = String(bObj.text || bObj.rawText || bObj.content || "").trim();
-          if (!text) continue;
-          messages.push({
-            role,
-            content: text,
-            created_at: tsToIsoSafe(bObj.timestamp || bObj.createdAt),
-          });
+        for (const rawM of rawMsgs) {
+          if (!rawM || typeof rawM !== "object") continue;
+          const m = rawM as Record<string, unknown>;
+          const roleRaw = String(m.role || m.author || "assistant").toLowerCase();
+          const role = roleRaw.includes("user") || roleRaw.includes("human") ? "user" : "assistant";
+          const text = String(m.content || m.text || "").trim();
+          if (text) messages.push({ role, content: text });
         }
-        if (messages.length === 0) continue;
-        const extId = String(tab.tabId || tab.composerId || `${parentName}_${k}`);
-        const title = String(tab.chatTitle || tab.name || messages[0].content?.slice(0, 50) || "Cursor Chat");
-        const res = await storage.upsertConversation({
-          platform: "cursor",
-          external_id: extId,
-          title,
-          messages,
-          source_type: "desktop",
-        });
-        if (res.status === "created") created += 1;
-        else if (res.status === "updated") updated += 1;
-        else if (res.status === "unchanged") unchanged += 1;
+
+        if (messages.length > 0) {
+          const res = await storage.upsertConversation({
+            platform: "antigravity",
+            external_id: String(data.id || path.parse(full).name),
+            title: String(data.title || path.parse(full).name),
+            messages,
+            source_type: "desktop",
+          });
+          tallyUpsert(out, res.status);
+        }
+      } catch {
+        // Ignore malformed files
       }
     }
-  }
-
-  return {
-    status: "ok",
-    path: rootPath,
-    scanned_files: dbFiles.length,
-    created,
-    updated,
-    unchanged,
   };
+
+  for (const base of existing) {
+    await walkJson(base);
+  }
+  return out;
 }
 
-async function scanCodex(rootPath: string, storage: ArchiveStorage): Promise<WatcherScanResult> {
-  if (!rootPath || !fs.existsSync(rootPath)) {
-    return { status: "path_not_found", path: rootPath };
-  }
-  const sessionsDir = fs.existsSync(path.join(rootPath, "sessions"))
-    ? path.join(rootPath, "sessions")
-    : rootPath;
-  const jsonlFiles = walkFiles(sessionsDir, (fp) => fp.endsWith(".jsonl"), 5);
-  let created = 0;
-  let updated = 0;
-  let unchanged = 0;
+export async function scanCodex(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+  const candidates = customPath
+    ? [path.join(customPath, "sessions"), customPath]
+    : [path.join(os.homedir(), ".codex", "sessions")];
+  const sessionsDir = candidates.find((p) => fs.existsSync(p));
+  if (!sessionsDir) return emptyResult("path_not_found");
 
-  for (const fp of jsonlFiles) {
-    let raw: string;
+  const out = emptyResult("ok");
+  const walkJsonl = async (dir: string) => {
+    let entries: fs.Dirent[];
     try {
-      raw = fs.readFileSync(fp, "utf8");
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walkJsonl(full);
+        continue;
+      }
+      if (!entry.name.endsWith(".jsonl")) continue;
+      out.scanned_files += 1;
+      try {
+        const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
+        const messages: MessageInput[] = [];
+        let firstPrompt = "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          let obj: Record<string, unknown>;
+          try {
+            obj = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          const payload =
+            obj.payload && typeof obj.payload === "object"
+              ? (obj.payload as Record<string, unknown>)
+              : obj;
+          const rawRole = String(payload.role || obj.role || "").toLowerCase();
+          if (rawRole !== "user" && rawRole !== "assistant") continue;
+
+          const content = payload.content ?? obj.content ?? "";
+          let text = "";
+          if (Array.isArray(content)) {
+            text = content
+              .map((c) => {
+                if (typeof c === "string") return c;
+                if (c && typeof c === "object") {
+                  const co = c as Record<string, unknown>;
+                  return String(co.text || co.input_text || co.output_text || "");
+                }
+                return "";
+              })
+              .filter(Boolean)
+              .join("\n")
+              .trim();
+          } else {
+            text = String(content).trim();
+          }
+
+          if (text) {
+            if (rawRole === "user" && !firstPrompt) {
+              firstPrompt = text.split(/\r?\n/)[0].slice(0, 60);
+            }
+            messages.push({
+              role: rawRole,
+              content: text,
+              created_at: String(obj.timestamp || ""),
+            });
+          }
+        }
+
+        if (messages.length > 0) {
+          const stem = path.parse(full).name;
+          const res = await storage.upsertConversation({
+            platform: "codex",
+            external_id: stem,
+            title: firstPrompt || `Codex ${stem}`,
+            messages,
+            source_type: "desktop",
+          });
+          tallyUpsert(out, res.status);
+        }
+      } catch {
+        // Ignore unreadable files
+      }
+    }
+  };
+
+  await walkJsonl(sessionsDir);
+  return out;
+}
+
+export async function scanVsCodeCopilot(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+  const roots = customPath
+    ? [
+        path.join(customPath, "workspaceStorage"),
+        path.join(customPath, "User", "workspaceStorage"),
+        customPath,
+      ]
+    : appDataRoots().map((r) => path.join(r, "Code", "User", "workspaceStorage"));
+
+  const existingRoots = roots.filter((p) => fs.existsSync(p));
+  if (existingRoots.length === 0) return emptyResult("path_not_found");
+
+  const out = emptyResult("ok");
+  const seenFiles = new Set<string>();
+  for (const wsRoot of existingRoots) {
+    let dirs: fs.Dirent[];
+    try {
+      dirs = fs.readdirSync(wsRoot, { withFileTypes: true });
     } catch {
       continue;
     }
-    const messages: MessageInput[] = [];
-    let firstTs = "";
-    let lastTs = "";
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      let obj: Record<string, unknown>;
+
+    for (const d of dirs) {
+      if (!d.isDirectory()) continue;
+      const sessionsDir = path.join(wsRoot, d.name, "chatSessions");
+      if (!fs.existsSync(sessionsDir)) continue;
+
+      let files: fs.Dirent[];
       try {
-        obj = JSON.parse(line) as Record<string, unknown>;
+        files = fs.readdirSync(sessionsDir, { withFileTypes: true });
       } catch {
         continue;
       }
-      const payload =
-        obj.payload && typeof obj.payload === "object"
-          ? (obj.payload as Record<string, unknown>)
-          : obj;
-      const roleRaw = String(payload.role || obj.role || "").toLowerCase();
-      if (!["user", "assistant"].includes(roleRaw)) continue;
 
-      let text = "";
-      if (typeof payload.content === "string") {
-        text = payload.content.trim();
-      } else if (Array.isArray(payload.content)) {
-        text = payload.content
-          .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
-          .map((c) => String(c.text || c.input_text || c.output_text || ""))
-          .filter(Boolean)
-          .join("\n\n")
-          .trim();
-      }
-      if (!text) continue;
-      const ts = tsToIsoSafe(obj.timestamp || payload.timestamp);
-      if (ts && !firstTs) firstTs = ts;
-      if (ts) lastTs = ts;
-      messages.push({ role: roleRaw, content: text, created_at: ts });
-    }
-    if (messages.length === 0) continue;
+      for (const f of files) {
+        if (!f.isFile() || !f.name.endsWith(".json")) continue;
+        const full = path.join(sessionsDir, f.name);
+        if (seenFiles.has(full)) continue;
+        seenFiles.add(full);
+        out.scanned_files += 1;
+        try {
+          const data = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
+          const requests = Array.isArray(data.requests) ? data.requests : [];
+          if (requests.length === 0) continue;
 
-    const extId = path.basename(fp, ".jsonl");
-    const firstUser = messages.find((m) => m.role === "user");
-    const title = (firstUser?.content || extId).split(/\r?\n/)[0].slice(0, 60);
-    const res = await storage.upsertConversation({
-      platform: "codex",
-      external_id: extId,
-      title,
-      messages,
-      source_type: "desktop",
-      created_at: firstTs,
-      updated_at: lastTs || firstTs,
-    });
-    if (res.status === "created") created += 1;
-    else if (res.status === "updated") updated += 1;
-    else if (res.status === "unchanged") unchanged += 1;
-  }
+          const messages: MessageInput[] = [];
+          let title = String(data.customTitle || "").trim();
+          for (const rawReq of requests) {
+            if (!rawReq || typeof rawReq !== "object") continue;
+            const req = rawReq as Record<string, unknown>;
+            const msgObj = (req.message as Record<string, unknown>) || {};
+            const userText = String(msgObj.text || "").trim();
+            if (userText) {
+              if (!title) title = userText.split(/\r?\n/)[0].slice(0, 60);
+              messages.push({ role: "user", content: userText });
+            }
 
-  return {
-    status: "ok",
-    path: rootPath,
-    scanned_files: jsonlFiles.length,
-    created,
-    updated,
-    unchanged,
-  };
-}
+            const respParts = Array.isArray(req.response) ? req.response : [];
+            const botChunks: string[] = [];
+            for (const part of respParts) {
+              if (part && typeof part === "object") {
+                const p = part as Record<string, unknown>;
+                if (typeof p.value === "string" && p.value.trim()) {
+                  botChunks.push(p.value.trim());
+                }
+              }
+            }
+            if (botChunks.length > 0) {
+              messages.push({ role: "assistant", content: botChunks.join("\n\n") });
+            }
+          }
 
-async function scanAntigravity(
-  rootPath: string,
-  storage: ArchiveStorage
-): Promise<WatcherScanResult> {
-  if (!rootPath || !fs.existsSync(rootPath)) {
-    return { status: "path_not_found", path: rootPath };
-  }
-  const brainDir = fs.existsSync(path.join(rootPath, "brain"))
-    ? path.join(rootPath, "brain")
-    : rootPath;
-  let dirs: fs.Dirent[];
-  try {
-    dirs = fs.readdirSync(brainDir, { withFileTypes: true }).filter((d) => d.isDirectory());
-  } catch {
-    return { status: "path_not_found", path: brainDir };
-  }
-
-  let created = 0;
-  let updated = 0;
-  let unchanged = 0;
-
-  for (const dirEnt of dirs) {
-    const sessDir = path.join(brainDir, dirEnt.name);
-    const mdFiles = walkFiles(sessDir, (fp) => fp.endsWith(".md"), 2);
-    const imgFiles = walkFiles(
-      sessDir,
-      (fp) => /\.(png|jpe?g|webp|gif)$/i.test(fp),
-      2
-    );
-    if (mdFiles.length === 0 && imgFiles.length === 0) continue;
-
-    const messages: MessageInput[] = [];
-    for (const mf of mdFiles) {
-      try {
-        const content = fs.readFileSync(mf, "utf8").trim();
-        if (!content) continue;
-        const stat = fs.statSync(mf);
-        messages.push({
-          role: "assistant",
-          speaker: path.basename(mf),
-          content,
-          created_at: stat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z"),
-        });
-      } catch {
-        continue;
+          if (messages.length > 0) {
+            const stem = path.parse(full).name;
+            const res = await storage.upsertConversation({
+              platform: "copilot",
+              external_id: String(data.sessionId || stem),
+              title: title || `VS Code Copilot ${stem.slice(0, 8)}`,
+              messages,
+              source_type: "desktop",
+            });
+            tallyUpsert(out, res.status);
+          }
+        } catch {
+          // Ignore unreadable session files
+        }
       }
     }
-    if (imgFiles.length > 0) {
-      const atts: AttachmentInput[] = imgFiles.map((imgPath) => ({
-        local_path: imgPath,
-        mime: guessMimeFromFilename(imgPath),
-        filename: path.basename(imgPath),
-        alt: path.basename(imgPath),
-      }));
-      if (messages.length > 0) {
-        messages[messages.length - 1].attachments = atts;
-      } else {
-        messages.push({ role: "assistant", content: "Antigravity Media", attachments: atts });
-      }
-    }
-    if (messages.length === 0) continue;
-
-    const res = await storage.upsertConversation({
-      platform: "antigravity",
-      external_id: dirEnt.name,
-      title: `Antigravity Session ${dirEnt.name.slice(0, 12)}`,
-      messages,
-      source_type: "desktop",
-    });
-    if (res.status === "created") created += 1;
-    else if (res.status === "updated") updated += 1;
-    else if (res.status === "unchanged") unchanged += 1;
   }
-
-  return {
-    status: "ok",
-    path: brainDir,
-    scanned_files: dirs.length,
-    created,
-    updated,
-    unchanged,
-  };
-}
-
-async function scanCopilotDesktop(
-  rootPath: string,
-  storage: ArchiveStorage
-): Promise<WatcherScanResult> {
-  if (!rootPath || !fs.existsSync(rootPath)) {
-    return { status: "path_not_found", path: rootPath };
-  }
-  const wsDir = fs.existsSync(path.join(rootPath, "workspaceStorage"))
-    ? path.join(rootPath, "workspaceStorage")
-    : rootPath;
-  const sessionFiles = walkFiles(
-    wsDir,
-    (fp) => fp.endsWith(".json") && fp.replace(/\\/g, "/").includes("/chatSessions/"),
-    4
-  );
-
-  let created = 0;
-  let updated = 0;
-  let unchanged = 0;
-
-  for (const fp of sessionFiles) {
-    let data: Record<string, unknown>;
-    try {
-      data = JSON.parse(fs.readFileSync(fp, "utf8")) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const requests = Array.isArray(data.requests) ? data.requests : [];
-    const messages: MessageInput[] = [];
-    for (const rawReq of requests) {
-      if (!rawReq || typeof rawReq !== "object") continue;
-      const req = rawReq as Record<string, unknown>;
-      const msgObj = (req.message as Record<string, unknown>) || {};
-      const userText = String(msgObj.text || "").trim();
-      const ts = tsToIsoSafe(req.timestamp);
-      if (userText) {
-        messages.push({ role: "user", content: userText, created_at: ts });
-      }
-      const respParts = Array.isArray(req.response) ? req.response : [];
-      const assistantText = respParts
-        .filter((p): p is Record<string, unknown> => Boolean(p && typeof p === "object"))
-        .map((p) => String(p.value || ""))
-        .filter(Boolean)
-        .join("\n")
-        .trim();
-      if (assistantText) {
-        messages.push({ role: "assistant", content: assistantText, created_at: ts });
-      }
-    }
-    if (messages.length === 0) continue;
-
-    const extId = String(data.sessionId || path.basename(fp, ".json"));
-    const title = String(data.customTitle || messages[0].content?.slice(0, 60) || "VS Code Copilot Chat");
-    const res = await storage.upsertConversation({
-      platform: "copilot",
-      external_id: extId,
-      title,
-      messages,
-      source_type: "desktop",
-      created_at: tsToIsoSafe(data.creationDate),
-      updated_at: tsToIsoSafe(data.lastMessageDate || data.creationDate),
-    });
-    if (res.status === "created") created += 1;
-    else if (res.status === "updated") updated += 1;
-    else if (res.status === "unchanged") unchanged += 1;
-  }
-
-  return {
-    status: "ok",
-    path: rootPath,
-    scanned_files: sessionFiles.length,
-    created,
-    updated,
-    unchanged,
-  };
+  return out;
 }
 
 export class DesktopWatcherManager {
-  config: AppConfig;
-  storage: ArchiveStorage;
-  lastScanSummary: Record<string, WatcherScanResult> = {};
+  private config: import("./config.ts").AppConfig;
+  private storage: ArchiveStorage;
   private timer: NodeJS.Timeout | null = null;
-  private scanning = false;
+  private running = false;
 
-  constructor(config: AppConfig, storage: ArchiveStorage) {
+  constructor(config: import("./config.ts").AppConfig, storage: ArchiveStorage) {
     this.config = config;
     this.storage = storage;
   }
 
   async scanAll(): Promise<Record<string, WatcherScanResult>> {
-    if (this.scanning) return this.lastScanSummary;
-    this.scanning = true;
-    try {
-      const paths = this.config.desktop_paths;
-      const summary: Record<string, WatcherScanResult> = {};
-      summary.cursor = await scanCursor(paths.cursor, this.storage).catch((err) => ({
-        status: "error",
-        error: String(err),
-      }));
-      summary.antigravity = await scanAntigravity(paths.antigravity, this.storage).catch((err) => ({
-        status: "error",
-        error: String(err),
-      }));
-      summary.codex = await scanCodex(paths.codex, this.storage).catch((err) => ({
-        status: "error",
-        error: String(err),
-      }));
-      summary.copilot = await scanCopilotDesktop(paths.vscode_copilot, this.storage).catch(
-        (err) => ({ status: "error", error: String(err) })
-      );
-      this.lastScanSummary = summary;
-      return summary;
-    } finally {
-      this.scanning = false;
+    const dp = this.config.desktop_paths || { cursor: "", antigravity: "", codex: "", vscode_copilot: "" };
+    const notesDirs = this.config.notes_watch_dirs || [];
+    const notesCount = notesDirs.length > 0 ? await scanNotesDirectories(this.storage, notesDirs) : 0;
+    const results: Record<string, WatcherScanResult> = {
+      cursor: await scanCursor(this.storage, dp.cursor || undefined),
+      antigravity: await scanAntigravity(this.storage, dp.antigravity || undefined),
+      codex: await scanCodex(this.storage, dp.codex || undefined),
+      copilot: await scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined),
+      notes: {
+        status: notesDirs.length > 0 ? "ok" : "skipped",
+        created: notesCount,
+        updated: 0,
+        unchanged: 0,
+        scanned_files: notesCount,
+      },
+    };
+    const total = Object.values(results).reduce((a, b) => a + b.created + b.updated, 0);
+    if (total > 0) {
+      console.log("[AI Archive] 桌面／筆記監控同步完成：", results);
     }
+    return results;
   }
 
-  startBackground(): void {
-    this.stop();
-    if (!this.config.desktop_watch_enabled) return;
-    const intervalMs = Math.max(10, this.config.desktop_poll_interval_sec || 30) * 1000;
-    void this.scanAll();
-    this.timer = setInterval(() => {
-      void this.scanAll();
-    }, intervalMs);
+  start(): void {
+    if (this.timer) return;
+    const intervalSec = Math.max(30, this.config.desktop_scan_interval_sec || 120);
+    const tick = async () => {
+      if (this.running) return;
+      this.running = true;
+      try {
+        await this.scanAll();
+      } catch (err) {
+        console.error("[AI Archive] 桌面監控掃描錯誤：", err);
+      } finally {
+        this.running = false;
+      }
+    };
+    setTimeout(tick, 3000).unref();
+    this.timer = setInterval(tick, intervalSec * 1000);
     this.timer.unref();
   }
 

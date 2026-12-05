@@ -88,12 +88,81 @@ const SECRET_RULES: SecretPatternRule[] = [
     tag: "bearer_token",
     pattern: /\bAuthorization\s*:\s*Bearer\s+[A-Za-z0-9._~+/-]{20,}\b/i,
   },
-  {
-    tag: "generic_secret",
-    pattern:
-      /\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|db[_-]?password|database[_-]?password|client[_-]?secret|password|passwd|pwd)\s*(?:=|:)\s*["']?(?!true\b|false\b|null\b|undefined\b|none\b|your[_-]|changeme\b|example\b|\*{3,}|<[^>]+>)[A-Za-z0-9!@#$%^&*()_+\-=[\]{};:,.?/~]{8,}["']?/i,
-  },
 ];
+
+const GENERIC_SECRET_ASSIGNMENT_RE =
+  /\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|db[_-]?password|database[_-]?password|client[_-]?secret|password|passwd|pwd)\b\s*(?:=|:)\s*([^\r\n]+)/gi;
+
+const PLACEHOLDER_VALUE_RE =
+  /^(?:true|false|null|undefined|none|nil|nan|str|int|float|bool|string|number|boolean|any|unknown|optional|your[_-].*|changeme.*|example.*|placeholder.*|redacted.*|dummy.*|test_?value.*|\*{3,}|x{4,}|<[^>]+>)$/i;
+
+const CODE_COMPONENT_RE = /(?:\.|\(|\)|\[|\]|\$\{|\{\{|\}\}|=>|->)/;
+
+function shannonEntropy(value: string): number {
+  if (!value) return 0;
+  const freq = new Map<string, number>();
+  for (const ch of value) {
+    freq.set(ch, (freq.get(ch) || 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of freq.values()) {
+    const p = count / value.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+
+function countCharClasses(value: string): number {
+  let classes = 0;
+  if (/[a-z]/.test(value)) classes += 1;
+  if (/[A-Z]/.test(value)) classes += 1;
+  if (/[0-9]/.test(value)) classes += 1;
+  if (/[^A-Za-z0-9]/.test(value)) classes += 1;
+  return classes;
+}
+
+function isLikelyGenericSecret(text: string): boolean {
+  GENERIC_SECRET_ASSIGNMENT_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = GENERIC_SECRET_ASSIGNMENT_RE.exec(text)) !== null) {
+    const rhs = (match[1] || "").trim();
+    if (!rhs) continue;
+
+    // Case 1: Quoted string literal ("..." or '...')
+    const quotedMatch = /^(['"])([^'"\r\n]{6,})\1/.exec(rhs);
+    if (quotedMatch) {
+      const literal = quotedMatch[2].trim();
+      if (literal.length < 8) continue;
+      if (PLACEHOLDER_VALUE_RE.test(literal)) continue;
+      // Reject template interpolation or code expressions inside quotes like "${DB_PASSWORD}"
+      if (literal.includes("${") || literal.includes("{{") || /^\$[A-Z0-9_]+$/.test(literal)) {
+        continue;
+      }
+      if (/^(?:os\.environ|process\.env|getpass\.|request\.)/i.test(literal)) continue;
+      return true;
+    }
+
+    // Case 2: Unquoted value — must NOT contain code/env/type-annotation syntax
+    const rawToken = rhs.split(/[\s,;#]/)[0]?.trim() || "";
+    if (rawToken.length < 8) continue;
+    if (CODE_COMPONENT_RE.test(rawToken)) continue;
+    if (/^\$[A-Z0-9_]+$/i.test(rawToken)) continue;
+    if (PLACEHOLDER_VALUE_RE.test(rawToken)) continue;
+    if (/^https?:\/\//i.test(rawToken)) continue;
+
+    // Must look like a genuine secret or high-entropy token (not a plain type name or English word)
+    const classes = countCharClasses(rawToken);
+    const entropy = shannonEntropy(rawToken);
+    const isHighEntropyToken = rawToken.length >= 16 && entropy >= 3.2;
+    const isMixedSecret = rawToken.length >= 8 && classes >= 2 && entropy >= 2.6;
+    if (isHighEntropyToken || isMixedSecret) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 /**
  * Detects potential API keys, tokens, private keys, or password assignments in text.
@@ -106,6 +175,9 @@ export function detectSensitivePatterns(text: string): string[] {
     if (rule.pattern.test(text)) {
       found.push(rule.tag);
     }
+  }
+  if (isLikelyGenericSecret(text)) {
+    found.push("generic_secret");
   }
   return found;
 }
@@ -145,28 +217,32 @@ export function sanitizeCitations(raw: unknown): CitationItem[] {
   return out;
 }
 
+export const ALLOWED_MODEL_PARAM_KEYS = new Set([
+  "temperature",
+  "top_p",
+  "top_k",
+  "max_output_tokens",
+  "thinking_budget",
+  "reasoning_effort",
+  "thinking_level",
+  "seed",
+  "frequency_penalty",
+  "presence_penalty",
+  "google_search",
+  "code_execution",
+  "structured_output",
+  "safety_settings",
+]);
+
+/**
+ * Strictly preserves only allowlisted model parameter keys (F4).
+ */
 export function sanitizeModelParams(raw: unknown): Record<string, string | number | boolean> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const allowedKeys = new Set([
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_output_tokens",
-    "thinking_budget",
-    "reasoning_effort",
-    "thinking_level",
-    "seed",
-    "frequency_penalty",
-    "presence_penalty",
-    "google_search",
-    "code_execution",
-    "structured_output",
-    "safety_settings",
-  ]);
   const out: Record<string, string | number | boolean> = {};
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const normKey = k.trim().toLowerCase().replace(/[^a-z0-9_]/g, "_").slice(0, 40);
-    if (!normKey || (!allowedKeys.has(normKey) && Object.keys(out).length >= 16)) continue;
+    if (!normKey || !ALLOWED_MODEL_PARAM_KEYS.has(normKey)) continue;
     if (typeof v === "number" && Number.isFinite(v)) {
       out[normKey] = Math.round(v * 10000) / 10000;
     } else if (typeof v === "boolean") {
@@ -229,6 +305,67 @@ export function sanitizeBranches(raw: unknown): ConversationBranch[] {
     }
     out.push(branch);
     if (out.length >= 100) break;
+  }
+
+  return out;
+}
+
+export interface PrivacyRedactionContext {
+  thirdPartyNames?: string[];
+  personPlaceholders?: Map<string, string>;
+}
+
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+// Taiwan mobile (09xx-xxx-xxx / 09xxxxxxxx), Taiwan landline (02-xxxx-xxxx / (02) xxxx-xxxx), and international phones
+const PHONE_RE =
+  /(?:\+\d{1,3}[-\s]?(?:\(?\d{1,4}\)?[-\s]?)\d{3,4}[-\s]?\d{3,4}|\b09\d{2}[-\s]?\d{3}[-\s]?\d{3}\b|\(?0[2-8]\)?[-\s]?\d{3,4}[-\s]?\d{4}\b)/g;
+const HANDLE_RE = /(?<![A-Za-z0-9._%+-])@[A-Za-z0-9_][A-Za-z0-9_.-]{1,31}\b/g;
+const EXPLICIT_ACCOUNT_ID_RE =
+  /\b((?:LINE|IG|Instagram|FB|Discord|Telegram|WeChat|Twitter|X)\s*(?:ID|帳號|account)\s*[:：]\s*)([A-Za-z0-9_.-]{3,40})/gi;
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Optional non-destructive export-time privacy redaction (C5).
+ * Masks emails, phone numbers, @handles / explicit platform account IDs, and known third-party names.
+ * NEVER mutates stored archive records.
+ */
+export function redactPrivacyText(text: string, ctx?: PrivacyRedactionContext): string {
+  if (!text || typeof text !== "string") return "";
+  let out = text;
+
+  // 1. Emails first so @domain is not partially matched as a handle
+  out = out.replace(EMAIL_RE, "[EMAIL]");
+
+  // 2. Phone numbers
+  out = out.replace(PHONE_RE, "[PHONE]");
+
+  // 3. Explicit platform account IDs & @handles
+  out = out.replace(EXPLICIT_ACCOUNT_ID_RE, "$1[ACCOUNT]");
+  out = out.replace(HANDLE_RE, "[ACCOUNT]");
+
+  // 4. Known third-party names (longest-first for deterministic replacement)
+  const names = (ctx?.thirdPartyNames || [])
+    .map((n) => n.trim())
+    .filter((n) => n.length >= 2);
+  if (names.length > 0) {
+    const map = ctx?.personPlaceholders || new Map<string, string>();
+    const uniqueSorted = Array.from(new Set(names)).sort((a, b) => b.length - a.length);
+    for (const name of uniqueSorted) {
+      const key = name.toLowerCase();
+      let placeholder = map.get(key);
+      if (!placeholder) {
+        placeholder = `[PERSON_${map.size + 1}]`;
+        map.set(key, placeholder);
+      }
+      const isAsciiWord = /^[A-Za-z0-9 _.-]+$/.test(name);
+      const pattern = isAsciiWord
+        ? new RegExp(`\\b${escapeRegExp(name)}\\b`, "gi")
+        : new RegExp(escapeRegExp(name), "g");
+      out = out.replace(pattern, placeholder);
+    }
   }
 
   return out;

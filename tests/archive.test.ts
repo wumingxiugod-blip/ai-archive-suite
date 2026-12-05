@@ -9,12 +9,29 @@ import type { AddressInfo } from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import AdmZip from "adm-zip";
 import sharp from "sharp";
+import crypto from "node:crypto";
 import { checkMinimumNodeVersion, createArchiveApp, isAllowedHostHeader } from "../server.ts";
+import {
+  decryptSensitiveBundle,
+  encryptSensitiveSubset,
+  hashFileStream,
+  runDirectoryMirrorBackup,
+  verifyBackupReplica,
+} from "../src/backup.ts";
 import { createDefaultConfig, loadConfig, PROJECT_ROOT, saveConfig } from "../src/config.ts";
-import { detectSensitivePatterns, sanitizeCitations } from "../src/detectors.ts";
-import { importArchiveBytes } from "../src/importers.ts";
-import { ArchiveStorage, sanitizeExternalUrl } from "../src/storage.ts";
-import { DesktopWatcherManager } from "../src/watchers.ts";
+import {
+  detectSensitivePatterns,
+  redactPrivacyText,
+  sanitizeCitations,
+  sanitizeModelParams,
+} from "../src/detectors.ts";
+import { importArchiveBytes, importArchiveFile } from "../src/importers.ts";
+import { rebuildDatabaseFromArchiveDir, verifyArchiveRebuild } from "../src/rebuild.ts";
+import { MaintenanceScheduler } from "../src/scheduler.ts";
+import { ARCHIVE_SCHEMA_VERSION, ensureFutureMeReadme } from "../src/schema_doc.ts";
+import { ArchiveStorage, inferChannelType, sanitizeExternalUrl } from "../src/storage.ts";
+import { toTaipeiDate } from "../src/time.ts";
+import { DesktopWatcherManager, extractDocxText, scanNotesDirectories } from "../src/watchers.ts";
 
 const require = createRequire(import.meta.url);
 const registry = require("../chrome_extension/adapters/registry.js");
@@ -91,6 +108,7 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     const storage = new ArchiveStorage({
       archive_dir: dir,
       convert_images_to_webp: true,
+      keep_original_images: false,
       webp_quality: 82,
     });
 
@@ -1724,5 +1742,630 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
 
     storage.close();
     storage2.close();
+  });
+});
+
+describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A4, B1–B4, C1–C5)", () => {
+  it("F3 & F4: eliminates generic_secret false positives on code/env/types while catching real secrets, and strictly enforces model_params allowlist", () => {
+    // F3: 6 realistic code / config / type-hint snippets MUST NOT trigger false positives
+    const safeSamples = [
+      'db_pass = os.environ["DB_PASSWORD"]',
+      "const key = process.env.OPENAI_API_KEY;",
+      "password = getpass.getpass('Enter password:')",
+      "pwd = request.form['password']",
+      "def connect(password: Optional[str] = None, secret_key: str = ''):",
+      "DB_PASSWORD=${DB_PASSWORD}",
+    ];
+    for (const sample of safeSamples) {
+      const hits = detectSensitivePatterns(sample);
+      assert.deepEqual(hits, [], `Safe code snippet must NOT be flagged: ${sample}`);
+    }
+
+    // F3: 5 real secrets / passwords MUST still be detected
+    const realSecrets = [
+      'password = "MyS3cr3tP@ss2026"',
+      "secret_key = 'tok_99887766aabbcc'",
+      "db_password=P@ssw0rd2026!#99",
+      "api_key: aB3dE6gH9jK2mN5pQ8rS",
+      "sk-proj-1234567890abcdefghijklmnopQRSTUV",
+    ];
+    for (const secret of realSecrets) {
+      const hits = detectSensitivePatterns(secret);
+      assert.ok(hits.length > 0, `Real secret MUST be flagged: ${secret}`);
+    }
+
+    // F4: sanitizeModelParams strictly keeps ONLY allowlisted parameter keys
+    const sanitized = sanitizeModelParams({
+      temperature: 0.7,
+      top_p: 0.9,
+      foo: "bar",
+      my_secret_note: "leak",
+      nested: { bad: true },
+    });
+    assert.deepEqual(sanitized, { temperature: 0.7, top_p: 0.9 });
+  });
+
+  it("F1, F2, A4 & B1: streams complete backup ZIP + multi-location mirror with SHA-256 manifest, strips api_token from config, detects replica corruption, supports AES-256-GCM sensitive bundle, writes README_FOR_FUTURE_ME.md, and triggers 5-year migration alert", async () => {
+    const rootDir = makeTempDir("ai-archive-v3-backup-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const mirrorDir = path.join(rootDir, "backup_replica_1");
+    const cfgPath = path.join(rootDir, "config.json");
+
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    cfg.backup_destinations = [mirrorDir];
+    cfg.desktop_watch_enabled = false;
+    cfg.archive_created_at = "2020-01-01"; // > 5 years old -> triggers 5-year media migration reminder
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+
+    // B1: README_FOR_FUTURE_ME.md exists & schema_version = 3 in SQLite, Markdown, raw.json
+    const readmePath = ensureFutureMeReadme(archiveDir);
+    assert.equal(fs.existsSync(readmePath), true);
+    const readmeText = fs.readFileSync(readmePath, "utf8");
+    assert.ok(readmeText.includes("schema_version") && readmeText.includes("`3`"));
+    assert.ok(readmeText.includes("SQLite 3"));
+
+    const pngBuf = await sharp({
+      create: { width: 32, height: 32, channels: 3, background: { r: 20, g: 120, b: 220 } },
+    })
+      .png()
+      .toBuffer();
+
+    const up = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "v3-backup-conv-1",
+      title: "Full Backup Fidelity Test",
+      source_type: "web",
+      messages: [
+        {
+          role: "user",
+          content: "Here is a key sk-proj-1234567890abcdefghijklmnopQRSTUV and an image",
+          attachments: [{ raw_bytes: pngBuf, mime: "image/png", filename: "photo.png" }],
+        },
+        { role: "assistant", content: "Received and archived cleanly." },
+      ],
+    });
+    const conv = storage.getConversation(up.conversation_id!)!;
+    const mdAbs = path.join(archiveDir, conv.folder_relpath, "conversation.md");
+    const rawAbs = path.join(archiveDir, conv.folder_relpath, "raw.json");
+    assert.ok(fs.readFileSync(mdAbs, "utf8").includes(`schema_version: ${ARCHIVE_SCHEMA_VERSION}`));
+    assert.equal(JSON.parse(fs.readFileSync(rawAbs, "utf8")).schema_version, ARCHIVE_SCHEMA_VERSION);
+    assert.equal(storage.getStats().schema_version, ARCHIVE_SCHEMA_VERSION);
+
+    // Import one small file so _imports_raw/ is populated for backup coverage check
+    await importArchiveBytes(
+      storage,
+      "line_chat.txt",
+      Buffer.from("2025/05/10(六)\n09:00\t小明\t哈囉測試備份\n", "utf8"),
+      "line",
+      "default"
+    );
+
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // F1 + F2: Stream ZIP via /api/backup concurrently with /api/health
+      const [backupRes, healthRes] = await Promise.all([
+        fetch(`${base}/api/backup`, { headers: { "X-Archive-Token": cfg.api_token } }),
+        fetch(`${base}/api/health`),
+      ]);
+      assert.equal(backupRes.status, 200);
+      assert.equal(healthRes.status, 200);
+      const zipBuf = Buffer.from(await backupRes.arrayBuffer());
+      const zip = new AdmZip(zipBuf);
+      const names = zip.getEntries().map((e) => e.entryName);
+      assert.ok(names.includes("archive.db"));
+      assert.ok(names.includes("README_FOR_FUTURE_ME.md"));
+      assert.ok(names.includes("backup_manifest.json"));
+      assert.ok(names.includes("config.json"));
+      assert.ok(names.some((n) => n.endsWith("/conversation.md")), "F1: ZIP must include conversation.md");
+      assert.ok(names.some((n) => n.endsWith("/raw.json")), "F1: ZIP must include raw.json");
+      assert.ok(names.some((n) => n.startsWith("_assets/")), "F1: ZIP must include _assets/");
+      assert.ok(names.some((n) => n.startsWith("_imports_raw/")), "F1: ZIP must include _imports_raw/");
+
+      // A4 Security: config.json inside backup MUST NOT contain api_token, and loadConfig regenerates a fresh token
+      const backedUpCfg = JSON.parse(zip.readAsText("config.json")) as Record<string, unknown>;
+      assert.equal("api_token" in backedUpCfg, false, "Backup config.json MUST NOT contain api_token");
+      const restoredCfgPath = path.join(rootDir, "restored_config.json");
+      fs.writeFileSync(restoredCfgPath, JSON.stringify(backedUpCfg, null, 2), "utf8");
+      const reloadedCfg = loadConfig(restoredCfgPath);
+      assert.ok(reloadedCfg.api_token.length >= 32, "Restored config must regenerate a fresh api_token");
+      assert.notEqual(reloadedCfg.api_token, cfg.api_token);
+
+      // Verify manifest SHA-256 matches original conversation.md bit-for-bit
+      const manifest = JSON.parse(zip.readAsText("backup_manifest.json")) as {
+        schema_version: number;
+        files: Array<{ path: string; sha256: string }>;
+      };
+      assert.equal(manifest.schema_version, ARCHIVE_SCHEMA_VERSION);
+      const mdRel = `${conv.folder_relpath}/conversation.md`;
+      const mdEntry = manifest.files.find((f) => f.path === mdRel);
+      assert.ok(mdEntry, "Manifest must record conversation.md SHA-256");
+      assert.equal(mdEntry!.sha256, (await hashFileStream(mdAbs)).sha256);
+
+      // A4: Run multi-location directory mirror backup via API -> verify OK -> corrupt one file -> verify detects corruption -> maintenance status raises critical alert
+      const runRes = await fetch(`${base}/api/backup/run`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Archive-Token": cfg.api_token },
+        body: JSON.stringify({}),
+      });
+      assert.equal(runRes.status, 200);
+      const runJson = (await runRes.json()) as { ok: boolean; results: Array<{ files_count: number }> };
+      assert.equal(runJson.ok, true);
+      assert.ok(runJson.results[0].files_count >= 5);
+
+      const verifyOkRes = await fetch(`${base}/api/backup/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Archive-Token": cfg.api_token },
+        body: JSON.stringify({}),
+      });
+      const verifyOkJson = (await verifyOkRes.json()) as { ok: boolean };
+      assert.equal(verifyOkJson.ok, true);
+
+      // Simulate bit-rot on mirrored conversation.md
+      const mirroredMd = path.join(mirrorDir, ...mdRel.split("/"));
+      fs.appendFileSync(mirroredMd, "\nCORRUPTED_BIT_ROT\n", "utf8");
+
+      const verifyBadRes = await fetch(`${base}/api/backup/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Archive-Token": cfg.api_token },
+        body: JSON.stringify({}),
+      });
+      const verifyBadJson = (await verifyBadRes.json()) as {
+        ok: boolean;
+        results: Array<{ corrupted_files: Array<{ path: string }> }>;
+      };
+      assert.equal(verifyBadJson.ok, false);
+      assert.equal(verifyBadJson.results[0].corrupted_files[0].path, mdRel);
+
+      // Check maintenance status includes BOTH replica_corrupted (critical) AND media_migration_due (warning)
+      const maintRes = await fetch(`${base}/api/maintenance/status`, {
+        headers: { "X-Archive-Token": cfg.api_token },
+      });
+      const maint = (await maintRes.json()) as {
+        media_migration: { due: boolean };
+        alerts: Array<{ severity: string; code: string }>;
+      };
+      assert.equal(maint.media_migration.due, true, "5-year media migration reminder must trigger");
+      assert.ok(
+        maint.alerts.some((a) => a.code === "replica_corrupted" && a.severity === "critical"),
+        "Corrupted replica must raise critical alert"
+      );
+      assert.ok(
+        maint.alerts.some((a) => a.code === "media_migration_due"),
+        "5-year migration due must raise alert"
+      );
+
+      // A4: Optional AES-256-GCM sensitive subset encryption round-trip
+      const encBuf = encryptSensitiveSubset({ secret: "sk-proj-test-123" }, "StrongArchivePass2026!", 1);
+      assert.equal(encBuf.toString("utf8").includes("sk-proj-test-123"), false, "Ciphertext must not expose plaintext");
+      const dec = decryptSensitiveBundle<{ secret: string }>(encBuf, "StrongArchivePass2026!");
+      assert.equal(dec.secret, "sk-proj-test-123");
+      assert.throws(() => decryptSensitiveBundle(encBuf, "WrongPassphrase999!"));
+
+      // Direct directory backup helper sanity check
+      const mirrorDir2 = path.join(rootDir, "backup_replica_2");
+      const directRes = await runDirectoryMirrorBackup(storage, mirrorDir2, { configPath: cfgPath });
+      assert.equal(directRes.ok, true);
+      assert.equal((await verifyBackupReplica(mirrorDir2)).ok, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+  });
+
+  it("A1: rebuilds archive.db from AI_Archive folders (raw.json + conversation.md fallback + _assets) and passes verifyArchiveRebuild", async () => {
+    const dir = makeTempDir("ai-archive-v3-rebuild-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    // Conversation 1: has raw.json + conversation.md + attachment
+    const c1 = await storage.upsertConversation({
+      platform: "claude",
+      external_id: "rebuild-c1",
+      title: "Rebuild From Raw JSON",
+      model_name: "claude-3-7-sonnet",
+      system_prompt: "Be helpful",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "UniqueRebuildTokenAlpha 終身封存測試", created_at: "2025-06-01T08:00:00Z" },
+        { role: "assistant", content: "Confirmed rebuild test.", created_at: "2025-06-01T08:01:00Z" },
+      ],
+    });
+
+    // Conversation 2: delete its raw.json to force conversation.md fallback parsing!
+    const c2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "rebuild-c2",
+      title: "Rebuild From Markdown Only",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "UniqueMarkdownFallbackBeta", created_at: "2025-06-02T09:00:00Z" },
+        { role: "assistant", content: "Parsed straight from conversation.md!", created_at: "2025-06-02T09:02:00Z" },
+      ],
+    });
+    const conv2 = storage.getConversation(c2.conversation_id!)!;
+    fs.unlinkSync(path.join(dir, conv2.folder_relpath, "raw.json"));
+
+    // First verify live DB against rebuilt temp DB
+    const verifyRes = await verifyArchiveRebuild(storage);
+    assert.equal(verifyRes.ok, true, `Rebuild verification mismatches: ${verifyRes.mismatches.join("; ")}`);
+    assert.equal(verifyRes.rebuilt.from_raw_json, 1);
+    assert.equal(verifyRes.rebuilt.from_markdown_fallback, 1);
+
+    // Now delete archive.db completely and rebuild from scratch!
+    const dbPath = storage.db_path;
+    storage.close();
+    for (const f of [dbPath, `${dbPath}-wal`, `${dbPath}-shm`]) {
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    }
+
+    const rb = await rebuildDatabaseFromArchiveDir(dir, dbPath);
+    assert.equal(rb.ok, true);
+    assert.equal(rb.conversations_rebuilt, 2);
+    assert.equal(rb.messages_rebuilt, 4);
+    assert.equal(rb.from_raw_json, 1);
+    assert.equal(rb.from_markdown_fallback, 1);
+
+    // Open rebuilt DB and verify FTS5 search & metadata work identically
+    const rebuiltStorage = new ArchiveStorage({ archive_dir: dir });
+    assert.equal(rebuiltStorage.listConversations({ query: "UniqueRebuildTokenAlpha" }).total, 1);
+    assert.equal(rebuiltStorage.listConversations({ query: "UniqueMarkdownFallbackBeta" }).total, 1);
+    assert.equal(rebuiltStorage.listConversations({ query: "終身封存測試" }).total, 1);
+    const rbConv1 = rebuiltStorage.getConversation(
+      rebuiltStorage.listConversations({ query: "UniqueRebuildTokenAlpha" }).items[0].id
+    )!;
+    assert.equal(rbConv1.model_name, "claude-3-7-sonnet");
+    assert.equal(rbConv1.system_prompt, "Be helpful");
+    assert.ok(c1.conversation_id);
+    rebuiltStorage.close();
+  });
+
+  it("A2 & A3: defaults to bit-exact original image preservation with optional WebP thumbnail, and vaults raw official imports read-only in _imports_raw/", async () => {
+    const dir = makeTempDir("ai-archive-v3-a2-a3-");
+    const storage = new ArchiveStorage({ archive_dir: dir }); // keep_original_images defaults true!
+
+    const pngBuf = await sharp({
+      create: { width: 64, height: 48, channels: 3, background: { r: 240, g: 80, b: 40 } },
+    })
+      .png()
+      .toBuffer();
+    const expectedSha = crypto.createHash("sha256").update(pngBuf).digest("hex");
+
+    const asset = await storage.storeAssetBytes(pngBuf, "image/png", "orig.png", "orig");
+    assert.ok(asset);
+    assert.equal(asset!.mime, "image/png", "A2: default must preserve original PNG format");
+    assert.ok(asset!.relpath.endsWith(".png"));
+    assert.equal(asset!.sha256, expectedSha);
+
+    const storedBytes = fs.readFileSync(path.join(dir, asset!.relpath));
+    assert.equal(Buffer.compare(storedBytes, pngBuf), 0, "A2: stored original file must be bit-for-bit identical");
+    assert.ok(asset!.thumb_relpath && asset!.thumb_relpath.endsWith(".webp"), "A2: derived WebP thumbnail should be created");
+    assert.equal(fs.existsSync(path.join(dir, asset!.thumb_relpath!)), true);
+
+    // A3: Disk-backed importFile vaults original file read-only into _imports_raw/
+    const sampleFile = path.join(dir, "..", `raw_export_${Date.now()}.txt`);
+    const rawContent = Buffer.from("2025/05/12(一)\n14:20\tAlice\t測試原始保險庫\n", "utf8");
+    fs.writeFileSync(sampleFile, rawContent);
+    const rawSha = crypto.createHash("sha256").update(rawContent).digest("hex");
+
+    const impSummary = await importArchiveFile(storage, sampleFile, "line_backup.txt", "line", "default");
+    assert.equal(impSummary.created, 1);
+    assert.ok(impSummary.raw_vault?.relpath.startsWith("_imports_raw/line/"));
+    assert.equal(impSummary.raw_vault?.sha256, rawSha);
+
+    const vaultAbs = path.join(dir, impSummary.raw_vault!.relpath);
+    assert.equal(fs.existsSync(vaultAbs), true);
+    assert.equal(Buffer.compare(fs.readFileSync(vaultAbs), rawContent), 0, "A3: vaulted raw file must be bit-exact");
+
+    const rawList = storage.listRawImports(10);
+    assert.equal(rawList.length, 1);
+    assert.equal(rawList[0].sha256, rawSha);
+
+    fs.rmSync(sampleFile, { force: true });
+    storage.close();
+  });
+
+  it("B2 & B3: monitors per-platform staleness, records zero_messages adapter events, and raises official export overdue reminders", async () => {
+    const rootDir = makeTempDir("ai-archive-v3-health-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const cfgPath = path.join(rootDir, "config.json");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    cfg.platform_stale_days = 14;
+    cfg.export_reminder_days = 90;
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir });
+    const oldIso = new Date(Date.now() - 30 * 86400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+
+    await storage.upsertConversation({
+      platform: "claude",
+      external_id: "stale-claude-1",
+      title: "Old Claude Chat",
+      source_type: "web",
+      created_at: oldIso,
+      updated_at: oldIso,
+      messages: [{ role: "user", content: "Old message", created_at: oldIso }],
+    });
+    // Backdate last_seen_at so staleness check sees 30 days since last collection
+    storage.db.prepare("UPDATE conversations SET last_seen_at = ? WHERE external_id = ?").run(oldIso, "stale-claude-1");
+
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "fresh-chatgpt-1",
+      title: "Fresh ChatGPT",
+      source_type: "web",
+      created_at: nowIso,
+      updated_at: nowIso,
+      messages: [{ role: "user", content: "Fresh message", created_at: nowIso }],
+    });
+
+    storage.recordAdapterEvent({ platform: "gemini", event_type: "zero_messages", detail: "DOM selector matched 0 turns #1" });
+    storage.recordAdapterEvent({ platform: "gemini", event_type: "zero_messages", detail: "DOM selector matched 0 turns #2" });
+    storage.recordAdapterEvent({ platform: "gemini", event_type: "zero_messages", detail: "DOM selector matched 0 turns #3" });
+
+    const scheduler = new MaintenanceScheduler(storage, () => cfg, cfgPath);
+    const status = scheduler.getMaintenanceStatus();
+
+    assert.ok(
+      status.collection_health.stale_platforms.some((p) => p.platform === "claude"),
+      "B2: Claude stale for 30 days must be flagged"
+    );
+    assert.equal(
+      status.collection_health.stale_platforms.some((p) => p.platform === "chatgpt"),
+      false,
+      "B2: Fresh ChatGPT must not be flagged stale"
+    );
+    assert.ok(
+      status.alerts.some((a) => a.code === "platform_stale_claude"),
+      "B2: Stale platform must produce alert"
+    );
+    assert.ok(
+      status.alerts.some((a) => a.code === "adapter_zero_gemini"),
+      "B2: >=3 zero_messages adapter events must produce alert"
+    );
+    assert.ok(
+      status.collection_health.overdue_exports.some((e) => e.platform === "chatgpt"),
+      "B3: ChatGPT with zero official imports must appear in overdue_exports"
+    );
+    assert.ok(
+      status.alerts.some((a) => a.code === "official_export_due_chatgpt"),
+      "B3: Overdue official export must produce reminder alert"
+    );
+
+    storage.close();
+  });
+
+  it("C1, C2, C3, B4 & C5: browses by Asia/Taipei day boundary, manages Life Stages & People Directory, streams filtered Corpus ETL, and redacts privacy on export without touching stored DB/files", async () => {
+    const rootDir = makeTempDir("ai-archive-v3-c-features-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const cfgPath = path.join(rootDir, "config.json");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    cfg.desktop_watch_enabled = false;
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+
+    // C1: UTC 2025-05-10T15:30:00Z = Taipei 2025-05-10 23:30:00+08:00
+    //     UTC 2025-05-10T16:30:00Z = Taipei 2025-05-11 00:30:00+08:00
+    assert.equal(toTaipeiDate("2025-05-10T15:30:00Z"), "2025-05-10");
+    assert.equal(toTaipeiDate("2025-05-10T16:30:00Z"), "2025-05-11");
+
+    await storage.upsertConversation({
+      platform: "line",
+      external_id: "line-ming-1",
+      title: "和小明聊天",
+      source_type: "import",
+      messages: [
+        {
+          role: "other",
+          speaker: "王小明",
+          content: "晚安，明天見！我的手機是 0912-345-678，Email 是 ming@example.com",
+          created_at: "2025-05-10T15:30:00Z",
+          timestamp_source: "source",
+        },
+        {
+          role: "user",
+          speaker: "Me",
+          content: "好喔王小明，聯絡 @ming_123 或 0912-345-678 吧！",
+          created_at: "2025-05-10T16:30:00Z",
+          timestamp_source: "captured",
+        },
+      ],
+    });
+
+    await storage.upsertConversation({
+      platform: "instagram",
+      external_id: "ig-ming-1",
+      title: "IG DM ming_ig",
+      source_type: "import",
+      messages: [
+        {
+          role: "other",
+          speaker: "ming_ig",
+          content: "IG 上也傳一張照片給你",
+          created_at: "2025-05-12T04:00:00Z",
+          timestamp_source: "source",
+        },
+        {
+          role: "other",
+          speaker: "UnmappedFriend",
+          content: "嗨我是還沒歸戶的朋友",
+          created_at: "2025-05-12T04:05:00Z",
+          timestamp_source: "source",
+        },
+      ],
+    });
+
+    // C2: Create Life Stage covering 2025-05-01 ~ 2025-05-11
+    const stage = storage.createLifeStage({
+      name: "台北專題衝刺期",
+      start_date: "2025-05-01",
+      end_date: "2025-05-11",
+      color: "#16a34a",
+      note: "重要里程碑",
+    });
+    assert.equal(stage.name, "台北專題衝刺期");
+
+    // C3: Create Person merging LINE "王小明" + Instagram "ming_ig"
+    const person = storage.createPerson({
+      display_name: "王小明",
+      note: "國中同學",
+      aliases: [
+        { platform: "line", speaker_name: "王小明" },
+        { platform: "instagram", speaker_name: "ming_ig" },
+      ],
+    });
+    assert.equal(person.message_count, 2, "C3: merged aliases across LINE + IG must sum to 2 messages");
+    assert.equal(person.note, "國中同學");
+
+    const suggestions = storage.getPeopleSuggestions(20);
+    assert.ok(suggestions.some((s) => s.speaker_name === "UnmappedFriend"));
+    assert.equal(
+      suggestions.some((s) => s.speaker_name === "王小明"),
+      false,
+      "Already mapped speaker must not appear in unmapped suggestions"
+    );
+
+    // C1: Browse date 2025-05-11 (Taipei) returns ONLY the 00:30+08:00 message, with Life Stage attached
+    const day11 = storage.getTimelineMessages({ date: "2025-05-11" });
+    assert.equal(day11.total, 1, "C1: Taipei 2025-05-11 must contain ONLY the 00:30+08:00 message");
+    assert.equal(day11.items[0].taipei_date, "2025-05-11");
+    assert.equal(day11.items[0].timestamp_source, "captured");
+    assert.equal(day11.life_stages.length, 1);
+    assert.equal(day11.life_stages[0].name, "台北專題衝刺期");
+
+    // C1 + C3: Browse date 2025-05-10 (Taipei) includes person annotation for 王小明
+    const day10 = storage.getTimelineMessages({ date: "2025-05-10" });
+    assert.equal(day10.total, 1);
+    assert.equal(day10.items[0].person_name, "王小明");
+    assert.equal(day10.items[0].person_note, "國中同學");
+
+    // C5 pure helper check
+    const redactedSample = redactPrivacyText(
+      "找王小明 0912-345-678 / ming@example.com / @ming_123",
+      { thirdPartyNames: ["王小明"] }
+    );
+    assert.ok(redactedSample.includes("[PHONE]"));
+    assert.ok(redactedSample.includes("[EMAIL]"));
+    assert.ok(redactedSample.includes("[ACCOUNT]"));
+    assert.ok(redactedSample.includes("[PERSON_1]"));
+    assert.equal(redactedSample.includes("0912-345-678"), false);
+    assert.equal(redactedSample.includes("ming@example.com"), false);
+    assert.equal(redactedSample.includes("王小明"), false);
+
+    // B4 + C2 + C5 via live streaming HTTP endpoint /api/export/corpus
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      const corpusRes = await fetch(
+        `${base}/api/export/corpus?mode=all&life_stage_id=${stage.id}&redact_privacy=1`,
+        { headers: { "X-Archive-Token": cfg.api_token } }
+      );
+      assert.equal(corpusRes.status, 200);
+      const jsonl = await corpusRes.text();
+      const lines = jsonl.trim().split("\n").filter(Boolean);
+      assert.equal(lines.length, 2, "Life stage filter (May 1–11) must exclude May 12 IG messages");
+      assert.equal(jsonl.includes("0912-345-678"), false, "C5: phone must be redacted in export");
+      assert.equal(jsonl.includes("ming@example.com"), false, "C5: email must be redacted in export");
+      assert.equal(jsonl.includes("@ming_123"), false, "C5: handle must be redacted in export");
+      assert.equal(jsonl.includes("王小明"), false, "C5: third-party person name must be redacted in export");
+      assert.ok(jsonl.includes("[PHONE]") && jsonl.includes("[EMAIL]") && jsonl.includes("[ACCOUNT]"));
+
+      // Verify stored DB/file was NEVER mutated by privacy redaction!
+      const storedLine = storage.listConversations({ platform: "line" }).items[0];
+      const fullLine = storage.getConversation(storedLine.id)!;
+      assert.ok(
+        fullLine.messages[0].content_md.includes("0912-345-678"),
+        "C5: stored DB content must remain completely unredacted"
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+  });
+
+  it("C4: watches personal writing/notes directories (.md, .txt, .docx) into `notes` channel and preserves edit version history", async () => {
+    const rootDir = makeTempDir("ai-archive-v3-notes-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const notesDir = path.join(rootDir, "MyJournal");
+    fs.mkdirSync(notesDir, { recursive: true });
+
+    const mdPath = path.join(notesDir, "2026-diary.md");
+    const txtPath = path.join(notesDir, "ideas.txt");
+    const docxPath = path.join(notesDir, "essay.docx");
+
+    fs.writeFileSync(mdPath, "# 週五日記\n\n第一版草稿內容。", "utf8");
+    fs.writeFileSync(txtPath, "靈感清單：做一個可存 30 年的本機資料庫。", "utf8");
+
+    // Build a valid minimal .docx archive containing word/document.xml
+    const docxZip = new AdmZip();
+    docxZip.addFile(
+      "word/document.xml",
+      Buffer.from(
+        '<?xml version="1.0" encoding="UTF-8"?>' +
+          '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">' +
+          "<w:body><w:p><w:r><w:t>第一段 Word 文章 &amp; 筆記</w:t></w:r></w:p>" +
+          "<w:p><w:r><w:t>第二段測試內容。</w:t></w:r></w:p></w:body></w:document>",
+        "utf8"
+      )
+    );
+    docxZip.writeZip(docxPath);
+
+    assert.equal(inferChannelType("notes"), "notes");
+    assert.ok(extractDocxText(docxPath).includes("第一段 Word 文章 & 筆記"));
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+    const count1 = await scanNotesDirectories(storage, [notesDir]);
+    assert.equal(count1, 3, "C4: must archive .md, .txt, and .docx files");
+
+    const notesList = storage.listConversations({ platform: "notes" });
+    assert.equal(notesList.total, 3);
+    assert.ok(notesList.items.every((i) => i.platform === "notes" && inferChannelType(i.platform) === "notes"));
+    const notesCorpus = storage.exportCorpusJsonl({ mode: "all", platform: "notes" });
+    assert.ok(notesCorpus.content.includes('"channel_type":"notes"'));
+
+    // Edit the markdown note and rescan -> must preserve original draft in previous_versions!
+    fs.writeFileSync(mdPath, "# 週五日記\n\n第二版修訂後的完整思考。", "utf8");
+    const count2 = await scanNotesDirectories(storage, [notesDir]);
+    assert.equal(count2, 1);
+
+    const diaryItem = storage.listConversations({ platform: "notes", query: "修訂後的完整思考" }).items[0];
+    assert.ok(diaryItem);
+    const diaryFull = storage.getConversation(diaryItem.id)!;
+    assert.equal(diaryFull.messages.length, 1);
+    assert.ok(diaryFull.messages[0].content_md.includes("第二版修訂後的完整思考"));
+    assert.ok(
+      (diaryFull.messages[0].previous_versions || []).some((v) => v.content_md.includes("第一版草稿內容")),
+      "C4: editing a personal note MUST retain the original draft in previous_versions"
+    );
+
+    storage.close();
   });
 });

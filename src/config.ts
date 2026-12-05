@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { todayTaipei } from "./time.ts";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+export const CONFIG_PATH = path.join(PROJECT_ROOT, "config.json");
 
 export interface DesktopPathsConfig {
   cursor: string;
@@ -19,123 +19,154 @@ export interface AppConfig {
   port: number;
   archive_dir: string;
   convert_images_to_webp: boolean;
+  keep_original_images: boolean;
   webp_quality: number;
   save_raw_json: boolean;
+  watch_desktop_apps: boolean;
   desktop_watch_enabled: boolean;
-  desktop_poll_interval_sec: number;
-  api_token: string;
+  desktop_scan_interval_sec: number;
+  desktop_paths: DesktopPathsConfig;
+  notes_watch_dirs: string[];
+  backup_destinations: string[];
+  backup_interval_hours: number;
+  verify_interval_days: number;
+  backup_encrypt_sensitive: boolean;
+  archive_created_at: string;
+  last_media_migration_at: string;
+  media_migration_reminder_years: number;
+  platform_stale_days: number;
+  export_reminder_days: number;
   require_api_token: boolean;
+  api_token: string;
+  allowed_extension_id: string;
   allowed_extension_ids: string[];
   auto_pin_first_extension: boolean;
-  desktop_paths: DesktopPathsConfig;
 }
-
-// Always resolve relative to the repository root (not process.cwd()) so launching from any folder works reliably.
-export const PROJECT_ROOT = path.resolve(__dirname, "..");
-export const DEFAULT_CONFIG_PATH = path.resolve(PROJECT_ROOT, "config.json");
 
 export function generateApiToken(): string {
   return crypto.randomBytes(24).toString("hex");
 }
 
-export function getDefaultDesktopPaths(): DesktopPathsConfig {
-  const appdata = process.env.APPDATA || "";
-  const home = process.env.USERPROFILE || os.homedir();
-
-  const cursor = appdata
-    ? path.join(appdata, "Cursor", "User")
-    : process.platform === "darwin"
-      ? path.join(home, "Library", "Application Support", "Cursor", "User")
-      : path.join(home, ".config", "Cursor", "User");
-
-  const vscodeCopilot = appdata
-    ? path.join(appdata, "Code", "User")
-    : process.platform === "darwin"
-      ? path.join(home, "Library", "Application Support", "Code", "User")
-      : path.join(home, ".config", "Code", "User");
-
-  return {
-    cursor,
-    antigravity: path.join(home, ".gemini", "antigravity"),
-    codex: path.join(home, ".codex"),
-    vscode_copilot: vscodeCopilot,
-  };
-}
+export const DEFAULT_CONFIG: AppConfig = {
+  host: "127.0.0.1",
+  port: 18765,
+  archive_dir: path.join(PROJECT_ROOT, "AI_Archive"),
+  convert_images_to_webp: true,
+  keep_original_images: true,
+  webp_quality: 88,
+  save_raw_json: true,
+  watch_desktop_apps: true,
+  desktop_watch_enabled: true,
+  desktop_scan_interval_sec: 120,
+  desktop_paths: {
+    cursor: "",
+    antigravity: "",
+    codex: "",
+    vscode_copilot: "",
+  },
+  notes_watch_dirs: [],
+  backup_destinations: [],
+  backup_interval_hours: 24,
+  verify_interval_days: 90,
+  backup_encrypt_sensitive: false,
+  archive_created_at: "",
+  last_media_migration_at: "",
+  media_migration_reminder_years: 5,
+  platform_stale_days: 14,
+  export_reminder_days: 120,
+  require_api_token: true,
+  api_token: "",
+  allowed_extension_id: "",
+  allowed_extension_ids: [],
+  auto_pin_first_extension: true,
+};
 
 export function createDefaultConfig(): AppConfig {
   return {
-    host: "127.0.0.1",
-    port: 18765,
-    archive_dir: path.resolve(PROJECT_ROOT, "AI_Archive"),
-    convert_images_to_webp: true,
-    webp_quality: 88,
-    save_raw_json: true,
-    desktop_watch_enabled: true,
-    desktop_poll_interval_sec: 30,
-    api_token: generateApiToken(),
-    require_api_token: true,
+    ...DEFAULT_CONFIG,
+    desktop_paths: { ...DEFAULT_CONFIG.desktop_paths },
+    notes_watch_dirs: [],
+    backup_destinations: [],
     allowed_extension_ids: [],
-    auto_pin_first_extension: true,
-    desktop_paths: getDefaultDesktopPaths(),
+    archive_created_at: todayTaipei(),
+    api_token: generateApiToken(),
   };
 }
 
-export function loadConfig(configPath: string = DEFAULT_CONFIG_PATH): AppConfig {
-  const cfg = createDefaultConfig();
+function sanitizeStringArray(val: unknown): string[] {
+  if (!Array.isArray(val)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of val) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed || trimmed.includes("\0") || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function parseExtensionIdList(rawIds: unknown, rawCsv: unknown): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushId = (s: unknown) => {
+    const cleaned = String(s || "").trim().toLowerCase();
+    if (!cleaned || !/^[a-z0-9_-]{8,64}$/i.test(cleaned) || seen.has(cleaned)) return;
+    seen.add(cleaned);
+    out.push(cleaned);
+  };
+  if (Array.isArray(rawIds)) {
+    for (const id of rawIds) pushId(id);
+  }
+  if (typeof rawCsv === "string") {
+    for (const part of rawCsv.split(",")) pushId(part);
+  }
+  return out;
+}
+
+export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
+  let merged: AppConfig = {
+    ...DEFAULT_CONFIG,
+    desktop_paths: { ...DEFAULT_CONFIG.desktop_paths },
+    notes_watch_dirs: [],
+    backup_destinations: [],
+    allowed_extension_ids: [],
+  };
   let needsSave = false;
 
   if (fs.existsSync(configPath)) {
     try {
       const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<AppConfig>;
-      if (typeof raw.host === "string" && raw.host.trim()) cfg.host = raw.host.trim();
-      if (typeof raw.port === "number" && Number.isFinite(raw.port)) cfg.port = raw.port;
-      if (typeof raw.archive_dir === "string" && raw.archive_dir.trim()) {
-        cfg.archive_dir = raw.archive_dir.trim();
-      }
-      if (typeof raw.convert_images_to_webp === "boolean") {
-        cfg.convert_images_to_webp = raw.convert_images_to_webp;
-      }
-      if (typeof raw.webp_quality === "number" && Number.isFinite(raw.webp_quality)) {
-        cfg.webp_quality = Math.max(50, Math.min(100, Math.round(raw.webp_quality)));
-      }
-      if (typeof raw.save_raw_json === "boolean") cfg.save_raw_json = raw.save_raw_json;
-      if (typeof raw.desktop_watch_enabled === "boolean") {
-        cfg.desktop_watch_enabled = raw.desktop_watch_enabled;
-      }
-      if (
-        typeof raw.desktop_poll_interval_sec === "number" &&
-        Number.isFinite(raw.desktop_poll_interval_sec)
-      ) {
-        cfg.desktop_poll_interval_sec = Math.max(10, Math.round(raw.desktop_poll_interval_sec));
-      }
-      if (typeof raw.api_token === "string" && raw.api_token.trim().length >= 16) {
-        cfg.api_token = raw.api_token.trim();
-      } else {
+      const desktopWatch =
+        typeof raw.desktop_watch_enabled === "boolean"
+          ? raw.desktop_watch_enabled
+          : typeof raw.watch_desktop_apps === "boolean"
+            ? raw.watch_desktop_apps
+            : DEFAULT_CONFIG.watch_desktop_apps;
+      const extIds = parseExtensionIdList(raw.allowed_extension_ids, raw.allowed_extension_id);
+      merged = {
+        ...DEFAULT_CONFIG,
+        ...raw,
+        watch_desktop_apps: desktopWatch,
+        desktop_watch_enabled: desktopWatch,
+        desktop_paths: {
+          ...DEFAULT_CONFIG.desktop_paths,
+          ...(raw.desktop_paths && typeof raw.desktop_paths === "object" ? raw.desktop_paths : {}),
+        },
+        notes_watch_dirs: sanitizeStringArray(raw.notes_watch_dirs),
+        backup_destinations: sanitizeStringArray(raw.backup_destinations),
+        allowed_extension_ids: extIds,
+        allowed_extension_id: extIds.join(","),
+      };
+      // Ensure new v3.0 defaults are applied cleanly when upgrading from older config.json
+      if (typeof raw.keep_original_images !== "boolean") {
+        merged.keep_original_images = true;
         needsSave = true;
       }
-      if (typeof raw.require_api_token === "boolean") {
-        cfg.require_api_token = raw.require_api_token;
-      } else {
+      if (!merged.archive_created_at) {
+        merged.archive_created_at = todayTaipei();
         needsSave = true;
-      }
-      if (Array.isArray(raw.allowed_extension_ids)) {
-        cfg.allowed_extension_ids = Array.from(
-          new Set(
-            raw.allowed_extension_ids
-              .map((id) => String(id || "").trim().toLowerCase())
-              .filter((id) => /^[a-z0-9_-]{8,64}$/.test(id))
-          )
-        );
-      } else {
-        needsSave = true;
-      }
-      if (typeof raw.auto_pin_first_extension === "boolean") {
-        cfg.auto_pin_first_extension = raw.auto_pin_first_extension;
-      } else {
-        needsSave = true;
-      }
-      if (raw.desktop_paths && typeof raw.desktop_paths === "object") {
-        cfg.desktop_paths = { ...cfg.desktop_paths, ...raw.desktop_paths };
       }
     } catch {
       needsSave = true;
@@ -144,13 +175,51 @@ export function loadConfig(configPath: string = DEFAULT_CONFIG_PATH): AppConfig 
     needsSave = true;
   }
 
-  if (needsSave) {
-    saveConfig(cfg, configPath);
+  if (!merged.archive_created_at) {
+    merged.archive_created_at = todayTaipei();
+    needsSave = true;
   }
-  return cfg;
+
+  if (!merged.api_token || typeof merged.api_token !== "string" || merged.api_token.trim().length < 16) {
+    merged.api_token = generateApiToken();
+    needsSave = true;
+  }
+
+  if (typeof merged.require_api_token !== "boolean") {
+    merged.require_api_token = true;
+    needsSave = true;
+  }
+
+  if (typeof merged.auto_pin_first_extension !== "boolean") {
+    merged.auto_pin_first_extension = true;
+    needsSave = true;
+  }
+
+  if (needsSave) {
+    saveConfig(merged, configPath);
+  }
+
+  return merged;
 }
 
-export function saveConfig(cfg: AppConfig, configPath: string = DEFAULT_CONFIG_PATH): void {
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  fs.writeFileSync(configPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf8");
+export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): void {
+  const extIds = parseExtensionIdList(cfg.allowed_extension_ids, cfg.allowed_extension_id);
+  const normalized: AppConfig = {
+    ...cfg,
+    allowed_extension_ids: extIds,
+    allowed_extension_id: extIds.join(","),
+    watch_desktop_apps: cfg.desktop_watch_enabled ?? cfg.watch_desktop_apps ?? true,
+    desktop_watch_enabled: cfg.desktop_watch_enabled ?? cfg.watch_desktop_apps ?? true,
+  };
+  fs.writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
+}
+
+/**
+ * Strips api_token before writing config.json into any backup archive or replica (A4 security rule).
+ * On restore, loadConfig() automatically regenerates a fresh random api_token.
+ */
+export function sanitizeConfigForBackup(cfg: Partial<AppConfig>): Record<string, unknown> {
+  const clone: Record<string, unknown> = { ...cfg };
+  delete clone.api_token;
+  return clone;
 }

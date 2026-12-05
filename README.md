@@ -1,54 +1,44 @@
-# AI Archive Suite — 本機全平台對話資料庫
+# AI Archive Suite v3.0.0 — 終身封存版（本機全平台個人對話資料庫）
 
-一套本機優先（Local-First）的跨平台 AI 與通訊對話歸檔系統：結合 **Node.js 22 內建 SQLite + FTS5 全文檢索**、**人類可讀 Markdown / `raw.json` 雙軌寫碟**、**WebP 圖片自動壓縮去重**、**只增不刪事件日誌（Audit Log）**、**桌面端 AI 本地監控**，以及 **Chrome 擴充功能即時側錄**。
+一套為數十年後仍可完整閱讀與獨立重建而設計的本機優先（Local-First）跨平台個人知識與對話封存系統：結合 **Node.js 22 內建 SQLite + FTS5 全文檢索**、**人類可讀 Markdown / `raw.json` 雙軌寫碟與零依賴重建**、**原圖原位元保真 (`keep_original_images`)**、**原始匯出檔唯讀保險庫 (`_imports_raw/`)**、**串流異地備份與定期 SHA-256 驗證**、**只增不刪事件日誌（Audit Log）**、**桌面端 AI 與個人筆記資料夾監控**，以及 **Chrome 擴充功能即時側錄**。
 
 ---
 
-## 核心功能
+## v3.0.0 終身封存版核心升級（F1–F4 / A1–A4 / B1–B4 / C1–C5）
 
-### 1. 真實雙軌持久化（重啟不遺失）
-- **SQLite 資料庫 (`AI_Archive/archive.db`)**：使用 Node.js 22 內建 `node:sqlite`（WAL 模式 + FTS5 全文索引），零原生編譯依賴。
-- **人類可讀檔案 (`AI_Archive/<platform>/<account>/<date>_<title>/`)**：每篇對話自動產出 `conversation.md`（含 YAML frontmatter、訊息時間、修改前版本紀錄與已刪除訊息封存區）與 `raw.json`。
-- **圖片自動壓縮去重 (`AI_Archive/_assets/`)**：透過 `sharp` 自動轉存 WebP、記錄真實 `width`/`height` 並以 SHA-256 去重。
-- **持久化設定檔 (`config.json`)**：WebP 畫質、是否保留 `raw.json`、桌面端監控路徑與掃描間隔全部持久化存碟。
+### 1. 檔案保真、零依賴重建與大檔匯入 (A1–A3)
+- **從資料夾完整重建資料庫 (`A1`)**：就算 `archive.db` 損毀或遺失，只要保留 `AI_Archive/` 資料夾即可透過 `npm run rebuild-db` 完整重建 SQLite 與 FTS5 索引（優先讀 `raw.json`，無 `raw.json` 時自動降級解析 `conversation.md`）。系統並內建每週一次「臨時 DB 重建比對驗證」。
+- **圖片預設保留原檔 (`A2`)**：`keep_original_images` 預設為 `true`，所有圖片按原格式、原位元組（bit-exact）永久存於 `AI_Archive/_assets/`，並可選產生衍生 `.webp` 縮圖供儀表板預覽。
+- **百 MB 以上大檔匯入與原始檔保險庫 (`A3`)**：`/api/import` 改用磁碟串流暫存（上限 4 GB，不再吃爆記憶體），另提供 CLI `npm run import -- <檔案路徑>`。所有匯入的官方原始 ZIP / JSON / HTML / TXT 均以原位元組唯讀（`0444`）保存於 `AI_Archive/_imports_raw/<platform>/` 並記錄 SHA-256。
 
-### 2. 發送／修改／刪除時間追蹤、中文全文檢索與本機安全防護 (v2.3.0)
-- **全平台精確時間戳（JSON + SSE 串流 + XHR / `batchexecute`）**：
-  - 網頁擴充功能以唯讀 MAIN-world 攔截器覆蓋 10 大 AI 平台：不只解析歷史 JSON，也攔截新訊息送出（POST / `text/event-stream` SSE）與 Google `batchexecute`/XHR（Gemini、AI Studio），優先標記精確來源時間（`timestamp_source: "source"`），無法取得時誠實標記首次側錄時間（`timestamp_source: "captured"`）。
-  - 官方匯入檔保留原始精確時間戳，並在合併時自動將 `"captured"` 升級補齊為官方精確時間（`timestamp_enriched`）。
-- **只增不刪與防誤刪機制**：
-  - **防 AI 串流誤刪**：偵測串流中自動延遲擷取，後端採雙重快照冷卻期（2-strike）確認刪除，並記錄「最後看到 `last_seen_at` ～ 偵測消失 `deleted_at`」誠實區間。
-  - **長對話虛擬捲動保護**：捲動中產生的部分快照絕不直接確認刪除；僅針對位於可視區間內的缺席訊息累計「待確認刪除」標記，回到完整視圖時立即加速確認。
-  - **安全側邊欄整篇刪除偵測**：僅在側邊欄未收合、未搜尋過濾時比對；未完整載入時採「可視時間視窗保護」，絕不誤刪超出懶載入範圍的舊對話。
-  - **修改版本歷史**：訊息修改自動保留最多 20 筆 `previous_versions` 並記錄 `message_edited` 事件。
-- **中文與多語全文檢索**：3 字以上中文自動命中 SQLite FTS5 `trigram` 索引（支援 BM25 排序與高亮摘要）；1–2 字短詞與 `%`/`_` 等符號採跳脫 `LIKE ... ESCAPE '\'` 並產出安全高亮摘要。
-- **完整分頁時間軸與無截斷匯出**：Web UI 支援「載入更多紀錄」分頁瀏覽完整對話歷史，`/api/export/events` 採分頁迴圈無截斷匯出完整 JSONL。
-- **本機深度安全防護**：
-  - **全端點 Token 驗證 + Host 標頭檢查**：所有讀取（`/api/conversations`、`/api/stats`、`/api/events`、`/api/export/*`、`/api/assets/*`）與寫入端點皆強制驗證 `X-Archive-Token`；本機模式嚴格驗證 `Host` 為 `127.0.0.1` / `localhost` / `[::1]` 加實際埠號，阻斷 DNS rebinding。
-  - **擴充 ID 自動鎖定（TOFU + 白名單）**：`/api/auth/token` 首次配對後自動鎖定您的擴充 ID（可於 Dashboard「儲存設定」檢視或管理 `allowed_extension_ids`），避免其他已安裝擴充讀取您的 Token。
-  - **防 XSS 搜尋摘要 + 嚴格 CSP + 連結白名單**：搜尋摘要先由後端以私有標記字元與 HTML 跳脫處理，前端再以純 DOM 節點渲染；儀表板套用每次請求隨機 `nonce` 的嚴格 CSP，附件端點加上 `sandbox` 隔離，外部連結僅允許 `http://` 與 `https://`。
+### 2. 完整異地備份、SHA-256 驗證與長期可讀性 (F1–F2, A4, B1–B4)
+- **真正完整的非阻塞串流備份 (`F1 + F2`)**：無論是瀏覽器一鍵下載 ZIP（`GET /api/backup`）或本機異地鏡像（`POST /api/backup/run`），均完整涵蓋 `archive.db`（WAL 安全快照）、所有 `conversation.md`、`raw.json`、`_assets/`、`_imports_raw/`、`README_FOR_FUTURE_ME.md`、已剝離 `api_token` 的 `config.json` 與逐檔 SHA-256 `backup_manifest.json`，全程非同步分塊串流不阻塞主執行緒。
+- **排程異地備份、每季雜湊抽檢與 5 年介質遷移提醒 (`A4`)**：
+  - 於「儲存設定」填入一或多個異地目標路徑（例如外接硬碟、NAS 或雲端同步夾），即可定時鏡像備份並每 90 天逐檔驗證 SHA-256，偵測到遺失或位元損毀（bit-rot）時立即在儀表板與 Windows 系統匣發出紅色嚴重警示。
+  - 可選開啟敏感對話子集加密（搭配環境變數 `ARCHIVE_BACKUP_PASSPHRASE`，採標準 AES-256-GCM + scrypt 封裝）。
+  - 距建庫或上次介質遷移滿 5 年時自動提醒複製資料至新硬碟並標記已遷移。
+- **給 20 年後自己的說明文件與 Schema 版本號 (`B1`)**：自動於 `AI_Archive/README_FOR_FUTURE_ME.md` 維護純文字繁中指南（含資料夾結構、SQLite 表格定義、Node.js 與相依套件版本、無本程式時獨立閱讀與還原教學）；`schema_version: 3` 統一寫入 SQLite `PRAGMA user_version`、`conversation.md` frontmatter、`raw.json` 與 `backup_manifest.json`。
+- **各平台蒐集健康監控與官方匯出提醒 (`B2 + B3`)**：於「封存維護中心」檢視每個平台最後蒐集時間、每週訊息量、瀏覽器擴充零訊息異常事件，當常用平台超過設定天數（預設 14 天）無新資料、或官方資料包超過 120 天未匯入時發出提醒。
+- **串流化數位分身語料匯出 (`B4`)**：`/api/export/corpus` 採分頁串流寫出 JSONL，支援依 **人生階段**、**台北時間起訖日期**、**平台**、**排除敏感訊息（預設開啟）** 與 **隱私脫敏（C5）** 篩選匯出。
 
-### 3. 進階紀錄、備份與敏感保護 (v2.4.0)
-- **一鍵備份 (ZIP) 與完整性檢查**：
-  - 啟動時自動執行 SQLite `PRAGMA integrity_check`，儀表板頂部即時顯示狀態，並可於「儲存設定」手動重檢（`GET /api/integrity`）。
-  - 儀表板一鍵下載完整備份 ZIP（`GET /api/backup`），使用 WAL 安全快照 `VACUUM INTO` 打包 `archive.db`、`_assets/**`、`config.json` 與 `backup_manifest.json`。
-- **模型、系統指令與參數紀錄**：
-  - 保留對話層級 `model_name`、`system_prompt`、`custom_instructions`、`project_name`（GPT / Project / Gem）與 `model_params`（`temperature`、`top_p`、`top_k`、`max_output_tokens`、`thinking_budget`），以及每則訊息的 `model_name`。
-  - Google AI Studio 與其他 9 大平台同時透過 DOM 與唯讀網路攔截器擷取；*實務提醒：由於各家網頁前端與 `batchexecute` 結構會持續微調，建議在真實 Chrome 中抽測實際 AI Studio / 平台頁面確認欄位命中率。*
-- **敏感資訊偵測標記（保真不遮蔽）與排除**：
-  - 自動偵測 `sk-`、`sk-ant-`、`AIza`、`ghp_`、`AKIA`、PEM 私鑰、JWT 等密鑰樣式並加上警告標記（**絕不自動遮蔽原檔**，維持封存保真度）。
-  - 儀表板支援「僅看敏感」篩選；語料匯出（Corpus ETL）預設勾選「排除含敏感資訊的訊息」（`exclude_sensitive=1`），避免密鑰外洩進訓練語料。
-  - Chrome 擴充彈窗支援 **依平台排除** 與 **排除目前對話**（排除後停止自動存檔，仍可手動點擊立即備份）。
-- **引用來源（Citations）**：
-  - 保留 AI 搜尋／接地來源連結（僅限安全 `http://` / `https://`），於 SQLite、`conversation.md`、`raw.json` 與儀表板訊息下方整齊呈現。
-- **ChatGPT 匯入保留所有分支**：
-  - 官方匯入檔解析 `mapping` 樹狀結構時，除主線外一併完整保留所有重新生成或編輯提問後的旁支回應（`branches`），支援 FTS5 全文檢索、`conversation.md` 附錄與儀表板摺疊檢視。
+### 3. 個人回憶瀏覽、標註與寫作整合 (C1–C5)
+- **按日期瀏覽（台北時間 `Asia/Taipei`）(`C1`)**：跨所有 AI 對話、通訊軟體與個人筆記依日期時間軸閱讀當天一切互動，並誠實標註僅有側錄時間（`captured`）的訊息。
+- **人生階段標籤 (`C2`)**：自訂日期區間標籤（如「大學時期」「創業第一年」），自動標示在日期瀏覽頁並可直接用於語料篩選匯出。
+- **跨平台人物清單 (`C3`)**：將同一人在 LINE、Instagram、Discord、Messenger 的不同暱稱合併歸戶並加上關係備註，附「前 20 名尚未歸戶的常見發言人」自動建議。
+- **個人寫作與筆記資料夾監控 (`C4`)**：在「儲存設定」加入本地筆記資料夾（如 Obsidian vault、日記夾），自動監控 `.md`、`.txt` 與 `.docx` 並以 `notes` 平台入庫；每次編輯均自動保留 `previous_versions` 完整修改史。
+- **語料匯出選擇性隱私脫敏 (`C5`)**：僅於匯出當下將手機號碼、Email、`@帳號`/ID 與人物清單中的第三人稱呼替換為 `[PHONE]`、`[EMAIL]`、`[HANDLE]`、`[PERSON_N]`，**絕不更動資料庫與原始封存檔**。
 
-### 4. 全平台支援
-- **Chrome 擴充即時側錄（10 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50` 含側邊欄 ID 比對、歷史批次備份與檔案上傳卡)、**Google AI Studio**（含系統指令／模型／參數擷取與新對話草稿穩定 ID）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
-- **桌面端本地監控（真實檔案掃描）**：Cursor (`state.vscdb`)、Antigravity (`.gemini/antigravity/brain`)、Codex (`.codex/sessions/*.jsonl`)、VS Code Copilot (`workspaceStorage/*/chatSessions/*.json`)。
-- **官方備份匯入（JSON / ZIP / HTML / TXT）**：ChatGPT（含完整分支、模型、系統/自訂指令與引用來源）、Claude、DeepSeek (v2/v3)、Grok、Qwen、Google Takeout (Gemini / AI Mode / 我的活動)、Meta (IG / FB / Messenger 含 Mojibake 修復)、Discord (官方資料包 ZIP / DiscordChatExporter JSON)、LINE (`.txt`)、Chrome History、AI Archive `raw.json`。
-- **數位分身語料匯出 (Corpus ETL)**：一鍵匯出 `corpus_self_only.jsonl`（純本人發言＋上一句 `prompt_context`）與 `corpus_all.jsonl`（預設自動排除含敏感資訊訊息）。
+### 4. 安全防護、防誤刪與高精度紀錄 (F3–F4, v2.3–v2.4)
+- **低誤報敏感偵測與嚴格參數白名單 (`F3 + F4`)**：修復程式變數（如 `os.environ["DB_PASSWORD"]`、`process.env.API_KEY`）造成的假陽性，只標記真正的密鑰／密碼字面值且絕不遮蔽原檔；`model_params` 嚴格僅保留標準模型參數白名單。
+- **全平台精確時間戳 + 2-strike 防串流誤刪 + 虛擬捲動保護 + 安全側邊欄刪除比對**：保留發送／修改／刪除時間與 `previous_versions`，ChatGPT 官方匯入完整保留所有重新生成與編輯旁支（`branches`）及引用來源（`citations`）。
+- **本機縱深防禦**：全端點 `X-Archive-Token` 驗證、嚴格 `Host` 標頭防 DNS Rebinding、Chrome 擴充 ID 自動鎖定（TOFU）、每次請求隨機 `nonce` 嚴格 CSP、搜尋摘要安全跳脫防 XSS、附件 `sandbox` 隔離，且所有備份內之 `config.json` 自動剝離 `api_token`。
+
+---
+
+## 支援平台
+- **Chrome 擴充即時側錄（10 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50`)、Google AI Studio（含系統指令／模型／參數）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
+- **桌面端與筆記監控**：Cursor、Antigravity、Codex、VS Code Copilot，以及自訂本地筆記資料夾（`.md` / `.txt` / `.docx`）。
+- **官方備份匯入（支援百 MB～4 GB 檔案）**：ChatGPT（含分支與引用）、Claude、DeepSeek、Grok、Qwen、Google Takeout、Meta (IG / FB / Messenger)、Discord、LINE (`.txt`)、Chrome History、AI Archive `raw.json`。
 
 ---
 
@@ -60,27 +50,35 @@
    ```bash
    npm install
    ```
-2. **啟動本機後台**（預設安全綁定 `127.0.0.1:18765`，僅允許本機與已鎖定的 Chrome 擴充連線）：
-   - **推薦（24 小時系統匣常駐＋開機自啟）**：雙擊 **`install_autostart.bat`**（會登錄 Windows 工作排程器並立即啟動系統匣圖示 `tray_daemon.ps1`，含斷線自動重啟、右鍵快速開儀表板／封存夾；純無圖示背景請執行 `install_autostart.bat --headless`，移除請執行 `install_autostart.bat --uninstall`）。
+2. **啟動本機後台**（預設安全綁定 `127.0.0.1:18765`）：
+   - **推薦（24 小時系統匣常駐＋開機自啟＋維護警示通知）**：雙擊 **`install_autostart.bat`**（登錄 Windows 工作排程器並啟動 `tray_daemon.ps1`，支援斷線重啟、每 10 分鐘輪詢維護警示並跳出系統匣氣球通知，右鍵可一鍵執行異地備份與雜湊驗證；純無圖示背景請執行 `install_autostart.bat --headless`，移除請執行 `install_autostart.bat --uninstall`）。
    - **單次啟動系統匣**：雙擊 **`start_tray.vbs`**。
    - **前景終端機模式**：雙擊 **`start_local.bat`** 或執行 `npm start`。
    啟動後瀏覽器開啟 `http://127.0.0.1:18765` 即可使用 Dashboard。
 3. **安裝 Chrome 擴充功能**：
    - 開啟 `chrome://extensions/` → 右上角開啟「開發人員模式」
    - 點擊「載入未封裝項目」→ 選擇本專案的 `chrome_extension` 資料夾
-   - 擴充首次連線會自動與本機後台配對並鎖定本擴充 ID（可於 Dashboard「儲存設定」檢視或調整），自動偵測 `18765 / 3000` 埠口（支援 500 筆智慧壓縮離線佇列與容量警示）
+   - 擴充首次連線會自動與本機後台配對並鎖定本擴充 ID（可於 Dashboard「儲存設定」檢視或管理）。
 
 ---
 
-## 測試與開發指令
+## CLI 維護與測試指令
 
 ```bash
-# 執行自動化測試（持久化、WebP、防誤刪、安全防護 XSS/Host/Auth/Extension ID、CJK 搜尋、桌面端監控）
+# 從 AI_Archive/ 資料夾重建 archive.db（無須舊 DB）
+npm run rebuild-db
+# 可選參數：npm run rebuild-db -- --archive ./AI_Archive --out ./AI_Archive/archive.db
+
+# 命令列匯入大型官方資料包（不經瀏覽器上傳，支援 GB 級檔案並自動進 _imports_raw/ 保險庫）
+npm run import -- "D:\Downloads\takeout.zip" --platform auto --account default
+
+# 執行完整自動化測試（涵蓋 v2.2–v3.0 全部功能與安全驗證）
 npm test
 
 # TypeScript 型別檢查
 npm run build
 
-# 雲端預覽模式（綁定 0.0.0.0:3000 — 僅供預覽開發，含真實私密資料時請務必改用 npm start）
+# 雲端預覽模式（綁定 0.0.0.0:3000 — 僅供預覽開發，存放真實私密資料時請務必改用 npm start）
 npm run dev
 ```
+

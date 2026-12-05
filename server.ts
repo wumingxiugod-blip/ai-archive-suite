@@ -1,45 +1,97 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import express from "express";
-import type { NextFunction, Request, Response } from "express";
 import cors from "cors";
+import express from "express";
 import multer from "multer";
-import { DEFAULT_CONFIG_PATH, loadConfig, saveConfig } from "./src/config.ts";
+import { streamArchiveBackupZip } from "./src/backup.ts";
+import { CONFIG_PATH, loadConfig, saveConfig } from "./src/config.ts";
 import type { AppConfig } from "./src/config.ts";
-import { ArchiveStorage } from "./src/storage.ts";
-import type { AttachmentInput, ConversationBranch, MessageInput } from "./src/storage.ts";
-import { sanitizeCitations } from "./src/detectors.ts";
-import { importArchiveBytes } from "./src/importers.ts";
+import { importArchiveFile } from "./src/importers.ts";
+import { MaintenanceScheduler } from "./src/scheduler.ts";
+import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
+import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
+import type { MessageInput, UpsertConversationParams } from "./src/storage.ts";
+import { todayTaipei } from "./src/time.ts";
 import { DesktopWatcherManager } from "./src/watchers.ts";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-export const APP_VERSION = "2.4.0";
-export const MIN_NODE_MAJOR = 22;
-export const MIN_NODE_MINOR = 13;
+export const APP_VERSION = "3.0.0";
+const MIN_NODE_MAJOR = 22;
+const MIN_NODE_MINOR = 13;
 
 export function checkMinimumNodeVersion(versionStr: string = process.versions.node): {
   ok: boolean;
   current: string;
   required: string;
 } {
-  const clean = String(versionStr || "").replace(/^v/i, "");
-  const parts = clean.split(".").map((n) => Number.parseInt(n, 10) || 0);
-  const major = parts[0] || 0;
-  const minor = parts[1] || 0;
-  const ok =
-    major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
+  const [major, minor] = String(versionStr || "")
+    .replace(/^v/i, "")
+    .split(".")
+    .map((n) => Number(n) || 0);
+  const ok = major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
   return {
     ok,
-    current: clean,
+    current: versionStr,
     required: `${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0`,
   };
 }
 
-function safeTokenEquals(a: string, b: string): boolean {
+function verifyNodeRuntime(): void {
+  const chk = checkMinimumNodeVersion(process.versions.node);
+  if (!chk.ok) {
+    console.error(
+      `[AI Archive] 需要 Node.js >= ${chk.required}（目前為 ${chk.current}），否則內建 node:sqlite 無法免旗標執行。`
+    );
+    process.exit(1);
+  }
+}
+
+function isLoopbackHost(host: string): boolean {
+  const h = (host || "").trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1";
+}
+
+export function isAllowedHostHeader(
+  rawHostHeader: string | undefined,
+  expectedPortOrStrict: number | boolean
+): boolean {
+  if (expectedPortOrStrict === false) return true;
+  if (!rawHostHeader) return false;
+  const trimmed = rawHostHeader.trim().toLowerCase();
+  let hostOnly = trimmed;
+  let portPart = "";
+  const ipv6Match = /^\[([^\]]+)\](?::(\d+))?$/.exec(trimmed);
+  if (ipv6Match) {
+    hostOnly = ipv6Match[1];
+    portPart = ipv6Match[2] || "";
+  } else {
+    const colonIdx = trimmed.lastIndexOf(":");
+    if (colonIdx > 0 && /^\d+$/.test(trimmed.slice(colonIdx + 1))) {
+      hostOnly = trimmed.slice(0, colonIdx);
+      portPart = trimmed.slice(colonIdx + 1);
+    }
+  }
+  const isLoop = hostOnly === "127.0.0.1" || hostOnly === "localhost" || hostOnly === "::1";
+  if (!isLoop) return false;
+  if (typeof expectedPortOrStrict === "number" && expectedPortOrStrict > 0) {
+    return portPart === String(expectedPortOrStrict);
+  }
+  return true;
+}
+
+function extractExtensionId(origin: string): string | null {
+  const match = /^chrome-extension:\/\/([a-z0-9_-]{8,64})$/i.exec(origin.trim());
+  return match ? match[1].toLowerCase() : null;
+}
+
+function isAllowedLoopbackOrigin(origin: string): boolean {
+  return /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin.trim());
+}
+
+function safeTimingEqual(a: string, b: string): boolean {
   if (!a || !b) return false;
   const bufA = Buffer.from(a, "utf8");
   const bufB = Buffer.from(b, "utf8");
@@ -47,421 +99,597 @@ function safeTokenEquals(a: string, b: string): boolean {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function parseExtensionOrigin(
-  origin: string | undefined
-): { scheme: "chrome-extension" | "moz-extension"; id: string } | null {
-  const raw = String(origin || "").trim();
-  const m = /^(chrome-extension|moz-extension):\/\/([a-z0-9_-]{8,64})$/i.exec(raw);
-  if (!m) return null;
-  return {
-    scheme: m[1].toLowerCase() as "chrome-extension" | "moz-extension",
-    id: m[2].toLowerCase(),
-  };
+function sanitizeIncomingMessages(rawMessages: unknown): MessageInput[] {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages
+    .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+    .map((m) => {
+      const cleanAtts = Array.isArray(m.attachments)
+        ? (m.attachments as Array<Record<string, unknown>>)
+            .filter((a) => Boolean(a && typeof a === "object"))
+            .map((a) => ({
+              // Security: NEVER allow untrusted HTTP callers to specify local_path
+              data_url: typeof a.data_url === "string" ? a.data_url : undefined,
+              mime: typeof a.mime === "string" ? a.mime : undefined,
+              filename: typeof a.filename === "string" ? a.filename : undefined,
+              alt: typeof a.alt === "string" ? a.alt : undefined,
+              original_url: typeof a.original_url === "string" ? a.original_url : undefined,
+              relpath: typeof a.relpath === "string" ? a.relpath : undefined,
+              sha256: typeof a.sha256 === "string" ? a.sha256 : undefined,
+            }))
+        : undefined;
+      return {
+        role: typeof m.role === "string" ? m.role : undefined,
+        speaker: typeof m.speaker === "string" ? m.speaker : undefined,
+        content: typeof m.content === "string" ? m.content : undefined,
+        content_md: typeof m.content_md === "string" ? m.content_md : undefined,
+        created_at: typeof m.created_at === "string" ? m.created_at : undefined,
+        timestamp_source:
+          m.timestamp_source === "source" || m.timestamp_source === "captured"
+            ? m.timestamp_source
+            : undefined,
+        platform_msg_id: typeof m.platform_msg_id === "string" ? m.platform_msg_id : undefined,
+        model_name: typeof m.model_name === "string" ? m.model_name : undefined,
+        citations: Array.isArray(m.citations) ? (m.citations as MessageInput["citations"]) : undefined,
+        attachments: cleanAtts,
+      };
+    });
 }
 
-export function isAllowedHostHeader(
-  hostHeader: string | undefined,
-  expectedPort: number
-): boolean {
-  const raw = String(hostHeader || "").trim().toLowerCase();
-  if (!raw) return false;
-  // Match loopback hosts only: 127.0.0.1, localhost, [::1] with optional :port
-  const m = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/.exec(raw);
-  if (!m) return false;
-  const reqPort = m[2] ? Number.parseInt(m[2], 10) : 80;
-  if (!Number.isFinite(reqPort) || reqPort < 1 || reqPort > 65535) return false;
-  if (expectedPort > 0) {
-    return reqPort === expectedPort;
+function parsePathList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw
+      .map((s) => String(s || "").trim())
+      .filter((s) => Boolean(s) && !s.includes("\0"));
   }
-  return true;
-}
-
-function sanitizeHttpAttachments(raw: unknown): AttachmentInput[] {
-  if (!Array.isArray(raw)) return [];
-  const safe: AttachmentInput[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    // Never accept local_path or raw_bytes from untrusted HTTP payloads (blocks local file read)
-    const entry: AttachmentInput = {};
-    if (typeof obj.data_url === "string" && obj.data_url.startsWith("data:")) {
-      entry.data_url = obj.data_url;
-    }
-    if (typeof obj.mime === "string") entry.mime = obj.mime.slice(0, 120);
-    if (typeof obj.filename === "string") entry.filename = obj.filename.slice(0, 200);
-    if (typeof obj.alt === "string") entry.alt = obj.alt.slice(0, 500);
-    if (typeof obj.original_url === "string") entry.original_url = obj.original_url.slice(0, 2000);
-    if (typeof obj.relpath === "string" && obj.relpath.startsWith("_assets/") && !obj.relpath.includes("..")) {
-      entry.relpath = obj.relpath;
-    }
-    if (typeof obj.sha256 === "string" && /^[a-f0-9]{64}$/i.test(obj.sha256)) {
-      entry.sha256 = obj.sha256.toLowerCase();
-    }
-    if (entry.data_url || entry.relpath) {
-      safe.push(entry);
-    }
+  if (typeof raw === "string") {
+    return raw
+      .split(/[\r\n]+/)
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && !s.includes("\0"));
   }
-  return safe;
+  return [];
 }
 
-export function createArchiveApp(options: {
-  config: AppConfig;
-  storage: ArchiveStorage;
-  watcherMgr: DesktopWatcherManager;
-  host: string;
-  port: number;
+export function createApp(options?: {
+  config?: AppConfig;
   configPath?: string;
+  storage?: ArchiveStorage;
+  watcherMgr?: DesktopWatcherManager;
+  host?: string;
+  port?: number;
+  enableWatcher?: boolean;
+  strictLoopback?: boolean;
 }) {
-  const { config, storage, watcherMgr, host, port } = options;
-  const configPath = options.configPath || DEFAULT_CONFIG_PATH;
-  const isCloudPreview = host === "0.0.0.0";
+  const configPath = options?.configPath || CONFIG_PATH;
+  let cfg: AppConfig = options?.config || loadConfig(configPath);
+  const effectiveHost = options?.host || cfg.host || "127.0.0.1";
+  const effectivePort = options?.port ?? 0;
+  const strictLoopback = options?.strictLoopback ?? isLoopbackHost(effectiveHost);
+
+  const storage =
+    options?.storage ||
+    new ArchiveStorage({
+      archive_dir: cfg.archive_dir,
+      convert_images_to_webp: cfg.convert_images_to_webp,
+      keep_original_images: cfg.keep_original_images,
+      webp_quality: cfg.webp_quality,
+      save_raw_json: cfg.save_raw_json,
+    });
+
+  const watcher = options?.watcherMgr || new DesktopWatcherManager(cfg, storage);
+  const scheduler = new MaintenanceScheduler(storage, () => cfg, configPath);
+
+  const getAllowedExtIds = (): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const add = (val: string) => {
+      const cleaned = val.trim().toLowerCase();
+      if (cleaned && !seen.has(cleaned)) {
+        seen.add(cleaned);
+        out.push(cleaned);
+      }
+    };
+    if (Array.isArray(cfg.allowed_extension_ids)) {
+      for (const id of cfg.allowed_extension_ids) add(String(id || ""));
+    }
+    if (typeof cfg.allowed_extension_id === "string" && cfg.allowed_extension_id) {
+      for (const part of cfg.allowed_extension_id.split(",")) add(part);
+    }
+    return out;
+  };
 
   const app = express();
   app.disable("x-powered-by");
 
-  const upload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 100 * 1024 * 1024 },
-  });
-
-  // 1. Baseline security headers on every response
-  app.use((_req: Request, res: Response, next: NextFunction) => {
+  // 1. DNS Rebinding protection: enforce loopback Host header (and exact port when known) when bound locally
+  app.use((req, res, next) => {
+    const hostCheckArg: number | boolean = strictLoopback
+      ? effectivePort > 0
+        ? effectivePort
+        : true
+      : false;
+    if (!isAllowedHostHeader(req.headers.host, hostCheckArg)) {
+      res.status(403).json({ detail: "Forbidden Host header" });
+      return;
+    }
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
-    res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
-    if (!isCloudPreview) {
-      res.setHeader("X-Frame-Options", "SAMEORIGIN");
+    if (strictLoopback) {
+      res.setHeader("X-Frame-Options", "DENY");
     }
     next();
   });
 
-  // 2. Host header validation in local mode to block DNS rebinding attacks
-  if (!isCloudPreview) {
-    app.use((req: Request, res: Response, next: NextFunction) => {
-      const reqHost = req.header("host");
-      if (!isAllowedHostHeader(reqHost, port)) {
-        res.status(403).json({
-          detail: "Forbidden: invalid Host header (DNS rebinding protection).",
-        });
-        return;
-      }
-      next();
-    });
-  }
-
-  function isExtensionAllowed(extId: string): boolean {
-    const allowlist = Array.isArray(config.allowed_extension_ids)
-      ? config.allowed_extension_ids
-      : [];
-    if (allowlist.length === 0) return true;
-    return allowlist.includes(extId);
-  }
-
-  function isAllowedOrigin(origin: string | undefined, req: Request): boolean {
+  // 2. Scoped CORS: allow loopback origins and pinned Chrome extension origin
+  const isOriginAllowed = (origin: string | undefined): boolean => {
     if (!origin) return true;
-    if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(origin)) {
-      return true;
+    if (!strictLoopback) return true;
+    if (isAllowedLoopbackOrigin(origin)) return true;
+    const extId = extractExtensionId(origin);
+    if (!extId) return false;
+    const allowedList = getAllowedExtIds();
+    if (allowedList.length > 0) {
+      return allowedList.includes(extId);
     }
-    const ext = parseExtensionOrigin(origin);
-    if (ext) {
-      return isExtensionAllowed(ext.id);
-    }
-    if (isCloudPreview) {
-      // In cloud preview mode, allow only exact same-host origins (never wildcard *)
-      try {
-        const originHost = new URL(origin).host.toLowerCase();
-        const forwardedHost = String(req.header("x-forwarded-host") || req.header("host") || "")
-          .split(",")[0]
-          .trim()
-          .toLowerCase();
-        if (forwardedHost && originHost === forwardedHost) {
-          return true;
-        }
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
+    return true;
+  };
 
-  app.use((req: Request, res: Response, next: NextFunction) => {
-    const reqOrigin = req.header("origin");
-    if (reqOrigin && !isAllowedOrigin(reqOrigin, req)) {
-      res.status(403).json({
-        detail: `Forbidden: origin '${reqOrigin}' is not allowed.`,
-      });
-      return;
-    }
+  app.use(
     cors({
       origin: (origin, callback) => {
-        callback(null, isAllowedOrigin(origin, req));
+        if (isOriginAllowed(origin)) {
+          callback(null, true);
+        } else {
+          callback(null, false);
+        }
       },
+      credentials: false,
       allowedHeaders: ["Content-Type", "X-Archive-Token", "Authorization"],
-    })(req, res, next);
+      exposedHeaders: [
+        "X-Record-Count",
+        "X-Excluded-Sensitive",
+        "X-Backup-Files",
+        "X-Integrity-Ok",
+        "Content-Disposition",
+      ],
+    })
+  );
+
+  app.use(express.json({ limit: "60mb" }));
+
+  // A3: Disk-backed upload storage supporting large official exports (up to 4 GB)
+  const uploadTmpDir = path.join(os.tmpdir(), "ai-archive-uploads");
+  fs.mkdirSync(uploadTmpDir, { recursive: true });
+  const upload = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => cb(null, uploadTmpDir),
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || "").replace(/[^a-zA-Z0-9.]/g, "").slice(0, 10);
+        cb(null, `upload_${Date.now()}_${crypto.randomBytes(6).toString("hex")}${ext}`);
+      },
+    }),
+    limits: { fileSize: 4 * 1024 * 1024 * 1024 },
   });
 
-  app.use(express.json({ limit: "50mb" }));
-
-  function requireApiToken(req: Request, res: Response, next: NextFunction): void {
-    if (!config.require_api_token) {
-      next();
-      return;
-    }
-    const headerToken = (req.header("x-archive-token") || "").trim();
-    const authHeader = (req.header("authorization") || "").trim();
+  const requireApiToken: express.RequestHandler = (req, res, next) => {
+    const headerToken = String(req.headers["x-archive-token"] || "").trim();
+    const authHeader = String(req.headers.authorization || "").trim();
     const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
       ? authHeader.slice(7).trim()
       : "";
-    const provided = headerToken || bearerToken;
-
-    if (!safeTokenEquals(provided, config.api_token)) {
-      res.status(401).json({
-        detail: "Unauthorized: missing or invalid X-Archive-Token header.",
-      });
+    const candidate = headerToken || bearerToken;
+    if (!candidate || !safeTimingEqual(candidate, cfg.api_token)) {
+      res.status(401).json({ detail: "Unauthorized: missing or invalid X-Archive-Token" });
       return;
     }
     next();
-  }
+  };
 
-  const webIndexPath = path.resolve(__dirname, "public", "index.html");
+  // ==================== Health & Auth Bootstrap ====================
 
-  app.get("/", (_req: Request, res: Response) => {
-    if (!fs.existsSync(webIndexPath)) {
-      res.type("html").send("<h1>AI Archive Suite Daemon Running</h1>");
-      return;
-    }
-    // Inject same-origin API token + per-request CSP nonce into Dashboard HTML
-    const rawHtml = fs.readFileSync(webIndexPath, "utf8");
-    const safeToken = config.api_token.replace(/[^a-zA-Z0-9_-]/g, "");
-    const cspNonce = crypto.randomBytes(16).toString("base64");
-    const injected = rawHtml
-      .replace(
-        "</head>",
-        `  <meta name="ai-archive-token" content="${safeToken}" />\n</head>`
-      )
-      .replace("<script>", `<script nonce="${cspNonce}">`);
-
-    const cspDirectives = [
-      "default-src 'self'",
-      `script-src 'nonce-${cspNonce}'`,
-      "style-src 'self' 'unsafe-inline'",
-      "img-src 'self' data: blob:",
-      "connect-src 'self'",
-      "object-src 'none'",
-      "base-uri 'none'",
-      "form-action 'self'",
-    ];
-    if (!isCloudPreview) {
-      cspDirectives.push("frame-ancestors 'self'");
-    }
-    res.setHeader("Content-Security-Policy", cspDirectives.join("; "));
-    res.setHeader("Cache-Control", "no-store");
-    res.type("html").send(injected);
-  });
-
-  // Minimal health check (never leaks local filesystem paths without auth)
-  app.get("/api/health", (_req: Request, res: Response) => {
+  app.get("/api/health", (_req, res) => {
     res.json({
       status: "ok",
       version: APP_VERSION,
-      host,
-      port,
-      webp_enabled: storage.convert_images_to_webp,
-      auth_required: config.require_api_token,
+      schema_version: ARCHIVE_SCHEMA_VERSION,
+      integrity_ok: storage.lastIntegrityCheck.ok,
       db_integrity_ok: storage.lastIntegrityCheck.ok,
     });
   });
 
-  // On-demand SQLite PRAGMA integrity_check
-  app.get("/api/integrity", requireApiToken, (_req: Request, res: Response) => {
-    const result = storage.checkIntegrity();
-    res.setHeader("Cache-Control", "no-store");
-    res.json(result);
+  app.get("/api/auth/token", (req, res) => {
+    const origin = String(req.headers.origin || "");
+    const extId = extractExtensionId(origin);
+    if (!extId) {
+      res.status(403).json({
+        detail: "Token bootstrap is restricted to the pinned Chrome extension origin.",
+      });
+      return;
+    }
+
+    const allowedList = getAllowedExtIds();
+    if (allowedList.length > 0) {
+      if (!allowedList.includes(extId)) {
+        res.status(403).json({
+          detail:
+            "此擴充功能 ID 不在允許清單中。如需授權，請於本機儀表板「儲存設定」中更新允許的擴充 ID。",
+        });
+        return;
+      }
+    } else if (cfg.auto_pin_first_extension !== false) {
+      cfg.allowed_extension_ids = [extId];
+      cfg.allowed_extension_id = extId;
+      saveConfig(cfg, configPath);
+    }
+
+    res.json({
+      api_token: cfg.api_token,
+      token: cfg.api_token,
+      pinned_extension_id: extId,
+      extension_id: extId,
+      pinned: true,
+    });
   });
 
-  // One-click WAL-safe online backup ZIP (VACUUM INTO archive.db + _assets + config.json + manifest)
-  app.get("/api/backup", requireApiToken, (_req: Request, res: Response) => {
+  // ==================== Integrity, Backup & Maintenance (F1, F2, A1, A4, B2, B3) ====================
+
+  app.get("/api/integrity", requireApiToken, (_req, res) => {
+    const result = storage.checkIntegrity();
+    res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  // F1 + F2: Async streaming full-archive ZIP backup directly to HTTP response
+  app.get("/api/backup", requireApiToken, async (req, res) => {
     try {
-      const backup = storage.createBackupZip(configPath);
+      const stamp = utcNowIso().replace(/[-:]/g, "").replace("T", "-").replace("Z", "");
+      const filename = `ai-archive-backup-${stamp}.zip`;
+      const encryptSensitive = req.query.encrypt_sensitive === "1";
+      const passphrase = encryptSensitive ? process.env.ARCHIVE_BACKUP_PASSPHRASE || "" : "";
+
       res.setHeader("Content-Type", "application/zip");
-      res.setHeader("Content-Disposition", `attachment; filename="${backup.filename}"`);
-      res.setHeader("X-Backup-Files", String(backup.files_count));
-      res.setHeader("X-Integrity-Ok", backup.integrity.ok ? "true" : "false");
-      res.setHeader("Cache-Control", "no-store");
-      res.send(backup.buffer);
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("X-Integrity-Ok", storage.lastIntegrityCheck.ok ? "true" : "false");
+
+      await streamArchiveBackupZip(storage, res, {
+        configPath,
+        encryptSensitive: Boolean(encryptSensitive && passphrase),
+        passphrase,
+      });
+      res.end();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!res.headersSent) {
+        res.status(500).json({ detail: `備份建立失敗：${msg}` });
+      } else {
+        res.end();
+      }
+    }
+  });
+
+  // A4: Trigger async streaming multi-location directory mirror backup
+  app.post("/api/backup/run", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        destinations?: string[];
+        encrypt_sensitive?: boolean;
+        passphrase?: string;
+      };
+      const dests = Array.isArray(body.destinations)
+        ? parsePathList(body.destinations)
+        : cfg.backup_destinations;
+      if (dests.length === 0) {
+        res.status(400).json({
+          detail: "尚未設定異地備份目標資料夾，請先在「儲存設定」中新增至少一個備份路徑。",
+        });
+        return;
+      }
+      const result = await scheduler.runMultiLocationBackup({
+        destinations: dests,
+        encryptSensitive: body.encrypt_sensitive,
+        passphrase: typeof body.passphrase === "string" ? body.passphrase : undefined,
+      });
+      res.status(result.ok ? 200 : 207).json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  // Extension-only bootstrap endpoint with allowlist + TOFU first-extension pinning
-  app.get("/api/auth/token", (req: Request, res: Response) => {
-    const origin = (req.header("origin") || "").trim();
-    const ext = parseExtensionOrigin(origin);
-    if (!ext) {
-      res.status(403).json({
-        detail:
-          "Token bootstrap is restricted to browser extension origins. Copy token from Dashboard Settings or config.json.",
-      });
-      return;
-    }
-
-    const allowlist = Array.isArray(config.allowed_extension_ids)
-      ? config.allowed_extension_ids
-      : [];
-
-    if (allowlist.length > 0 && !allowlist.includes(ext.id)) {
-      res.status(403).json({
-        detail: `Extension ID '${ext.id}' is not authorized. Add it to allowed_extension_ids in Dashboard Settings or config.json.`,
-      });
-      return;
-    }
-
-    // Trust-On-First-Use: automatically pin the first connecting extension so other installed extensions are blocked
-    if (allowlist.length === 0 && config.auto_pin_first_extension !== false) {
-      config.allowed_extension_ids = [ext.id];
-      try {
-        saveConfig(config, configPath);
-      } catch {
-        // Non-fatal if running in read-only test dir
-      }
-    }
-
-    res.setHeader("Cache-Control", "no-store");
-    res.json({
-      api_token: config.api_token,
-      auth_required: config.require_api_token,
-      pinned_extension_id: ext.id,
-    });
-  });
-
-  app.post("/api/ingest", requireApiToken, async (req: Request, res: Response) => {
+  // A4: Verify SHA-256 manifests across all backup replicas
+  app.post("/api/backup/verify", requireApiToken, async (req, res) => {
     try {
-      const body = (req.body || {}) as Record<string, unknown>;
-      const platform = typeof body.platform === "string" ? body.platform : "";
-      if (!platform) {
-        res.status(422).json({ detail: "Field 'platform' is required." });
-        return;
-      }
-
-      const rawMessages = Array.isArray(body.messages) ? body.messages : [];
-      const msgs: MessageInput[] = rawMessages
-        .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
-        .map((m) => ({
-          role: typeof m.role === "string" ? m.role : "assistant",
-          speaker: typeof m.speaker === "string" ? m.speaker : "",
-          content: typeof m.content === "string" ? m.content : "",
-          created_at: typeof m.created_at === "string" ? m.created_at : "",
-          timestamp_source:
-            m.timestamp_source === "source" || m.timestamp_source === "captured"
-              ? m.timestamp_source
-              : undefined,
-          platform_msg_id: typeof m.platform_msg_id === "string" ? m.platform_msg_id : undefined,
-          model_name: typeof m.model_name === "string" ? m.model_name : undefined,
-          citations: Array.isArray(m.citations) ? sanitizeCitations(m.citations) : undefined,
-          attachments: sanitizeHttpAttachments(m.attachments),
-        }));
-
-      const result = await storage.upsertConversation({
-        platform,
-        account_id: typeof body.account_id === "string" ? body.account_id : "default",
-        external_id: typeof body.external_id === "string" ? body.external_id : "",
-        title: typeof body.title === "string" ? body.title : "Untitled Conversation",
-        messages: msgs,
-        url: typeof body.url === "string" ? body.url : "",
-        source_type: typeof body.source_type === "string" ? body.source_type : "web",
-        model_name: typeof body.model_name === "string" ? body.model_name : "",
-        system_prompt: typeof body.system_prompt === "string" ? body.system_prompt : "",
-        custom_instructions:
-          typeof body.custom_instructions === "string" ? body.custom_instructions : "",
-        project_name: typeof body.project_name === "string" ? body.project_name : "",
-        model_params:
-          body.model_params && typeof body.model_params === "object" && !Array.isArray(body.model_params)
-            ? (body.model_params as Record<string, unknown>)
-            : undefined,
-        branches: Array.isArray(body.branches) ? (body.branches as ConversationBranch[]) : undefined,
-        created_at: typeof body.created_at === "string" ? body.created_at : "",
-        updated_at: typeof body.updated_at === "string" ? body.updated_at : "",
-        is_partial_snapshot: body.is_partial_snapshot === true,
-        is_streaming: body.is_streaming === true,
-        deletion_cooldown_strikes:
-          typeof body.deletion_cooldown_strikes === "number" &&
-          Number.isFinite(body.deletion_cooldown_strikes)
-            ? Math.max(1, Math.round(body.deletion_cooldown_strikes))
-            : undefined,
-      });
-
+      const body = (req.body || {}) as { destinations?: string[] };
+      const dests = Array.isArray(body.destinations)
+        ? parsePathList(body.destinations)
+        : cfg.backup_destinations;
+      const result = await scheduler.verifyAllReplicas(dests);
       res.json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  app.post("/api/reconcile/sidebar", requireApiToken, (req: Request, res: Response) => {
-    const body = (req.body || {}) as Record<string, unknown>;
-    const platform = typeof body.platform === "string" ? body.platform : "";
-    if (!platform) {
-      res.status(422).json({ detail: "Field 'platform' is required." });
+  // A1 + A4 + B2 + B3: Unified maintenance, health & alert status
+  app.get("/api/maintenance/status", requireApiToken, (_req, res) => {
+    res.json(scheduler.getMaintenanceStatus());
+  });
+
+  // A1: Run temp-DB rebuild verification comparing disk folders vs live archive.db
+  app.post("/api/maintenance/rebuild-verify", requireApiToken, (_req, res) => {
+    try {
+      const result = scheduler.runRebuildVerification();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // A4: Mark storage media as migrated (resets 5-year media migration reminder)
+  app.post("/api/maintenance/mark-migrated", requireApiToken, (_req, res) => {
+    cfg.last_media_migration_at = todayTaipei();
+    saveConfig(cfg, configPath);
+    res.json({ status: "ok", last_media_migration_at: cfg.last_media_migration_at });
+  });
+
+  // B2: Record adapter health event (e.g. 0 messages captured on a supported chat URL)
+  app.post("/api/health/adapter-event", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as {
+      platform?: string;
+      account_id?: string;
+      event_type?: string;
+      message_count?: number;
+      url?: string;
+      detail?: string;
+    };
+    if (!body.platform) {
+      res.status(400).json({ detail: "Missing platform" });
       return;
     }
-    const visibleIds = Array.isArray(body.visible_external_ids)
-      ? body.visible_external_ids.map((x) => String(x || "")).filter(Boolean)
-      : [];
-    const threshold =
-      typeof body.threshold === "number" && Number.isFinite(body.threshold)
-        ? Math.max(1, Math.min(10, Math.round(body.threshold)))
-        : 2;
+    storage.recordAdapterEvent({
+      platform: body.platform,
+      account_id: body.account_id,
+      event_type: body.event_type || "zero_messages",
+      message_count: body.message_count ?? 0,
+      url: body.url,
+      detail: body.detail,
+    });
+    res.json({ status: "recorded" });
+  });
 
+  // A3: List raw official import vault records
+  app.get("/api/imports/raw", requireApiToken, (req, res) => {
+    const limit = Number(req.query.limit ?? 50);
+    res.json({ items: storage.listRawImports(limit) });
+  });
+
+  // ==================== Stats & Settings ====================
+
+  app.get("/api/stats", requireApiToken, (_req, res) => {
+    const stats = storage.getStats();
+    const allowedExtIds = (cfg.allowed_extension_id || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    res.json({
+      ...stats,
+      settings: {
+        convert_images_to_webp: cfg.convert_images_to_webp,
+        keep_original_images: cfg.keep_original_images,
+        webp_quality: cfg.webp_quality,
+        save_raw_json: cfg.save_raw_json,
+        desktop_poll_interval_sec: cfg.desktop_scan_interval_sec,
+        allowed_extension_ids: allowedExtIds,
+        backup_destinations: cfg.backup_destinations,
+        backup_interval_hours: cfg.backup_interval_hours,
+        verify_interval_days: cfg.verify_interval_days,
+        backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
+        platform_stale_days: cfg.platform_stale_days,
+        export_reminder_days: cfg.export_reminder_days,
+        notes_watch_dirs: cfg.notes_watch_dirs,
+      },
+    });
+  });
+
+  app.post("/api/settings", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as Partial<AppConfig> & {
+      desktop_poll_interval_sec?: number;
+      allowed_extension_ids?: string[];
+    };
+    if (typeof body.convert_images_to_webp === "boolean") {
+      cfg.convert_images_to_webp = body.convert_images_to_webp;
+      storage.convert_images_to_webp = cfg.convert_images_to_webp;
+    }
+    if (typeof body.keep_original_images === "boolean") {
+      cfg.keep_original_images = body.keep_original_images;
+      storage.keep_original_images = cfg.keep_original_images;
+    }
+    if (typeof body.webp_quality === "number") {
+      cfg.webp_quality = Math.max(50, Math.min(100, Math.round(body.webp_quality)));
+      storage.webp_quality = cfg.webp_quality;
+    }
+    if (typeof body.save_raw_json === "boolean") {
+      cfg.save_raw_json = body.save_raw_json;
+      storage.save_raw_json = cfg.save_raw_json;
+    }
+    const scanInterval = body.desktop_scan_interval_sec ?? body.desktop_poll_interval_sec;
+    if (typeof scanInterval === "number" && Number.isFinite(scanInterval)) {
+      cfg.desktop_scan_interval_sec = Math.max(10, Math.min(3600, Math.round(scanInterval)));
+    }
+    if (typeof body.watch_desktop_apps === "boolean") {
+      cfg.watch_desktop_apps = body.watch_desktop_apps;
+    }
+    if (Array.isArray(body.allowed_extension_ids)) {
+      const ids = body.allowed_extension_ids
+        .map((s) => String(s || "").trim().toLowerCase())
+        .filter((s) => /^[a-z0-9_-]{8,64}$/i.test(s));
+      cfg.allowed_extension_ids = ids;
+      cfg.allowed_extension_id = ids.join(",");
+    } else if (typeof body.allowed_extension_id === "string") {
+      const ids = body.allowed_extension_id
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => /^[a-z0-9_-]{8,64}$/i.test(s));
+      cfg.allowed_extension_ids = ids;
+      cfg.allowed_extension_id = ids.join(",");
+    }
+    if (body.backup_destinations !== undefined) {
+      cfg.backup_destinations = parsePathList(body.backup_destinations);
+    }
+    if (typeof body.backup_interval_hours === "number" && Number.isFinite(body.backup_interval_hours)) {
+      cfg.backup_interval_hours = Math.max(1, Math.min(720, Math.round(body.backup_interval_hours)));
+    }
+    if (typeof body.verify_interval_days === "number" && Number.isFinite(body.verify_interval_days)) {
+      cfg.verify_interval_days = Math.max(1, Math.min(365, Math.round(body.verify_interval_days)));
+    }
+    if (typeof body.backup_encrypt_sensitive === "boolean") {
+      cfg.backup_encrypt_sensitive = body.backup_encrypt_sensitive;
+    }
+    if (typeof body.platform_stale_days === "number" && Number.isFinite(body.platform_stale_days)) {
+      cfg.platform_stale_days = Math.max(1, Math.min(365, Math.round(body.platform_stale_days)));
+    }
+    if (typeof body.export_reminder_days === "number" && Number.isFinite(body.export_reminder_days)) {
+      cfg.export_reminder_days = Math.max(7, Math.min(730, Math.round(body.export_reminder_days)));
+    }
+    if (body.notes_watch_dirs !== undefined) {
+      cfg.notes_watch_dirs = parsePathList(body.notes_watch_dirs);
+    }
+
+    saveConfig(cfg, configPath);
+    res.json({
+      status: "ok",
+      config: {
+        convert_images_to_webp: cfg.convert_images_to_webp,
+        keep_original_images: cfg.keep_original_images,
+        webp_quality: cfg.webp_quality,
+        save_raw_json: cfg.save_raw_json,
+        desktop_scan_interval_sec: cfg.desktop_scan_interval_sec,
+        watch_desktop_apps: cfg.watch_desktop_apps,
+        allowed_extension_id: cfg.allowed_extension_id,
+        backup_destinations: cfg.backup_destinations,
+        backup_interval_hours: cfg.backup_interval_hours,
+        verify_interval_days: cfg.verify_interval_days,
+        backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
+        platform_stale_days: cfg.platform_stale_days,
+        export_reminder_days: cfg.export_reminder_days,
+        notes_watch_dirs: cfg.notes_watch_dirs,
+      },
+    });
+  });
+
+  // ==================== Ingest & Reconcile ====================
+
+  app.post("/api/ingest", requireApiToken, async (req, res) => {
+    try {
+      const payload = (req.body || {}) as Partial<UpsertConversationParams>;
+      if (!payload.platform) {
+        res.status(400).json({ detail: "Missing platform" });
+        return;
+      }
+      const cleanMessages = sanitizeIncomingMessages(payload.messages);
+      if (cleanMessages.length === 0) {
+        // B2: Automatically log zero-message capture events for adapter health monitoring
+        storage.recordAdapterEvent({
+          platform: payload.platform,
+          account_id: payload.account_id,
+          event_type: "zero_messages",
+          message_count: 0,
+          url: payload.url,
+          detail: "Ingest payload contained 0 valid messages",
+        });
+      }
+      const result = await storage.upsertConversation({
+        platform: payload.platform,
+        external_id: payload.external_id,
+        title: payload.title,
+        messages: cleanMessages,
+        url: payload.url,
+        source_type: payload.source_type || "web",
+        model_name: typeof payload.model_name === "string" ? payload.model_name : undefined,
+        system_prompt: typeof payload.system_prompt === "string" ? payload.system_prompt : undefined,
+        custom_instructions:
+          typeof payload.custom_instructions === "string" ? payload.custom_instructions : undefined,
+        project_name: typeof payload.project_name === "string" ? payload.project_name : undefined,
+        model_params:
+          payload.model_params && typeof payload.model_params === "object"
+            ? payload.model_params
+            : undefined,
+        branches: Array.isArray(payload.branches) ? payload.branches : undefined,
+        created_at: payload.created_at,
+        updated_at: payload.updated_at,
+        account_id: payload.account_id || "default",
+        is_partial_snapshot: Boolean(payload.is_partial_snapshot),
+        is_streaming: Boolean(payload.is_streaming),
+        deletion_cooldown_strikes:
+          typeof payload.deletion_cooldown_strikes === "number"
+            ? payload.deletion_cooldown_strikes
+            : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/reconcile/sidebar", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as {
+      platform?: string;
+      account_id?: string;
+      visible_external_ids?: string[];
+      threshold?: number;
+      sidebar_complete?: boolean;
+      is_filtered?: boolean;
+      is_collapsed?: boolean;
+    };
+    if (!body.platform) {
+      res.status(400).json({ detail: "Missing platform" });
+      return;
+    }
     const result = storage.reconcilePlatformConversations({
-      platform,
-      account_id: typeof body.account_id === "string" ? body.account_id : "default",
-      visible_external_ids: visibleIds,
-      threshold,
-      sidebar_complete: body.sidebar_complete === true,
-      is_filtered: body.is_filtered === true,
-      is_collapsed: body.is_collapsed === true,
+      platform: body.platform,
+      account_id: body.account_id || "default",
+      visible_external_ids: Array.isArray(body.visible_external_ids) ? body.visible_external_ids : [],
+      threshold: typeof body.threshold === "number" ? body.threshold : 2,
+      sidebar_complete: Boolean(body.sidebar_complete),
+      is_filtered: Boolean(body.is_filtered),
+      is_collapsed: Boolean(body.is_collapsed),
     });
     res.json(result);
   });
 
-  app.get("/api/conversations", requireApiToken, (req: Request, res: Response) => {
-    const platform = typeof req.query.platform === "string" ? req.query.platform : "";
-    const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
-    const q = typeof req.query.q === "string" ? req.query.q : "";
-    const includeDeleted =
-      req.query.include_deleted === "true" || req.query.include_deleted === "1";
-    const sensitiveOnly =
-      req.query.sensitive_only === "true" || req.query.sensitive_only === "1";
-    const rawLimit = Number.parseInt(String(req.query.limit ?? "50"), 10);
-    const rawOffset = Number.parseInt(String(req.query.offset ?? "0"), 10);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 50;
-    const offset = Number.isFinite(rawOffset) ? Math.max(0, rawOffset) : 0;
+  // ==================== Conversations & Events ====================
 
-    const { items, total } = storage.listConversations({
-      platform,
-      query: q,
-      account_id: accountId,
-      include_deleted: includeDeleted,
-      sensitive_only: sensitiveOnly,
-      limit,
-      offset,
-    });
-
-    res.json({ items, total, limit, offset });
+  app.get("/api/conversations", requireApiToken, (req, res) => {
+    const platform = String(req.query.platform || "");
+    const accountId = String(req.query.account_id || "");
+    const q = String(req.query.q || "");
+    const includeDeleted = req.query.include_deleted === "1" || req.query.include_deleted === "true";
+    const sensitiveOnly = req.query.sensitive_only === "1" || req.query.sensitive_only === "true";
+    const limit = Number(req.query.limit ?? 50);
+    const offset = Number(req.query.offset ?? 0);
+    res.json(
+      storage.listConversations({
+        platform,
+        account_id: accountId,
+        query: q,
+        include_deleted: includeDeleted,
+        sensitive_only: sensitiveOnly,
+        limit,
+        offset,
+      })
+    );
   });
 
-  app.get("/api/conversations/:conv_id", requireApiToken, (req: Request, res: Response) => {
-    const convId = Number.parseInt(String(req.params.conv_id), 10);
-    if (!Number.isFinite(convId)) {
-      res.status(422).json({ detail: "Invalid conversation ID" });
+  app.get("/api/conversations/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid conversation id" });
       return;
     }
-    const rawEventsLimit = Number.parseInt(String(req.query.events_limit ?? "200"), 10);
-    const rawEventsOffset = Number.parseInt(String(req.query.events_offset ?? "0"), 10);
-    const conv = storage.getConversation(convId, {
-      eventsLimit: Number.isFinite(rawEventsLimit) ? rawEventsLimit : 200,
-      eventsOffset: Number.isFinite(rawEventsOffset) ? rawEventsOffset : 0,
-    });
+    const eventsLimit =
+      req.query.events_limit !== undefined ? Number(req.query.events_limit) : undefined;
+    const eventsOffset =
+      req.query.events_offset !== undefined ? Number(req.query.events_offset) : undefined;
+    const conv = storage.getConversation(id, { eventsLimit, eventsOffset });
     if (!conv) {
       res.status(404).json({ detail: "Conversation not found" });
       return;
@@ -469,27 +697,27 @@ export function createArchiveApp(options: {
     res.json(conv);
   });
 
-  app.delete("/api/conversations/:conv_id", requireApiToken, (req: Request, res: Response) => {
-    const convId = Number.parseInt(String(req.params.conv_id), 10);
-    if (!Number.isFinite(convId)) {
-      res.status(422).json({ detail: "Invalid conversation ID" });
+  app.delete("/api/conversations/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid conversation id" });
       return;
     }
-    const conv = storage.softDeleteConversation(convId);
+    const conv = storage.softDeleteConversation(id);
     if (!conv) {
       res.status(404).json({ detail: "Conversation not found" });
       return;
     }
-    res.json({ status: "deleted", conversation: conv });
+    res.json({ status: "soft_deleted", conversation: conv });
   });
 
-  app.post("/api/conversations/:conv_id/restore", requireApiToken, (req: Request, res: Response) => {
-    const convId = Number.parseInt(String(req.params.conv_id), 10);
-    if (!Number.isFinite(convId)) {
-      res.status(422).json({ detail: "Invalid conversation ID" });
+  app.post("/api/conversations/:id/restore", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid conversation id" });
       return;
     }
-    const conv = storage.restoreConversation(convId);
+    const conv = storage.restoreConversation(id);
     if (!conv) {
       res.status(404).json({ detail: "Conversation not found" });
       return;
@@ -497,151 +725,222 @@ export function createArchiveApp(options: {
     res.json({ status: "restored", conversation: conv });
   });
 
-  app.get(/^\/api\/assets\/(.+)$/, requireApiToken, (req: Request, res: Response) => {
-    let assetPath = "";
+  app.get("/api/events", requireApiToken, (req, res) => {
+    const convIdRaw = req.query.conversation_id;
+    const conversationId =
+      convIdRaw !== undefined && convIdRaw !== "" ? Number(convIdRaw) : undefined;
+    const eventType = String(req.query.event_type || "");
+    const platform = String(req.query.platform || "");
+    const accountId = String(req.query.account_id || "");
+    const limit = Number(req.query.limit ?? 100);
+    const offset = Number(req.query.offset ?? 0);
+    res.json(
+      storage.listEvents({
+        conversation_id: Number.isInteger(conversationId) ? conversationId : undefined,
+        event_type: eventType,
+        platform,
+        account_id: accountId,
+        limit,
+        offset,
+      })
+    );
+  });
+
+  app.get("/api/export/events", requireApiToken, (req, res) => {
+    const convIdRaw = req.query.conversation_id;
+    const conversationId =
+      convIdRaw !== undefined && convIdRaw !== "" ? Number(convIdRaw) : undefined;
+    const eventType = String(req.query.event_type || "");
+    const platform = String(req.query.platform || "");
+    const accountId = String(req.query.account_id || "");
+    const { filename, content, recordCount } = storage.exportEventsJsonl({
+      conversation_id: Number.isInteger(conversationId) ? conversationId : undefined,
+      event_type: eventType,
+      platform,
+      account_id: accountId,
+    });
+    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("X-Record-Count", String(recordCount));
+    res.send(content);
+  });
+
+  // ==================== C1: Date Timeline (Asia/Taipei) ====================
+
+  app.get("/api/timeline/days", requireApiToken, (req, res) => {
+    const days = storage.listTimelineDays({
+      start_date: String(req.query.start_date || "") || undefined,
+      end_date: String(req.query.end_date || "") || undefined,
+      platform: String(req.query.platform || "") || undefined,
+      account_id: String(req.query.account_id || "") || undefined,
+      limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+    });
+    res.json({ timezone: "Asia/Taipei", items: days });
+  });
+
+  app.get("/api/timeline/messages", requireApiToken, (req, res) => {
+    const result = storage.getTimelineMessages({
+      date: String(req.query.date || "") || undefined,
+      start_date: String(req.query.start_date || "") || undefined,
+      end_date: String(req.query.end_date || "") || undefined,
+      platform: String(req.query.platform || "") || undefined,
+      account_id: String(req.query.account_id || "") || undefined,
+      limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+      offset: req.query.offset !== undefined ? Number(req.query.offset) : undefined,
+    });
+    res.json({ timezone: "Asia/Taipei", ...result });
+  });
+
+  // ==================== C2: Life Stages ====================
+
+  app.get("/api/life-stages", requireApiToken, (_req, res) => {
+    res.json({ items: storage.listLifeStages() });
+  });
+
+  app.post("/api/life-stages", requireApiToken, (req, res) => {
     try {
-      assetPath = decodeURIComponent(req.params[0] || "");
-    } catch {
-      res.status(400).json({ detail: "Malformed asset path" });
+      const body = (req.body || {}) as {
+        name?: string;
+        start_date?: string;
+        end_date?: string;
+        color?: string;
+        note?: string;
+      };
+      const created = storage.createLifeStage({
+        name: body.name || "",
+        start_date: body.start_date || "",
+        end_date: body.end_date || "",
+        color: body.color,
+        note: body.note,
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put("/api/life-stages/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid life stage id" });
       return;
     }
+    try {
+      const updated = storage.updateLifeStage(id, req.body || {});
+      if (!updated) {
+        res.status(404).json({ detail: "Life stage not found" });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete("/api/life-stages/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid life stage id" });
+      return;
+    }
+    const ok = storage.deleteLifeStage(id);
+    if (!ok) {
+      res.status(404).json({ detail: "Life stage not found" });
+      return;
+    }
+    res.json({ status: "deleted", id });
+  });
+
+  // ==================== C3: People Directory ====================
+
+  app.get("/api/people", requireApiToken, (_req, res) => {
+    res.json({ items: storage.listPeople() });
+  });
+
+  app.get("/api/people/suggestions", requireApiToken, (req, res) => {
+    const limit = Number(req.query.limit ?? 20);
+    res.json({ items: storage.getPeopleSuggestions(limit) });
+  });
+
+  app.post("/api/people", requireApiToken, (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        display_name?: string;
+        note?: string;
+        aliases?: Array<{ platform: string; speaker_name: string }>;
+      };
+      const created = storage.createPerson({
+        display_name: body.display_name || "",
+        note: body.note,
+        aliases: Array.isArray(body.aliases) ? body.aliases : [],
+      });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.put("/api/people/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid person id" });
+      return;
+    }
+    try {
+      const updated = storage.updatePerson(id, req.body || {});
+      if (!updated) {
+        res.status(404).json({ detail: "Person not found" });
+        return;
+      }
+      res.json(updated);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete("/api/people/:id", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid person id" });
+      return;
+    }
+    const ok = storage.deletePerson(id);
+    if (!ok) {
+      res.status(404).json({ detail: "Person not found" });
+      return;
+    }
+    res.json({ status: "deleted", id });
+  });
+
+  // ==================== Assets, Import (A3), Desktop/Notes Scan (C4), Streaming Corpus ETL (B4+C2+C5) ====================
+
+  app.get("/api/assets/*assetPath", requireApiToken, (req, res) => {
+    const rawParam = (req.params as Record<string, string | string[]>).assetPath;
+    const assetPath = Array.isArray(rawParam) ? rawParam.join("/") : String(rawParam || "");
     const resolved = storage.resolveAssetFile(assetPath);
     if (!resolved) {
       res.status(404).json({ detail: "Asset not found" });
       return;
     }
-    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res.setHeader("Content-Security-Policy", "sandbox; default-src 'none'");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    res.setHeader("Cache-Control", "private, max-age=3600");
-    res.setHeader("Content-Type", resolved.mime);
-    res.sendFile(resolved.filePath);
+    res.type(resolved.mime).sendFile(resolved.filePath);
   });
 
-  app.get("/api/stats", requireApiToken, (_req: Request, res: Response) => {
-    const stats = storage.getStats();
-    res.json({
-      ...stats,
-      host,
-      port,
-      desktop_last_scan: watcherMgr.lastScanSummary,
-      settings: {
-        convert_images_to_webp: storage.convert_images_to_webp,
-        webp_quality: storage.webp_quality,
-        save_raw_json: storage.save_raw_json,
-        desktop_watch_enabled: config.desktop_watch_enabled,
-        desktop_poll_interval_sec: config.desktop_poll_interval_sec,
-        require_api_token: config.require_api_token,
-        allowed_extension_ids: config.allowed_extension_ids || [],
-        auto_pin_first_extension: config.auto_pin_first_extension !== false,
-        desktop_paths: config.desktop_paths,
-      },
-    });
-  });
-
-  app.post("/api/settings", requireApiToken, (req: Request, res: Response) => {
-    const body = (req.body || {}) as Record<string, unknown>;
-    let watcherChanged = false;
-
-    if (typeof body.convert_images_to_webp === "boolean") {
-      config.convert_images_to_webp = body.convert_images_to_webp;
-      storage.convert_images_to_webp = body.convert_images_to_webp;
-    }
-    if (typeof body.webp_quality === "number" && Number.isFinite(body.webp_quality)) {
-      const q = Math.max(50, Math.min(100, Math.round(body.webp_quality)));
-      config.webp_quality = q;
-      storage.webp_quality = q;
-    }
-    if (typeof body.save_raw_json === "boolean") {
-      config.save_raw_json = body.save_raw_json;
-      storage.save_raw_json = body.save_raw_json;
-    }
-    if (typeof body.desktop_watch_enabled === "boolean") {
-      if (config.desktop_watch_enabled !== body.desktop_watch_enabled) {
-        watcherChanged = true;
-      }
-      config.desktop_watch_enabled = body.desktop_watch_enabled;
-    }
-    if (
-      typeof body.desktop_poll_interval_sec === "number" &&
-      Number.isFinite(body.desktop_poll_interval_sec)
-    ) {
-      const sec = Math.max(10, Math.round(body.desktop_poll_interval_sec));
-      if (config.desktop_poll_interval_sec !== sec) {
-        watcherChanged = true;
-      }
-      config.desktop_poll_interval_sec = sec;
-    }
-    if (Array.isArray(body.allowed_extension_ids)) {
-      config.allowed_extension_ids = Array.from(
-        new Set(
-          body.allowed_extension_ids
-            .map((id) => String(id || "").trim().toLowerCase())
-            .filter((id) => /^[a-z0-9_-]{8,64}$/.test(id))
-        )
-      );
-    }
-    if (typeof body.auto_pin_first_extension === "boolean") {
-      config.auto_pin_first_extension = body.auto_pin_first_extension;
-    }
-    if (body.desktop_paths && typeof body.desktop_paths === "object") {
-      const dp = body.desktop_paths as Record<string, unknown>;
-      if (typeof dp.cursor === "string") config.desktop_paths.cursor = dp.cursor;
-      if (typeof dp.antigravity === "string") config.desktop_paths.antigravity = dp.antigravity;
-      if (typeof dp.codex === "string") config.desktop_paths.codex = dp.codex;
-      if (typeof dp.vscode_copilot === "string") {
-        config.desktop_paths.vscode_copilot = dp.vscode_copilot;
-      }
-      watcherChanged = true;
-    }
-
-    saveConfig(config, configPath);
-    if (watcherChanged) {
-      watcherMgr.startBackground();
-    }
-
-    res.json({
-      status: "saved",
-      settings: {
-        convert_images_to_webp: config.convert_images_to_webp,
-        webp_quality: config.webp_quality,
-        save_raw_json: config.save_raw_json,
-        desktop_watch_enabled: config.desktop_watch_enabled,
-        desktop_poll_interval_sec: config.desktop_poll_interval_sec,
-        require_api_token: config.require_api_token,
-        allowed_extension_ids: config.allowed_extension_ids || [],
-        auto_pin_first_extension: config.auto_pin_first_extension !== false,
-        desktop_paths: config.desktop_paths,
-      },
-    });
-  });
-
-  app.post("/api/desktop/scan", requireApiToken, async (_req: Request, res: Response) => {
+  app.post("/api/import", requireApiToken, upload.single("file"), async (req, res) => {
+    const filePath = req.file?.path;
     try {
-      const summary = await watcherMgr.scanAll();
-      res.json({ status: "ok", summary });
-    } catch (err) {
-      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
-    }
-  });
-
-  app.post("/api/import", requireApiToken, upload.single("file"), async (req: Request, res: Response) => {
-    const file = req.file;
-    if (!file || !file.buffer || file.buffer.length === 0) {
-      res.status(400).json({ detail: "上傳的檔案為空。" });
-      return;
-    }
-
-    const body = (req.body || {}) as Record<string, unknown>;
-    const platform = typeof body.platform === "string" && body.platform ? body.platform : "auto";
-    const accountId =
-      typeof body.account_id === "string" && body.account_id ? body.account_id : "default";
-    const selfNames = typeof body.self_names === "string" ? body.self_names : "";
-
-    try {
-      const summary = await importArchiveBytes(
+      if (!req.file || !filePath) {
+        res.status(400).json({ detail: "請選擇要匯入的檔案。" });
+        return;
+      }
+      const platform = String(req.body?.platform || "auto");
+      const accountId = String(req.body?.account_id || "default");
+      const selfNames = String(req.body?.self_names || "");
+      const summary = await importArchiveFile(
         storage,
-        file.originalname || "export.json",
-        file.buffer,
+        filePath,
+        req.file.originalname || "upload.json",
         platform,
         accountId,
         selfNames
@@ -649,136 +948,136 @@ export function createArchiveApp(options: {
       res.json({ status: "ok", summary });
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    } finally {
+      if (filePath) {
+        await fsp.rm(filePath, { force: true }).catch(() => {});
+      }
     }
   });
 
-  app.get("/api/export/corpus", requireApiToken, (req: Request, res: Response) => {
-    const mode = req.query.mode === "self_only" ? "self_only" : "all";
-    const platform = typeof req.query.platform === "string" ? req.query.platform : "";
-    const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
-    const excludeSensitive =
-      req.query.exclude_sensitive === "true" || req.query.exclude_sensitive === "1";
-
-    const exported = storage.exportCorpusJsonl({
-      mode,
-      platform,
-      account_id: accountId,
-      exclude_sensitive: excludeSensitive,
-    });
-
-    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="${exported.filename}"`);
-    res.setHeader("X-Corpus-Records", String(exported.recordCount));
-    res.setHeader("X-Excluded-Sensitive", String(exported.excludedSensitiveCount));
-    res.send(exported.content);
+  app.post("/api/desktop/scan", requireApiToken, async (_req, res) => {
+    const results = await watcher.scanAll();
+    res.json({ status: "ok", synced: results });
   });
 
-  app.get("/api/events", requireApiToken, (req: Request, res: Response) => {
-    const rawConvId = req.query.conversation_id
-      ? Number.parseInt(String(req.query.conversation_id), 10)
-      : NaN;
-    const eventType = typeof req.query.event_type === "string" ? req.query.event_type : "";
-    const platform = typeof req.query.platform === "string" ? req.query.platform : "";
-    const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
-    const rawLimit = Number.parseInt(String(req.query.limit ?? "100"), 10);
-    const rawOffset = Number.parseInt(String(req.query.offset ?? "0"), 10);
+  // B4 + C2 + C5: True streaming JSONL corpus export
+  app.get("/api/export/corpus", requireApiToken, async (req, res) => {
+    try {
+      const mode = req.query.mode === "self_only" ? "self_only" : "all";
+      const platform = String(req.query.platform || "");
+      const accountId = String(req.query.account_id || "");
+      const startDate = String(req.query.start_date || "") || undefined;
+      const endDate = String(req.query.end_date || "") || undefined;
+      const lifeStageIdRaw = req.query.life_stage_id ? Number(req.query.life_stage_id) : undefined;
+      const lifeStageId =
+        lifeStageIdRaw && Number.isInteger(lifeStageIdRaw) && lifeStageIdRaw > 0
+          ? lifeStageIdRaw
+          : undefined;
+      const excludeSensitive =
+        req.query.exclude_sensitive === undefined
+          ? true
+          : req.query.exclude_sensitive !== "0" && req.query.exclude_sensitive !== "false";
+      const redactPrivacy =
+        req.query.redact_privacy === "1" || req.query.redact_privacy === "true";
 
-    const result = storage.listEvents({
-      conversation_id: Number.isFinite(rawConvId) ? rawConvId : undefined,
-      event_type: eventType,
-      platform,
-      account_id: accountId,
-      limit: Number.isFinite(rawLimit) ? rawLimit : 100,
-      offset: Number.isFinite(rawOffset) ? rawOffset : 0,
-    });
-    res.json(result);
+      const filename = mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl";
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+
+      await storage.streamCorpusJsonl(res, {
+        mode,
+        platform,
+        account_id: accountId,
+        start_date: startDate,
+        end_date: endDate,
+        life_stage_id: lifeStageId,
+        exclude_sensitive: excludeSensitive,
+        redact_privacy: redactPrivacy,
+      });
+      res.end();
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+      } else {
+        res.end();
+      }
+    }
   });
 
-  app.get("/api/export/events", requireApiToken, (req: Request, res: Response) => {
-    const rawConvId = req.query.conversation_id
-      ? Number.parseInt(String(req.query.conversation_id), 10)
-      : NaN;
-    const eventType = typeof req.query.event_type === "string" ? req.query.event_type : "";
-    const platform = typeof req.query.platform === "string" ? req.query.platform : "";
-    const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
+  // ==================== Dashboard HTML (strict nonce CSP) ====================
 
-    const exported = storage.exportEventsJsonl({
-      conversation_id: Number.isFinite(rawConvId) ? rawConvId : undefined,
-      event_type: eventType,
-      platform,
-      account_id: accountId,
-    });
+  const publicDir = path.resolve(process.cwd(), "public");
+  const indexHtmlPath = path.join(publicDir, "index.html");
 
-    res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
-    res.setHeader("Content-Disposition", `attachment; filename="${exported.filename}"`);
-    res.setHeader("X-Event-Records", String(exported.recordCount));
-    res.send(exported.content);
+  app.get("/", (_req, res) => {
+    if (!fs.existsSync(indexHtmlPath)) {
+      res.status(404).send("Dashboard index.html not found");
+      return;
+    }
+    const nonce = crypto.randomBytes(16).toString("base64");
+    const frameAncestors = strictLoopback ? "'none'" : "*";
+    res.setHeader(
+      "Content-Security-Policy",
+      [
+        "default-src 'self'",
+        `script-src 'nonce-${nonce}'`,
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' blob: data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        `frame-ancestors ${frameAncestors}`,
+      ].join("; ")
+    );
+    const rawHtml = fs.readFileSync(indexHtmlPath, "utf8");
+    const tokenMeta = `<meta name="ai-archive-token" content="${cfg.api_token}" />`;
+    const injectedHtml = rawHtml
+      .replace("</head>", `  ${tokenMeta}\n</head>`)
+      .replace("<script>", `<script nonce="${nonce}">`);
+    res.type("text/html; charset=utf-8").send(injectedHtml);
   });
 
-  return app;
+  app.use(express.static(publicDir, { index: false }));
+
+  return { app, storage, watcher, scheduler, config: cfg };
+}
+
+export function createArchiveApp(options?: Parameters<typeof createApp>[0]) {
+  return createApp(options).app;
 }
 
 const isDirectEntry =
-  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectEntry) {
-  const nodeCheck = checkMinimumNodeVersion();
-  if (!nodeCheck.ok) {
-    console.error(
-      `[ERROR] AI Archive Suite requires Node.js >= ${nodeCheck.required} (unflagged node:sqlite). Current version: v${nodeCheck.current}.`
-    );
-    process.exit(1);
-  }
-
-  const config = loadConfig(DEFAULT_CONFIG_PATH);
-  const HOST = process.env.HOST || config.host || "127.0.0.1";
-  const PORT = Number(process.env.PORT || config.port || 18765);
-
-  if (HOST === "0.0.0.0") {
-    console.warn(
-      "[WARN] Running in 0.0.0.0 preview/dev mode. Do NOT use `npm run dev` with real private archive data on untrusted networks; use `npm start` (127.0.0.1:18765) for local archiving."
-    );
-  }
-
-  const storage = new ArchiveStorage({
-    archive_dir: config.archive_dir,
-    convert_images_to_webp: config.convert_images_to_webp,
-    webp_quality: config.webp_quality,
-    save_raw_json: config.save_raw_json,
+  verifyNodeRuntime();
+  const cfg = loadConfig(CONFIG_PATH);
+  const host = process.env.HOST || cfg.host || "127.0.0.1";
+  const port = Number(process.env.PORT || cfg.port || 18765);
+  const { app, storage, watcher, scheduler } = createApp({
+    config: cfg,
+    configPath: CONFIG_PATH,
+    host,
+    port,
+    strictLoopback: isLoopbackHost(host),
   });
 
-  const watcherMgr = new DesktopWatcherManager(config, storage);
-  watcherMgr.startBackground();
+  if (cfg.desktop_watch_enabled && cfg.watch_desktop_apps) {
+    watcher.start();
+  }
+  scheduler.start();
 
-  const app = createArchiveApp({
-    config,
-    storage,
-    watcherMgr,
-    host: HOST,
-    port: PORT,
-    configPath: DEFAULT_CONFIG_PATH,
-  });
-
-  const server = app.listen(PORT, HOST, () => {
-    console.log(`AI Archive Suite v${APP_VERSION} running at http://${HOST}:${PORT}`);
-    console.log(`Archive directory: ${storage.archive_dir}`);
-    if (storage.lastIntegrityCheck.ok) {
-      console.log(`SQLite integrity_check: OK (${storage.lastIntegrityCheck.db_size_bytes} bytes)`);
-    } else {
-      console.error(
-        `[WARN] SQLite integrity_check FAILED: ${storage.lastIntegrityCheck.messages.join("; ")}`
+  app.listen(port, host, () => {
+    console.log("=".repeat(64));
+    console.log(`AI Archive Suite v${APP_VERSION}（終身封存版 · Node.js + SQLite）已啟動！`);
+    console.log(`儀表板網址：http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`);
+    console.log(`資料夾位置：${storage.archive_dir}`);
+    console.log(`資料庫完整性：${storage.lastIntegrityCheck.ok ? "正常 (ok)" : `異常 (${storage.lastIntegrityCheck.messages.join("; ")})`}`);
+    if (!isLoopbackHost(host)) {
+      console.warn(
+        `[安全提醒] 目前綁定於非本機位址 (${host})，已放寬 Host/CORS 檢查以相容預覽環境；存放真實私人封存資料時請務必僅綁定 127.0.0.1。`
       );
     }
+    console.log("=".repeat(64));
   });
-
-  const shutdown = () => {
-    watcherMgr.stop();
-    server.close(() => {
-      storage.close();
-      process.exit(0);
-    });
-  };
-
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
 }

@@ -1,15 +1,22 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { pipeline } from "node:stream/promises";
 import AdmZip from "adm-zip";
 import type { IZipEntry } from "adm-zip";
+import { hashFileStream } from "./backup.ts";
 import {
   ArchiveStorage,
   guessMimeFromFilename,
   sanitizeAccountId,
   sniffMimeFromBytes,
+  utcNowIso,
 } from "./storage.ts";
 import type { AttachmentInput, CitationItem, ConversationBranch, MessageInput } from "./storage.ts";
 import { sanitizeCitations } from "./detectors.ts";
 import type { BranchMessage } from "./detectors.ts";
+import { todayTaipei, toTaipeiDate } from "./time.ts";
 
 const LINE_DATE_RE =
   /^(?:(?<y>\d{4})[./-](?<m>\d{1,2})[./-](?<d>\d{1,2})\s*(?:[\(（][^\)）]+[\)）]|Sun|Mon|Tue|Wed|Thu|Fri|Sat)?|(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),\s*(?<m2>\d{1,2})\/(?<d2>\d{1,2})\/(?<y2>\d{4}))\s*$/;
@@ -25,6 +32,12 @@ export interface ImportSummary {
   updated: number;
   unchanged: number;
   skipped: number;
+  raw_vault?: {
+    relpath: string;
+    sha256: string;
+    size_bytes: number;
+    readonly: boolean;
+  };
 }
 
 function tsIso(val: unknown): string {
@@ -1746,7 +1759,7 @@ async function importChromeHistoryJson(
     if (!title && !url) continue;
     const usec = Number(item.time_usec || 0);
     const ts = usec > 0 ? tsIso(Math.floor(usec / 1000)) : "";
-    const day = ts ? ts.slice(0, 10) : "undated";
+    const day = ts ? toTaipeiDate(ts) || ts.slice(0, 10) : "undated";
     const list = byDay.get(day) || [];
     list.push({
       role: "assistant",
@@ -1825,15 +1838,95 @@ async function dispatchAiJson(
   return null;
 }
 
-export async function importArchiveBytes(
+async function isZipFile(filePath: string): Promise<boolean> {
+  const fh = await fsp.open(filePath, "r");
+  try {
+    const header = Buffer.alloc(4);
+    const { bytesRead } = await fh.read(header, 0, 4, 0);
+    return bytesRead >= 4 && isZipBuffer(header);
+  } finally {
+    await fh.close();
+  }
+}
+
+async function vaultRawImportFile(
   storage: ArchiveStorage,
-  filename: string,
-  rawBytes: Buffer,
+  sourceFilePath: string,
+  originalFilename: string,
+  summary: ImportSummary,
+  accountId: string
+): Promise<{ relpath: string; sha256: string; size_bytes: number; readonly: boolean }> {
+  const { sha256, size_bytes } = await hashFileStream(sourceFilePath);
+  const primaryPlatform =
+    (summary.platforms_detected[0] || summary.platform || "unknown")
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "unknown";
+  const rawExt = path.extname(originalFilename || "").toLowerCase();
+  const safeExt = /^\.[a-z0-9]{1,8}$/.test(rawExt) ? rawExt : ".bin";
+  const dateTag = todayTaipei();
+  const vaultFileName = `${dateTag}_${sha256}${safeExt}`;
+  const platDir = path.join(storage.imports_raw_dir, primaryPlatform);
+  await fsp.mkdir(platDir, { recursive: true });
+  const targetAbs = path.join(platDir, vaultFileName);
+  const vaultRelpath = `_imports_raw/${primaryPlatform}/${vaultFileName}`;
+
+  let isReadOnly = false;
+  if (!fs.existsSync(targetAbs)) {
+    const tmpTarget = `${targetAbs}.tmp_${process.pid}`;
+    await pipeline(
+      fs.createReadStream(sourceFilePath, { highWaterMark: 64 * 1024 }),
+      fs.createWriteStream(tmpTarget)
+    );
+    await fsp.rename(tmpTarget, targetAbs);
+    try {
+      await fsp.chmod(targetAbs, 0o444);
+      isReadOnly = true;
+    } catch {
+      isReadOnly = false;
+    }
+  } else {
+    try {
+      const mode = (await fsp.stat(targetAbs)).mode & 0o777;
+      isReadOnly = (mode & 0o222) === 0;
+    } catch {
+      isReadOnly = false;
+    }
+  }
+
+  storage.recordRawImport({
+    platform: summary.platforms_detected.join(", ") || primaryPlatform,
+    account_id: accountId,
+    original_filename: path.basename(originalFilename || "upload" + safeExt),
+    vault_relpath: vaultRelpath,
+    sha256,
+    size_bytes,
+    imported_at: utcNowIso(),
+    created_count: summary.created,
+    updated_count: summary.updated,
+    unchanged_count: summary.unchanged,
+    skipped_count: summary.skipped,
+  });
+
+  return { relpath: vaultRelpath, sha256, size_bytes, readonly: isReadOnly };
+}
+
+/**
+ * A3: Disk-backed large-file importer (supports archives > 100 MB without double-buffering).
+ * After a successful import, vaults the bit-exact original file under AI_Archive/_imports_raw/<platform>/ (read-only)
+ * and logs its SHA-256 & metadata in the raw_imports table.
+ */
+export async function importArchiveFile(
+  storage: ArchiveStorage,
+  filePath: string,
+  originalFilename?: string,
   platformHint = "auto",
   accountId = "default",
-  selfNamesRaw = ""
+  selfNamesRaw = "",
+  options?: { vaultRaw?: boolean }
 ): Promise<ImportSummary> {
-  const nameLower = (filename || "").toLowerCase();
+  const filename = originalFilename || path.basename(filePath);
+  const nameLower = filename.toLowerCase();
   const acct = sanitizeAccountId(accountId);
   const selfNames = parseSelfNames(selfNamesRaw);
   const summary: ImportSummary = {
@@ -1847,8 +1940,11 @@ export async function importArchiveBytes(
   };
   const detectedSet = new Set<string>();
 
-  if (nameLower.endsWith(".zip") || isZipBuffer(rawBytes)) {
-    const zip = new AdmZip(rawBytes);
+  const zipDetected = nameLower.endsWith(".zip") || (await isZipFile(filePath));
+
+  if (zipDetected) {
+    // Open ZIP directly from disk path (reads central directory without double-buffering upload)
+    const zip = new AdmZip(filePath);
     const entries = zip.getEntries().filter((e) => !e.isDirectory);
     const entryMap = new Map<string, IZipEntry>();
     const zipFilesByBase = new Map<string, IZipEntry>();
@@ -1950,14 +2046,14 @@ export async function importArchiveBytes(
       );
     }
   } else if (nameLower.endsWith(".html") || nameLower.endsWith(".htm")) {
-    const htmlText = rawBytes.toString("utf8");
+    const htmlText = await fsp.readFile(filePath, "utf8");
     const plat = await importTakeoutHtml(storage, htmlText, filename, acct, summary);
     if (!plat) {
       throw new Error("無法辨識的 HTML 格式。目前 HTML 支援 Google Takeout (Gemini / AI Mode / 我的活動) 匯出檔。");
     }
     detectedSet.add(plat);
   } else if (nameLower.endsWith(".txt")) {
-    const text = rawBytes.toString("utf8");
+    const text = await fsp.readFile(filePath, "utf8");
     if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
       await importLineText(storage, text, filename, acct, selfNames, summary);
       detectedSet.add("line");
@@ -1967,7 +2063,8 @@ export async function importArchiveBytes(
   } else {
     let data: unknown;
     try {
-      data = JSON.parse(rawBytes.toString("utf8"));
+      const rawText = await fsp.readFile(filePath, "utf8");
+      data = JSON.parse(rawText);
     } catch (err) {
       throw new Error(`JSON 解析失敗：${err instanceof Error ? err.message : String(err)}`);
     }
@@ -2008,5 +2105,42 @@ export async function importArchiveBytes(
   if (detectedSet.size > 0) {
     summary.platform = summary.platforms_detected.join(", ");
   }
+
+  if (options?.vaultRaw !== false) {
+    summary.raw_vault = await vaultRawImportFile(storage, filePath, filename, summary, acct);
+  }
+
   return summary;
+}
+
+export async function importArchiveBytes(
+  storage: ArchiveStorage,
+  filename: string,
+  rawBytes: Buffer,
+  platformHint = "auto",
+  accountId = "default",
+  selfNamesRaw = "",
+  options?: { vaultRaw?: boolean }
+): Promise<ImportSummary> {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ai-archive-import-"));
+  const safeBase = path.basename(filename || "import.bin").replace(/[^a-zA-Z0-9._-]+/g, "_") || "import.bin";
+  const tmpFile = path.join(tmpDir, safeBase);
+  try {
+    await fsp.writeFile(tmpFile, rawBytes);
+    return await importArchiveFile(
+      storage,
+      tmpFile,
+      filename,
+      platformHint,
+      accountId,
+      selfNamesRaw,
+      options
+    );
+  } finally {
+    try {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
 }
