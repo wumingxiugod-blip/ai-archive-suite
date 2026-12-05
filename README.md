@@ -28,11 +28,27 @@
   - **擴充 ID 自動鎖定（TOFU + 白名單）**：`/api/auth/token` 首次配對後自動鎖定您的擴充 ID（可於 Dashboard「儲存設定」檢視或管理 `allowed_extension_ids`），避免其他已安裝擴充讀取您的 Token。
   - **防 XSS 搜尋摘要 + 嚴格 CSP + 連結白名單**：搜尋摘要先由後端以私有標記字元與 HTML 跳脫處理，前端再以純 DOM 節點渲染；儀表板套用每次請求隨機 `nonce` 的嚴格 CSP，附件端點加上 `sandbox` 隔離，外部連結僅允許 `http://` 與 `https://`。
 
-### 3. 全平台支援
-- **Chrome 擴充即時側錄（10 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50` 含側邊欄 ID 比對、歷史批次備份與檔案上傳卡)、**Google AI Studio**（含新對話草稿穩定 ID）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
+### 3. 進階紀錄、備份與敏感保護 (v2.4.0)
+- **一鍵備份 (ZIP) 與完整性檢查**：
+  - 啟動時自動執行 SQLite `PRAGMA integrity_check`，儀表板頂部即時顯示狀態，並可於「儲存設定」手動重檢（`GET /api/integrity`）。
+  - 儀表板一鍵下載完整備份 ZIP（`GET /api/backup`），使用 WAL 安全快照 `VACUUM INTO` 打包 `archive.db`、`_assets/**`、`config.json` 與 `backup_manifest.json`。
+- **模型、系統指令與參數紀錄**：
+  - 保留對話層級 `model_name`、`system_prompt`、`custom_instructions`、`project_name`（GPT / Project / Gem）與 `model_params`（`temperature`、`top_p`、`top_k`、`max_output_tokens`、`thinking_budget`），以及每則訊息的 `model_name`。
+  - Google AI Studio 與其他 9 大平台同時透過 DOM 與唯讀網路攔截器擷取；*實務提醒：由於各家網頁前端與 `batchexecute` 結構會持續微調，建議在真實 Chrome 中抽測實際 AI Studio / 平台頁面確認欄位命中率。*
+- **敏感資訊偵測標記（保真不遮蔽）與排除**：
+  - 自動偵測 `sk-`、`sk-ant-`、`AIza`、`ghp_`、`AKIA`、PEM 私鑰、JWT 等密鑰樣式並加上警告標記（**絕不自動遮蔽原檔**，維持封存保真度）。
+  - 儀表板支援「僅看敏感」篩選；語料匯出（Corpus ETL）預設勾選「排除含敏感資訊的訊息」（`exclude_sensitive=1`），避免密鑰外洩進訓練語料。
+  - Chrome 擴充彈窗支援 **依平台排除** 與 **排除目前對話**（排除後停止自動存檔，仍可手動點擊立即備份）。
+- **引用來源（Citations）**：
+  - 保留 AI 搜尋／接地來源連結（僅限安全 `http://` / `https://`），於 SQLite、`conversation.md`、`raw.json` 與儀表板訊息下方整齊呈現。
+- **ChatGPT 匯入保留所有分支**：
+  - 官方匯入檔解析 `mapping` 樹狀結構時，除主線外一併完整保留所有重新生成或編輯提問後的旁支回應（`branches`），支援 FTS5 全文檢索、`conversation.md` 附錄與儀表板摺疊檢視。
+
+### 4. 全平台支援
+- **Chrome 擴充即時側錄（10 大 Web AI）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50` 含側邊欄 ID 比對、歷史批次備份與檔案上傳卡)、**Google AI Studio**（含系統指令／模型／參數擷取與新對話草稿穩定 ID）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
 - **桌面端本地監控（真實檔案掃描）**：Cursor (`state.vscdb`)、Antigravity (`.gemini/antigravity/brain`)、Codex (`.codex/sessions/*.jsonl`)、VS Code Copilot (`workspaceStorage/*/chatSessions/*.json`)。
-- **官方備份匯入（JSON / ZIP / HTML / TXT）**：ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Google Takeout (Gemini / AI Mode / 我的活動)、Meta (IG / FB / Messenger 含 Mojibake 修復)、Discord (官方資料包 ZIP / DiscordChatExporter JSON)、LINE (`.txt`)、Chrome History、AI Archive `raw.json`。
-- **數位分身語料匯出 (Corpus ETL)**：一鍵匯出 `corpus_self_only.jsonl`（純本人發言＋上一句 `prompt_context`）與 `corpus_all.jsonl`。
+- **官方備份匯入（JSON / ZIP / HTML / TXT）**：ChatGPT（含完整分支、模型、系統/自訂指令與引用來源）、Claude、DeepSeek (v2/v3)、Grok、Qwen、Google Takeout (Gemini / AI Mode / 我的活動)、Meta (IG / FB / Messenger 含 Mojibake 修復)、Discord (官方資料包 ZIP / DiscordChatExporter JSON)、LINE (`.txt`)、Chrome History、AI Archive `raw.json`。
+- **數位分身語料匯出 (Corpus ETL)**：一鍵匯出 `corpus_self_only.jsonl`（純本人發言＋上一句 `prompt_context`）與 `corpus_all.jsonl`（預設自動排除含敏感資訊訊息）。
 
 ---
 

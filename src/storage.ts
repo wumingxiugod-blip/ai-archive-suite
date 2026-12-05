@@ -1,8 +1,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import AdmZip from "adm-zip";
 import sharp from "sharp";
+import {
+  detectSensitivePatterns,
+  sanitizeBranches,
+  sanitizeCitations,
+  sanitizeModelParams,
+} from "./detectors.ts";
+import type { CitationItem, ConversationBranch } from "./detectors.ts";
+
+export type { CitationItem, ConversationBranch };
 
 export const PLATFORM_LABELS: Record<string, string> = {
   google_ai: "Google AI Mode",
@@ -135,6 +146,21 @@ export interface StoredAttachmentMeta {
   deduplicated?: boolean;
 }
 
+export interface IntegrityCheckResult {
+  ok: boolean;
+  messages: string[];
+  checked_at: string;
+  db_size_bytes: number;
+}
+
+export interface BackupZipResult {
+  filename: string;
+  buffer: Buffer;
+  integrity: IntegrityCheckResult;
+  files_count: number;
+  size_bytes: number;
+}
+
 export interface MessageInput {
   role?: string;
   speaker?: string;
@@ -143,6 +169,8 @@ export interface MessageInput {
   created_at?: string;
   timestamp_source?: "source" | "captured";
   platform_msg_id?: string;
+  model_name?: string;
+  citations?: CitationItem[];
   attachments?: AttachmentInput[];
 }
 
@@ -162,6 +190,9 @@ export interface StoredMessage {
   last_seen_at: string;
   timestamp_source: "source" | "captured";
   platform_msg_id?: string;
+  model_name?: string;
+  citations?: CitationItem[];
+  sensitive_tags?: string[];
   missing_strikes?: number;
   partial_missing_strikes?: number;
   pending_deletion?: boolean;
@@ -210,6 +241,14 @@ export interface StoredConversation {
   title: string;
   url: string;
   source_type: string;
+  model_name: string;
+  system_prompt: string;
+  custom_instructions: string;
+  project_name: string;
+  model_params: Record<string, string | number | boolean>;
+  has_sensitive: boolean;
+  sensitive_types: string[];
+  branches: ConversationBranch[];
   created_at: string;
   updated_at: string;
   last_seen_at: string;
@@ -231,6 +270,11 @@ export interface ConversationSummary {
   title: string;
   url: string;
   source_type: string;
+  model_name: string;
+  project_name: string;
+  has_sensitive: boolean;
+  sensitive_types: string[];
+  branch_count: number;
   created_at: string;
   updated_at: string;
   last_seen_at: string;
@@ -250,6 +294,12 @@ export interface UpsertConversationParams {
   messages: MessageInput[];
   url?: string;
   source_type?: string;
+  model_name?: string;
+  system_prompt?: string;
+  custom_instructions?: string;
+  project_name?: string;
+  model_params?: Record<string, unknown>;
+  branches?: ConversationBranch[];
   created_at?: string;
   updated_at?: string;
   account_id?: string;
@@ -271,6 +321,9 @@ export interface UpsertResult {
   pending_deletion_strikes?: number;
   partial_snapshot_detected?: boolean;
   edited_detected?: number;
+  has_sensitive?: boolean;
+  sensitive_types?: string[];
+  branch_count?: number;
 }
 
 export interface ReconcileSidebarParams {
@@ -454,6 +507,10 @@ function parseIsoMs(iso: string | undefined): number {
 
 function toStoredMessage(row: Record<string, unknown>): StoredMessage {
   const prevVers = parseJsonSafe<MessageVersion[]>(row.previous_versions_json, []);
+  const citations = sanitizeCitations(parseJsonSafe<CitationItem[]>(row.citations_json, []));
+  const sensitiveTags = parseJsonSafe<string[]>(row.sensitive_tags_json, []).filter(
+    (t): t is string => typeof t === "string" && Boolean(t)
+  );
   const firstSeen = String(row.first_seen_at || row.created_at || "");
   const msg: StoredMessage = {
     seq: Number(row.seq ?? 0),
@@ -468,6 +525,9 @@ function toStoredMessage(row: Record<string, unknown>): StoredMessage {
     msg_hash: String(row.msg_hash ?? ""),
   };
   if (row.platform_msg_id) msg.platform_msg_id = String(row.platform_msg_id);
+  if (row.model_name) msg.model_name = String(row.model_name);
+  if (citations.length > 0) msg.citations = citations;
+  if (sensitiveTags.length > 0) msg.sensitive_tags = sensitiveTags;
   const strikes = Number(row.missing_strikes || 0);
   if (strikes > 0) msg.missing_strikes = strikes;
   const partialStrikes = Number(row.partial_missing_strikes || 0);
@@ -492,6 +552,7 @@ export class ArchiveStorage {
   convert_images_to_webp: boolean;
   webp_quality: number;
   save_raw_json: boolean;
+  lastIntegrityCheck: IntegrityCheckResult;
 
   private db: DatabaseSync;
 
@@ -514,6 +575,7 @@ export class ArchiveStorage {
 
     this.db = new DatabaseSync(this.db_path);
     this.initDb();
+    this.lastIntegrityCheck = this.checkIntegrity();
   }
 
   close(): void {
@@ -521,6 +583,115 @@ export class ArchiveStorage {
       this.db.close();
     } catch {
       // ignore if already closed
+    }
+  }
+
+  checkIntegrity(): IntegrityCheckResult {
+    const checkedAt = utcNowIso();
+    let dbSize = 0;
+    try {
+      dbSize = fs.statSync(this.db_path).size;
+    } catch {
+      dbSize = 0;
+    }
+    try {
+      const rows = this.db.prepare("PRAGMA integrity_check;").all() as Array<Record<string, unknown>>;
+      const messages = rows.map((r) => String(Object.values(r)[0] ?? "")).filter(Boolean);
+      const ok = messages.length === 1 && messages[0].toLowerCase() === "ok";
+      const result: IntegrityCheckResult = {
+        ok,
+        messages: messages.length > 0 ? messages : ["unknown"],
+        checked_at: checkedAt,
+        db_size_bytes: dbSize,
+      };
+      this.lastIntegrityCheck = result;
+      return result;
+    } catch (err) {
+      const result: IntegrityCheckResult = {
+        ok: false,
+        messages: [err instanceof Error ? err.message : String(err)],
+        checked_at: checkedAt,
+        db_size_bytes: dbSize,
+      };
+      this.lastIntegrityCheck = result;
+      return result;
+    }
+  }
+
+  createBackupZip(configPath?: string): BackupZipResult {
+    const integrity = this.checkIntegrity();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-backup-"));
+    const snapshotPath = path.join(tmpDir, "archive.db");
+    const stamp = utcNowIso().replace(/[-:]/g, "").replace("T", "-").replace("Z", "");
+    const filename = `ai-archive-backup-${stamp}.zip`;
+
+    try {
+      // Online WAL-safe SQLite snapshot via VACUUM INTO
+      const escapedSnapshotPath = snapshotPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escapedSnapshotPath}';`);
+
+      const zip = new AdmZip();
+      let filesCount = 0;
+
+      zip.addLocalFile(snapshotPath, "", "archive.db");
+      filesCount += 1;
+
+      // Include _assets directory recursively
+      const addDirRecursive = (dirPath: string, zipPrefix: string) => {
+        if (!fs.existsSync(dirPath)) return;
+        const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+        for (const entry of entries) {
+          const full = path.join(dirPath, entry.name);
+          const relZip = zipPrefix ? `${zipPrefix}/${entry.name}` : entry.name;
+          if (entry.isDirectory()) {
+            addDirRecursive(full, relZip);
+          } else if (entry.isFile()) {
+            const zipDir = path.posix.dirname(relZip);
+            zip.addLocalFile(full, zipDir === "." ? "" : zipDir, entry.name);
+            filesCount += 1;
+          }
+        }
+      };
+      addDirRecursive(this.assets_dir, "_assets");
+
+      // Include config.json if it exists
+      if (configPath && fs.existsSync(configPath)) {
+        zip.addLocalFile(configPath, "", "config.json");
+        filesCount += 1;
+      }
+
+      const stats = this.getStats();
+      const manifest = {
+        backup_format: "ai-archive-suite-backup-v1",
+        created_at: utcNowIso(),
+        integrity,
+        stats: {
+          total_conversations: stats.total_conversations,
+          deleted_conversations: stats.deleted_conversations,
+          total_messages: stats.total_messages,
+          deleted_messages: stats.deleted_messages,
+          total_events: stats.total_events,
+          total_assets: stats.total_assets,
+        },
+        includes_config: Boolean(configPath && fs.existsSync(configPath)),
+      };
+      zip.addFile("backup_manifest.json", Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8"));
+      filesCount += 1;
+
+      const buffer = zip.toBuffer();
+      return {
+        filename,
+        buffer,
+        integrity,
+        files_count: filesCount,
+        size_bytes: buffer.length,
+      };
+    } finally {
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   }
 
@@ -537,6 +708,14 @@ export class ArchiveStorage {
         title TEXT NOT NULL,
         url TEXT DEFAULT '',
         source_type TEXT DEFAULT 'web',
+        model_name TEXT NOT NULL DEFAULT '',
+        system_prompt TEXT NOT NULL DEFAULT '',
+        custom_instructions TEXT NOT NULL DEFAULT '',
+        project_name TEXT NOT NULL DEFAULT '',
+        model_params_json TEXT NOT NULL DEFAULT '{}',
+        has_sensitive INTEGER NOT NULL DEFAULT 0,
+        sensitive_types_json TEXT NOT NULL DEFAULT '[]',
+        branches_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         last_seen_at TEXT NOT NULL DEFAULT '',
@@ -562,6 +741,9 @@ export class ArchiveStorage {
         last_seen_at TEXT NOT NULL DEFAULT '',
         timestamp_source TEXT NOT NULL DEFAULT 'source',
         platform_msg_id TEXT NOT NULL DEFAULT '',
+        model_name TEXT NOT NULL DEFAULT '',
+        citations_json TEXT NOT NULL DEFAULT '[]',
+        sensitive_tags_json TEXT NOT NULL DEFAULT '[]',
         missing_strikes INTEGER NOT NULL DEFAULT 0,
         partial_missing_strikes INTEGER NOT NULL DEFAULT 0,
         edited_at TEXT NOT NULL DEFAULT '',
@@ -619,23 +801,24 @@ export class ArchiveStorage {
         (r) => String(r.name)
       )
     );
-    if (!convCols.has("account_id")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';");
-    }
-    if (!convCols.has("last_seen_at")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
-    }
-    if (!convCols.has("sidebar_missing_strikes")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN sidebar_missing_strikes INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!convCols.has("is_deleted")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!convCols.has("deleted_at")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';");
-    }
-    if (!convCols.has("deleted_message_count")) {
-      this.db.exec("ALTER TABLE conversations ADD COLUMN deleted_message_count INTEGER DEFAULT 0;");
+    const convMigrations: Array<[string, string]> = [
+      ["account_id", "ALTER TABLE conversations ADD COLUMN account_id TEXT NOT NULL DEFAULT 'default';"],
+      ["model_name", "ALTER TABLE conversations ADD COLUMN model_name TEXT NOT NULL DEFAULT '';"],
+      ["system_prompt", "ALTER TABLE conversations ADD COLUMN system_prompt TEXT NOT NULL DEFAULT '';"],
+      ["custom_instructions", "ALTER TABLE conversations ADD COLUMN custom_instructions TEXT NOT NULL DEFAULT '';"],
+      ["project_name", "ALTER TABLE conversations ADD COLUMN project_name TEXT NOT NULL DEFAULT '';"],
+      ["model_params_json", "ALTER TABLE conversations ADD COLUMN model_params_json TEXT NOT NULL DEFAULT '{}';"],
+      ["has_sensitive", "ALTER TABLE conversations ADD COLUMN has_sensitive INTEGER NOT NULL DEFAULT 0;"],
+      ["sensitive_types_json", "ALTER TABLE conversations ADD COLUMN sensitive_types_json TEXT NOT NULL DEFAULT '[]';"],
+      ["branches_json", "ALTER TABLE conversations ADD COLUMN branches_json TEXT NOT NULL DEFAULT '[]';"],
+      ["last_seen_at", "ALTER TABLE conversations ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';"],
+      ["sidebar_missing_strikes", "ALTER TABLE conversations ADD COLUMN sidebar_missing_strikes INTEGER NOT NULL DEFAULT 0;"],
+      ["is_deleted", "ALTER TABLE conversations ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;"],
+      ["deleted_at", "ALTER TABLE conversations ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';"],
+      ["deleted_message_count", "ALTER TABLE conversations ADD COLUMN deleted_message_count INTEGER DEFAULT 0;"],
+    ];
+    for (const [col, sql] of convMigrations) {
+      if (!convCols.has(col)) this.db.exec(sql);
     }
 
     const msgCols = new Set(
@@ -643,38 +826,24 @@ export class ArchiveStorage {
         (r) => String(r.name)
       )
     );
-    if (!msgCols.has("speaker")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN speaker TEXT NOT NULL DEFAULT '';");
-    }
-    if (!msgCols.has("first_seen_at")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT '';");
-    }
-    if (!msgCols.has("last_seen_at")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
-    }
-    if (!msgCols.has("timestamp_source")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN timestamp_source TEXT NOT NULL DEFAULT 'source';");
-    }
-    if (!msgCols.has("platform_msg_id")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN platform_msg_id TEXT NOT NULL DEFAULT '';");
-    }
-    if (!msgCols.has("missing_strikes")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN missing_strikes INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!msgCols.has("partial_missing_strikes")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN partial_missing_strikes INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!msgCols.has("edited_at")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT '';");
-    }
-    if (!msgCols.has("previous_versions_json")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN previous_versions_json TEXT NOT NULL DEFAULT '[]';");
-    }
-    if (!msgCols.has("is_deleted")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;");
-    }
-    if (!msgCols.has("deleted_at")) {
-      this.db.exec("ALTER TABLE messages ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';");
+    const msgMigrations: Array<[string, string]> = [
+      ["speaker", "ALTER TABLE messages ADD COLUMN speaker TEXT NOT NULL DEFAULT '';"],
+      ["first_seen_at", "ALTER TABLE messages ADD COLUMN first_seen_at TEXT NOT NULL DEFAULT '';"],
+      ["last_seen_at", "ALTER TABLE messages ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';"],
+      ["timestamp_source", "ALTER TABLE messages ADD COLUMN timestamp_source TEXT NOT NULL DEFAULT 'source';"],
+      ["platform_msg_id", "ALTER TABLE messages ADD COLUMN platform_msg_id TEXT NOT NULL DEFAULT '';"],
+      ["model_name", "ALTER TABLE messages ADD COLUMN model_name TEXT NOT NULL DEFAULT '';"],
+      ["citations_json", "ALTER TABLE messages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]';"],
+      ["sensitive_tags_json", "ALTER TABLE messages ADD COLUMN sensitive_tags_json TEXT NOT NULL DEFAULT '[]';"],
+      ["missing_strikes", "ALTER TABLE messages ADD COLUMN missing_strikes INTEGER NOT NULL DEFAULT 0;"],
+      ["partial_missing_strikes", "ALTER TABLE messages ADD COLUMN partial_missing_strikes INTEGER NOT NULL DEFAULT 0;"],
+      ["edited_at", "ALTER TABLE messages ADD COLUMN edited_at TEXT NOT NULL DEFAULT '';"],
+      ["previous_versions_json", "ALTER TABLE messages ADD COLUMN previous_versions_json TEXT NOT NULL DEFAULT '[]';"],
+      ["is_deleted", "ALTER TABLE messages ADD COLUMN is_deleted INTEGER NOT NULL DEFAULT 0;"],
+      ["deleted_at", "ALTER TABLE messages ADD COLUMN deleted_at TEXT NOT NULL DEFAULT '';"],
+    ];
+    for (const [col, sql] of msgMigrations) {
+      if (!msgCols.has(col)) this.db.exec(sql);
     }
 
     const evCols = new Set(
@@ -735,7 +904,7 @@ export class ArchiveStorage {
     }
 
     const convs = this.db
-      .prepare("SELECT id, platform, account_id, title FROM conversations")
+      .prepare("SELECT id, platform, account_id, title, system_prompt, branches_json FROM conversations")
       .all() as Array<Record<string, unknown>>;
     const getMsgs = this.db.prepare(
       "SELECT content_md FROM messages WHERE conversation_id = ? ORDER BY is_deleted ASC, seq ASC"
@@ -752,9 +921,17 @@ export class ArchiveStorage {
       : null;
     for (const c of convs) {
       const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
+      const branches = sanitizeBranches(parseJsonSafe<ConversationBranch[]>(c.branches_json, []));
+      const branchTexts = branches.flatMap((b) => b.messages.map((bm) => bm.content_md));
       const safeTitle = stripSnippetSentinels(String(c.title || ""));
       const fullText = stripSnippetSentinels(
-        msgs.map((m) => String(m.content_md || "")).join("\n\n")
+        [
+          String(c.system_prompt || ""),
+          ...msgs.map((m) => String(m.content_md || "")),
+          ...branchTexts,
+        ]
+          .filter(Boolean)
+          .join("\n\n")
       );
       if (insFts) {
         insFts.run(Number(c.id), String(c.platform), String(c.account_id), safeTitle, fullText);
@@ -1052,6 +1229,10 @@ export class ArchiveStorage {
         timestampSource = sourceType === "web" || sourceType === "web_captured" ? "captured" : "source";
       }
 
+      const modelName = String(msg.model_name || "").trim().slice(0, 120);
+      const citations = sanitizeCitations(msg.citations);
+      const sensitiveTags = detectSensitivePatterns(contentMd);
+
       normalizedMsgs.push({
         seq: normalizedMsgs.length,
         role,
@@ -1062,6 +1243,9 @@ export class ArchiveStorage {
         last_seen_at: now,
         timestamp_source: timestampSource,
         ...(msg.platform_msg_id ? { platform_msg_id: String(msg.platform_msg_id).trim() } : {}),
+        ...(modelName ? { model_name: modelName } : {}),
+        ...(citations.length > 0 ? { citations } : {}),
+        ...(sensitiveTags.length > 0 ? { sensitive_tags: sensitiveTags } : {}),
         attachments: storedAttachments,
         msg_hash: msgHash,
       });
@@ -1071,17 +1255,100 @@ export class ArchiveStorage {
       return { status: "skipped", reason: "no_messages" };
     }
 
-    const computeContentHash = (msgs: StoredMessage[]) =>
+    const incomingModelName = String(params.model_name || "").trim().slice(0, 120);
+    const incomingSystemPrompt = String(params.system_prompt || "").trim();
+    const incomingCustomInstructions = String(params.custom_instructions || "").trim();
+    const incomingProjectName = String(params.project_name || "").trim().slice(0, 160);
+    const incomingModelParams = sanitizeModelParams(params.model_params);
+    const incomingBranches = sanitizeBranches(params.branches);
+
+    const existingModelName = existingRow ? String(existingRow.model_name || "") : "";
+    const existingSystemPrompt = existingRow ? String(existingRow.system_prompt || "") : "";
+    const existingCustomInstructions = existingRow ? String(existingRow.custom_instructions || "") : "";
+    const existingProjectName = existingRow ? String(existingRow.project_name || "") : "";
+    const existingModelParams = existingRow
+      ? sanitizeModelParams(parseJsonSafe<Record<string, unknown>>(existingRow.model_params_json, {}))
+      : {};
+    const existingBranches = existingRow
+      ? sanitizeBranches(parseJsonSafe<ConversationBranch[]>(existingRow.branches_json, []))
+      : [];
+
+    const inferredModelFromMsgs =
+      normalizedMsgs.find((m) => m.model_name)?.model_name || "";
+    const mergedModelName = incomingModelName || existingModelName || inferredModelFromMsgs;
+    const mergedSystemPrompt = incomingSystemPrompt || existingSystemPrompt;
+    const mergedCustomInstructions = incomingCustomInstructions || existingCustomInstructions;
+    const mergedProjectName = incomingProjectName || existingProjectName;
+    const mergedModelParams = {
+      ...existingModelParams,
+      ...incomingModelParams,
+    };
+    const mergedBranches =
+      incomingBranches.length > 0 ? incomingBranches : existingBranches;
+
+    const collectSensitiveTypes = (
+      active: StoredMessage[],
+      deleted: DeletedMessageRecord[],
+      branches: ConversationBranch[],
+      sysPrompt: string,
+      custInstr: string
+    ): string[] => {
+      const tags = new Set<string>();
+      for (const m of active) {
+        for (const t of m.sensitive_tags || []) tags.add(t);
+      }
+      for (const dm of deleted) {
+        for (const t of dm.sensitive_tags || []) tags.add(t);
+      }
+      for (const b of branches) {
+        for (const bm of b.messages) {
+          for (const t of bm.sensitive_tags || []) tags.add(t);
+        }
+      }
+      for (const t of detectSensitivePatterns(sysPrompt)) tags.add(t);
+      for (const t of detectSensitivePatterns(custInstr)) tags.add(t);
+      return Array.from(tags).sort();
+    };
+
+    const computeContentHash = (
+      msgs: StoredMessage[],
+      meta: {
+        modelName: string;
+        systemPrompt: string;
+        customInstructions: string;
+        projectName: string;
+        modelParams: Record<string, string | number | boolean>;
+        branches: ConversationBranch[];
+      }
+    ) =>
       shortHash(
         JSON.stringify({
           title: cleanTitle,
           account_id: acctKey,
-          msgs: msgs.map((m) => `${m.msg_hash}:${m.missing_strikes || 0}:${m.partial_missing_strikes || 0}`),
+          model_name: meta.modelName,
+          system_prompt: meta.systemPrompt,
+          custom_instructions: meta.customInstructions,
+          project_name: meta.projectName,
+          model_params: meta.modelParams,
+          branches_count: meta.branches.length,
+          branches_ids: meta.branches.map((b) => `${b.branch_id}:${b.messages.length}`),
+          msgs: msgs.map(
+            (m) =>
+              `${m.msg_hash}:${m.missing_strikes || 0}:${m.partial_missing_strikes || 0}:${m.model_name || ""}:${(m.citations || []).length}`
+          ),
         }),
         24
       );
 
-    const incomingContentHash = computeContentHash(normalizedMsgs);
+    const metaBundle = {
+      modelName: mergedModelName,
+      systemPrompt: mergedSystemPrompt,
+      customInstructions: mergedCustomInstructions,
+      projectName: mergedProjectName,
+      modelParams: mergedModelParams,
+      branches: mergedBranches,
+    };
+    const incomingContentHash = computeContentHash(normalizedMsgs, metaBundle);
 
     // Fast path: identical content hash, not deleted, no pending strikes, and no timestamp upgrades needed
     if (
@@ -1122,6 +1389,9 @@ export class ArchiveStorage {
           account_id: acctKey,
           folder_relpath: String(existingRow.folder_relpath),
           message_count: normalizedMsgs.length,
+          has_sensitive: Number(existingRow.has_sensitive || 0) === 1,
+          sensitive_types: parseJsonSafe<string[]>(existingRow.sensitive_types_json, []),
+          branch_count: mergedBranches.length,
         };
       }
     }
@@ -1175,6 +1445,12 @@ export class ArchiveStorage {
         nm.pending_deletion = false;
         if (!nm.platform_msg_id && prev.platform_msg_id) {
           nm.platform_msg_id = prev.platform_msg_id;
+        }
+        if (!nm.model_name && prev.model_name) {
+          nm.model_name = prev.model_name;
+        }
+        if ((!nm.citations || nm.citations.length === 0) && prev.citations && prev.citations.length > 0) {
+          nm.citations = prev.citations;
         }
         if (prev.edited_at) nm.edited_at = prev.edited_at;
         if (prev.previous_versions && prev.previous_versions.length > 0) {
@@ -1462,7 +1738,15 @@ export class ArchiveStorage {
         }));
       }
 
-      const finalContentHash = computeContentHash(finalActiveMsgs);
+      const finalContentHash = computeContentHash(finalActiveMsgs, metaBundle);
+      const mergedSensitiveTypes = collectSensitiveTypes(
+        finalActiveMsgs,
+        deletedMsgs,
+        mergedBranches,
+        mergedSystemPrompt,
+        mergedCustomInstructions
+      );
+      const hasSensitive = mergedSensitiveTypes.length > 0;
 
       const wasDeleted = Number(existingRow.is_deleted || 0) === 1;
       if (wasDeleted) {
@@ -1495,7 +1779,10 @@ export class ArchiveStorage {
         this.db
           .prepare(
             `UPDATE conversations
-             SET title = ?, url = ?, source_type = ?, created_at = ?, updated_at = ?, last_seen_at = ?,
+             SET title = ?, url = ?, source_type = ?,
+                 model_name = ?, system_prompt = ?, custom_instructions = ?, project_name = ?,
+                 model_params_json = ?, has_sensitive = ?, sensitive_types_json = ?, branches_json = ?,
+                 created_at = ?, updated_at = ?, last_seen_at = ?,
                  sidebar_missing_strikes = 0, is_deleted = 0, deleted_at = '',
                  message_count = ?, deleted_message_count = ?, content_hash = ?
              WHERE id = ?`
@@ -1504,6 +1791,14 @@ export class ArchiveStorage {
             cleanTitle,
             mergedUrl,
             mergedSourceType,
+            mergedModelName,
+            mergedSystemPrompt,
+            mergedCustomInstructions,
+            mergedProjectName,
+            JSON.stringify(mergedModelParams),
+            hasSensitive ? 1 : 0,
+            JSON.stringify(mergedSensitiveTypes),
+            JSON.stringify(mergedBranches),
             mergedCreatedAt,
             updatedAt,
             now,
@@ -1514,7 +1809,16 @@ export class ArchiveStorage {
           );
 
         this.replaceConversationMessages(convId, finalActiveMsgs, deletedMsgs);
-        this.updateFts(convId, platformKey, acctKey, cleanTitle, finalActiveMsgs, deletedMsgs);
+        this.updateFts(
+          convId,
+          platformKey,
+          acctKey,
+          cleanTitle,
+          finalActiveMsgs,
+          deletedMsgs,
+          mergedBranches,
+          mergedSystemPrompt
+        );
         this.db.exec("COMMIT;");
       } catch (err) {
         this.db.exec("ROLLBACK;");
@@ -1529,6 +1833,14 @@ export class ArchiveStorage {
         title: cleanTitle,
         url: mergedUrl,
         source_type: mergedSourceType,
+        model_name: mergedModelName,
+        system_prompt: mergedSystemPrompt,
+        custom_instructions: mergedCustomInstructions,
+        project_name: mergedProjectName,
+        model_params: mergedModelParams,
+        has_sensitive: hasSensitive,
+        sensitive_types: mergedSensitiveTypes,
+        branches: mergedBranches,
         created_at: mergedCreatedAt,
         updated_at: updatedAt,
         last_seen_at: now,
@@ -1550,18 +1862,30 @@ export class ArchiveStorage {
         pending_deletion_strikes: pendingDeletionStrikes,
         partial_snapshot_detected: isPartialSnapshot,
         edited_detected: editedCount,
+        has_sensitive: hasSensitive,
+        sensitive_types: mergedSensitiveTypes,
+        branch_count: mergedBranches.length,
       };
     }
 
     // Create brand-new conversation
+    const createdSensitiveTypes = collectSensitiveTypes(
+      normalizedMsgs,
+      [],
+      mergedBranches,
+      mergedSystemPrompt,
+      mergedCustomInstructions
+    );
+    const createdHasSensitive = createdSensitiveTypes.length > 0;
+
     let convId = 0;
     this.db.exec("BEGIN IMMEDIATE;");
     try {
       const insertRes = this.db
         .prepare(
           `INSERT INTO conversations
-           (platform, account_id, external_id, title, url, source_type, created_at, updated_at, last_seen_at, sidebar_missing_strikes, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, 0, ?, ?)`
+           (platform, account_id, external_id, title, url, source_type, model_name, system_prompt, custom_instructions, project_name, model_params_json, has_sensitive, sensitive_types_json, branches_json, created_at, updated_at, last_seen_at, sidebar_missing_strikes, is_deleted, deleted_at, message_count, deleted_message_count, folder_relpath, content_hash)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, '', ?, 0, ?, ?)`
         )
         .run(
           platformKey,
@@ -1570,6 +1894,14 @@ export class ArchiveStorage {
           cleanTitle,
           url,
           sourceType,
+          mergedModelName,
+          mergedSystemPrompt,
+          mergedCustomInstructions,
+          mergedProjectName,
+          JSON.stringify(mergedModelParams),
+          createdHasSensitive ? 1 : 0,
+          JSON.stringify(createdSensitiveTypes),
+          JSON.stringify(mergedBranches),
           createdAt,
           updatedAt,
           now,
@@ -1579,7 +1911,16 @@ export class ArchiveStorage {
         );
       convId = Number(insertRes.lastInsertRowid);
       this.replaceConversationMessages(convId, normalizedMsgs, []);
-      this.updateFts(convId, platformKey, acctKey, cleanTitle, normalizedMsgs, []);
+      this.updateFts(
+        convId,
+        platformKey,
+        acctKey,
+        cleanTitle,
+        normalizedMsgs,
+        [],
+        mergedBranches,
+        mergedSystemPrompt
+      );
       this.db.exec("COMMIT;");
     } catch (err) {
       this.db.exec("ROLLBACK;");
@@ -1620,6 +1961,14 @@ export class ArchiveStorage {
       title: cleanTitle,
       url,
       source_type: sourceType,
+      model_name: mergedModelName,
+      system_prompt: mergedSystemPrompt,
+      custom_instructions: mergedCustomInstructions,
+      project_name: mergedProjectName,
+      model_params: mergedModelParams,
+      has_sensitive: createdHasSensitive,
+      sensitive_types: createdSensitiveTypes,
+      branches: mergedBranches,
       created_at: createdAt,
       updated_at: updatedAt,
       last_seen_at: now,
@@ -1636,6 +1985,9 @@ export class ArchiveStorage {
       account_id: acctKey,
       folder_relpath: targetFolderRelpath,
       message_count: normalizedMsgs.length,
+      has_sensitive: createdHasSensitive,
+      sensitive_types: createdSensitiveTypes,
+      branch_count: mergedBranches.length,
     };
   }
 
@@ -1647,8 +1999,8 @@ export class ArchiveStorage {
     this.db.prepare("DELETE FROM messages WHERE conversation_id = ?").run(convId);
     const ins = this.db.prepare(
       `INSERT INTO messages
-       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, last_seen_at, timestamp_source, platform_msg_id, missing_strikes, partial_missing_strikes, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+       (conversation_id, seq, role, speaker, content_md, created_at, first_seen_at, last_seen_at, timestamp_source, platform_msg_id, model_name, citations_json, sensitive_tags_json, missing_strikes, partial_missing_strikes, edited_at, previous_versions_json, is_deleted, deleted_at, attachments_json, msg_hash)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     for (const m of activeMsgs) {
@@ -1663,6 +2015,9 @@ export class ArchiveStorage {
         m.last_seen_at || m.first_seen_at,
         m.timestamp_source,
         m.platform_msg_id || "",
+        m.model_name || "",
+        JSON.stringify(m.citations || []),
+        JSON.stringify(m.sensitive_tags || []),
         m.missing_strikes || 0,
         m.partial_missing_strikes || 0,
         m.edited_at || "",
@@ -1686,6 +2041,9 @@ export class ArchiveStorage {
         dm.last_seen_at || dm.first_seen_at,
         dm.timestamp_source,
         dm.platform_msg_id || "",
+        dm.model_name || "",
+        JSON.stringify(dm.citations || []),
+        JSON.stringify(dm.sensitive_tags || []),
         0,
         0,
         dm.edited_at || "",
@@ -1704,11 +2062,21 @@ export class ArchiveStorage {
     accountId: string,
     title: string,
     activeMsgs: StoredMessage[],
-    deletedMsgs: DeletedMessageRecord[]
+    deletedMsgs: DeletedMessageRecord[],
+    branches: ConversationBranch[] = [],
+    systemPrompt = ""
   ): void {
     const safeTitle = stripSnippetSentinels(title);
+    const branchTexts = branches.flatMap((b) => b.messages.map((bm) => bm.content_md));
     const fullText = stripSnippetSentinels(
-      [...activeMsgs.map((m) => m.content_md), ...deletedMsgs.map((m) => m.content_md)].join("\n\n")
+      [
+        systemPrompt,
+        ...activeMsgs.map((m) => m.content_md),
+        ...deletedMsgs.map((m) => m.content_md),
+        ...branchTexts,
+      ]
+        .filter(Boolean)
+        .join("\n\n")
     );
     this.db.prepare("DELETE FROM conversations_fts WHERE conversation_id = ?").run(convId);
     this.db
@@ -1733,6 +2101,14 @@ export class ArchiveStorage {
     title: string;
     url: string;
     source_type: string;
+    model_name?: string;
+    system_prompt?: string;
+    custom_instructions?: string;
+    project_name?: string;
+    model_params?: Record<string, string | number | boolean>;
+    has_sensitive?: boolean;
+    sensitive_types?: string[];
+    branches?: ConversationBranch[];
     created_at: string;
     updated_at: string;
     last_seen_at?: string;
@@ -1746,20 +2122,31 @@ export class ArchiveStorage {
     const depth = conv.folder_relpath.split("/").filter(Boolean).length;
     const relPrefix = "../".repeat(depth);
 
-    const safeYamlTitle = conv.title.replace(/"/g, '\\"');
+    const yamlEscape = (val: string) => String(val || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const branches = conv.branches || [];
+    const modelParams = conv.model_params || {};
+    const sensitiveTypes = conv.sensitive_types || [];
+
     const lines: string[] = [
       "---",
-      `platform: "${conv.platform}"`,
-      `account_id: "${conv.account_id}"`,
-      `external_id: "${conv.external_id}"`,
-      `title: "${safeYamlTitle}"`,
-      `url: "${conv.url}"`,
-      `source_type: "${conv.source_type}"`,
-      `created_at: "${conv.created_at}"`,
-      `updated_at: "${conv.updated_at}"`,
-      ...(conv.last_seen_at ? [`last_seen_at: "${conv.last_seen_at}"`] : []),
+      `platform: "${yamlEscape(conv.platform)}"`,
+      `account_id: "${yamlEscape(conv.account_id)}"`,
+      `external_id: "${yamlEscape(conv.external_id)}"`,
+      `title: "${yamlEscape(conv.title)}"`,
+      `url: "${yamlEscape(conv.url)}"`,
+      `source_type: "${yamlEscape(conv.source_type)}"`,
+      ...(conv.model_name ? [`model_name: "${yamlEscape(conv.model_name)}"`] : []),
+      ...(conv.project_name ? [`project_name: "${yamlEscape(conv.project_name)}"`] : []),
+      `has_sensitive: ${conv.has_sensitive ? "true" : "false"}`,
+      ...(sensitiveTypes.length > 0
+        ? [`sensitive_types: [${sensitiveTypes.map((t) => `"${yamlEscape(t)}"`).join(", ")}]`]
+        : []),
+      ...(branches.length > 0 ? [`branch_count: ${branches.length}`] : []),
+      `created_at: "${yamlEscape(conv.created_at)}"`,
+      `updated_at: "${yamlEscape(conv.updated_at)}"`,
+      ...(conv.last_seen_at ? [`last_seen_at: "${yamlEscape(conv.last_seen_at)}"`] : []),
       `is_deleted: ${conv.is_deleted ? "true" : "false"}`,
-      ...(conv.deleted_at ? [`deleted_at: "${conv.deleted_at}"`] : []),
+      ...(conv.deleted_at ? [`deleted_at: "${yamlEscape(conv.deleted_at)}"`] : []),
       `message_count: ${conv.messages.length}`,
       `deleted_message_count: ${conv.deleted_messages.length}`,
       "---",
@@ -1767,6 +2154,42 @@ export class ArchiveStorage {
       `# ${conv.title}${conv.account_id !== "default" ? ` (${conv.account_id})` : ""}`,
       "",
     ];
+
+    const paramEntries = Object.entries(modelParams);
+    if (
+      conv.model_name ||
+      conv.project_name ||
+      conv.system_prompt ||
+      conv.custom_instructions ||
+      paramEntries.length > 0
+    ) {
+      lines.push("## Model & Settings");
+      lines.push("");
+      if (conv.model_name) lines.push(`- **Model**: \`${conv.model_name}\``);
+      if (conv.project_name) lines.push(`- **Project / GPT / Gem**: ${conv.project_name}`);
+      if (paramEntries.length > 0) {
+        lines.push(
+          `- **Parameters**: ${paramEntries.map(([k, v]) => `\`${k}=${String(v)}\``).join(", ")}`
+        );
+      }
+      lines.push("");
+      if (conv.system_prompt) {
+        lines.push("<details><summary>System Instructions</summary>");
+        lines.push("");
+        lines.push(conv.system_prompt);
+        lines.push("");
+        lines.push("</details>");
+        lines.push("");
+      }
+      if (conv.custom_instructions) {
+        lines.push("<details><summary>Custom Instructions</summary>");
+        lines.push("");
+        lines.push(conv.custom_instructions);
+        lines.push("");
+        lines.push("</details>");
+        lines.push("");
+      }
+    }
 
     const roleDisplay: Record<string, string> = {
       user: "User",
@@ -1777,10 +2200,15 @@ export class ArchiveStorage {
 
     for (const m of conv.messages) {
       const label = m.speaker || roleDisplay[m.role] || m.role;
+      const modelTag = m.model_name ? ` · \`${m.model_name}\`` : "";
       const tsTag = m.timestamp_source === "captured" ? " (captured)" : "";
       const ts = m.created_at ? ` · \`${m.created_at}\`${tsTag}` : "";
       const edited = m.edited_at ? ` · *(edited ${m.edited_at})*` : "";
-      lines.push(`## ${label}${ts}${edited}`);
+      const sensTag =
+        m.sensitive_tags && m.sensitive_tags.length > 0
+          ? ` · [SENSITIVE: ${m.sensitive_tags.join(", ")}]`
+          : "";
+      lines.push(`## ${label}${modelTag}${ts}${edited}${sensTag}`);
       lines.push("");
       if (m.content_md) {
         lines.push(m.content_md);
@@ -1798,6 +2226,17 @@ export class ArchiveStorage {
         }
         lines.push("");
       }
+      if (m.citations && m.citations.length > 0) {
+        lines.push("<details><summary>Sources (" + m.citations.length + ")</summary>");
+        lines.push("");
+        m.citations.forEach((c, idx) => {
+          const cTitle = c.title || c.domain || c.url;
+          lines.push(`${idx + 1}. [${cTitle}](${c.url})`);
+        });
+        lines.push("");
+        lines.push("</details>");
+        lines.push("");
+      }
       if (m.previous_versions && m.previous_versions.length > 0) {
         lines.push("<details><summary>Previous Versions</summary>");
         lines.push("");
@@ -1810,6 +2249,28 @@ export class ArchiveStorage {
         lines.push("</details>");
         lines.push("");
       }
+    }
+
+    if (branches.length > 0) {
+      lines.push("---");
+      lines.push("");
+      lines.push(`## Alternate Branches (${branches.length})`);
+      lines.push("");
+      branches.forEach((branch, bIdx) => {
+        const forkHint =
+          branch.fork_after_seq !== undefined ? ` (forked after #${branch.fork_after_seq})` : "";
+        lines.push(`### Branch ${bIdx + 1}: \`${branch.branch_id}\`${forkHint}`);
+        lines.push("");
+        for (const bm of branch.messages) {
+          const bLabel = bm.speaker || roleDisplay[bm.role] || bm.role;
+          const bModel = bm.model_name ? ` · \`${bm.model_name}\`` : "";
+          const bTs = bm.created_at ? ` · \`${bm.created_at}\`` : "";
+          lines.push(`#### ${bLabel}${bModel}${bTs}`);
+          lines.push("");
+          lines.push(bm.content_md);
+          lines.push("");
+        }
+      });
     }
 
     if (conv.deleted_messages.length > 0) {
@@ -2071,6 +2532,7 @@ export class ArchiveStorage {
     query?: string;
     account_id?: string;
     include_deleted?: boolean;
+    sensitive_only?: boolean;
     limit?: number;
     offset?: number;
   }): { items: ConversationSummary[]; total: number } {
@@ -2078,6 +2540,7 @@ export class ArchiveStorage {
     const accountId = (options.account_id || "").trim();
     const query = (options.query || "").trim();
     const includeDeleted = Boolean(options.include_deleted);
+    const sensitiveOnly = Boolean(options.sensitive_only);
     const limit = Math.max(1, Math.min(200, options.limit ?? 50));
     const offset = Math.max(0, options.offset ?? 0);
 
@@ -2096,6 +2559,7 @@ export class ArchiveStorage {
           const clauses = ["conversations_fts MATCH ?"];
           const params: Array<string | number> = [ftsQuery];
           if (!includeDeleted) clauses.push("c.is_deleted = 0");
+          if (sensitiveOnly) clauses.push("c.has_sensitive = 1");
           if (platform) {
             clauses.push("c.platform = ?");
             params.push(platform);
@@ -2134,6 +2598,7 @@ export class ArchiveStorage {
           const clauses = ["conversations_fts_trigram MATCH ?"];
           const params: Array<string | number> = [ftsQuery];
           if (!includeDeleted) clauses.push("c.is_deleted = 0");
+          if (sensitiveOnly) clauses.push("c.has_sensitive = 1");
           if (platform) {
             clauses.push("c.platform = ?");
             params.push(platform);
@@ -2171,10 +2636,11 @@ export class ArchiveStorage {
         const escapedQuery = escapeSqlLike(query);
         const likePat = `%${escapedQuery}%`;
         const clauses = [
-          "(c.title LIKE ? ESCAPE '\\' OR c.account_id LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ? ESCAPE '\\'))",
+          "(c.title LIKE ? ESCAPE '\\' OR c.account_id LIKE ? ESCAPE '\\' OR c.system_prompt LIKE ? ESCAPE '\\' OR c.branches_json LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND m.content_md LIKE ? ESCAPE '\\'))",
         ];
-        const params: Array<string | number> = [likePat, likePat, likePat];
+        const params: Array<string | number> = [likePat, likePat, likePat, likePat, likePat];
         if (!includeDeleted) clauses.push("c.is_deleted = 0");
+        if (sensitiveOnly) clauses.push("c.has_sensitive = 1");
         if (platform) {
           clauses.push("c.platform = ?");
           params.push(platform);
@@ -2207,6 +2673,7 @@ export class ArchiveStorage {
       const clauses: string[] = [];
       const params: Array<string | number> = [];
       if (!includeDeleted) clauses.push("is_deleted = 0");
+      if (sensitiveOnly) clauses.push("has_sensitive = 1");
       if (platform) {
         clauses.push("platform = ?");
         params.push(platform);
@@ -2234,6 +2701,7 @@ export class ArchiveStorage {
       } else if (typeof r.like_match_text === "string" && r.like_match_text && query) {
         safeSnippet = buildSafeLikeSnippet(r.like_match_text, query);
       }
+      const branches = parseJsonSafe<ConversationBranch[]>(r.branches_json, []);
       return {
         id: Number(r.id),
         platform: String(r.platform),
@@ -2242,6 +2710,11 @@ export class ArchiveStorage {
         title: String(r.title),
         url: sanitizeExternalUrl(String(r.url || "")),
         source_type: String(r.source_type || "web"),
+        model_name: String(r.model_name || ""),
+        project_name: String(r.project_name || ""),
+        has_sensitive: Number(r.has_sensitive || 0) === 1,
+        sensitive_types: parseJsonSafe<string[]>(r.sensitive_types_json, []),
+        branch_count: Array.isArray(branches) ? branches.length : 0,
         created_at: String(r.created_at),
         updated_at: String(r.updated_at),
         last_seen_at: String(r.last_seen_at || r.updated_at || ""),
@@ -2298,6 +2771,14 @@ export class ArchiveStorage {
       title: String(conv.title),
       url: sanitizeExternalUrl(String(conv.url || "")),
       source_type: String(conv.source_type || "web"),
+      model_name: String(conv.model_name || ""),
+      system_prompt: String(conv.system_prompt || ""),
+      custom_instructions: String(conv.custom_instructions || ""),
+      project_name: String(conv.project_name || ""),
+      model_params: sanitizeModelParams(parseJsonSafe<Record<string, unknown>>(conv.model_params_json, {})),
+      has_sensitive: Number(conv.has_sensitive || 0) === 1,
+      sensitive_types: parseJsonSafe<string[]>(conv.sensitive_types_json, []),
+      branches: sanitizeBranches(parseJsonSafe<ConversationBranch[]>(conv.branches_json, [])),
       created_at: String(conv.created_at),
       updated_at: String(conv.updated_at),
       last_seen_at: String(conv.last_seen_at || conv.updated_at || ""),
@@ -2438,6 +2919,7 @@ export class ArchiveStorage {
   getStats(): {
     total_conversations: number;
     deleted_conversations: number;
+    sensitive_conversations: number;
     total_messages: number;
     deleted_messages: number;
     total_events: number;
@@ -2445,6 +2927,8 @@ export class ArchiveStorage {
     total_self_chars: number;
     total_assets: number;
     assets_size_bytes: number;
+    db_size_bytes: number;
+    integrity: IntegrityCheckResult;
     archive_dir: string;
     db_path: string;
     by_platform: Array<{ platform: string; cnt: number; msgs: number }>;
@@ -2452,7 +2936,11 @@ export class ArchiveStorage {
   } {
     const convCounts = this.db
       .prepare(
-        "SELECT SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END) AS active_cnt, SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) AS del_cnt FROM conversations"
+        `SELECT
+           SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END) AS active_cnt,
+           SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) AS del_cnt,
+           SUM(CASE WHEN is_deleted = 0 AND has_sensitive = 1 THEN 1 ELSE 0 END) AS sens_cnt
+         FROM conversations`
       )
       .get() as Record<string, unknown>;
     const msgCounts = this.db
@@ -2486,9 +2974,17 @@ export class ArchiveStorage {
       .prepare("SELECT DISTINCT account_id FROM conversations ORDER BY account_id ASC")
       .all() as Array<Record<string, unknown>>;
 
+    let dbSize = 0;
+    try {
+      dbSize = fs.statSync(this.db_path).size;
+    } catch {
+      dbSize = 0;
+    }
+
     return {
       total_conversations: Number(convCounts?.active_cnt || 0),
       deleted_conversations: Number(convCounts?.del_cnt || 0),
+      sensitive_conversations: Number(convCounts?.sens_cnt || 0),
       total_messages: Number(msgCounts?.active_msgs || 0),
       deleted_messages: Number(msgCounts?.del_msgs || 0),
       total_events: Number(eventCount?.cnt || 0),
@@ -2496,6 +2992,8 @@ export class ArchiveStorage {
       total_self_chars: Number(selfCounts?.chars || 0),
       total_assets: Number(assetRow?.cnt || 0),
       assets_size_bytes: Number(assetRow?.total_bytes || 0),
+      db_size_bytes: dbSize,
+      integrity: this.lastIntegrityCheck,
       archive_dir: this.archive_dir,
       db_path: this.db_path,
       by_platform: byPlatformRows.map((r) => ({
@@ -2511,10 +3009,12 @@ export class ArchiveStorage {
     mode?: "self_only" | "all";
     platform?: string;
     account_id?: string;
-  }): { filename: string; content: string; recordCount: number } {
+    exclude_sensitive?: boolean;
+  }): { filename: string; content: string; recordCount: number; excludedSensitiveCount: number } {
     const mode = options?.mode === "self_only" ? "self_only" : "all";
     const platformFilter = (options?.platform || "").trim();
     const accountFilter = (options?.account_id || "").trim();
+    const excludeSensitive = Boolean(options?.exclude_sensitive);
 
     const clauses = ["is_deleted = 0"];
     const params: string[] = [];
@@ -2535,6 +3035,8 @@ export class ArchiveStorage {
     );
 
     const lines: string[] = [];
+    let excludedSensitiveCount = 0;
+
     for (const conv of convs) {
       const convId = Number(conv.id);
       const platform = String(conv.platform);
@@ -2542,12 +3044,22 @@ export class ArchiveStorage {
       const externalId = String(conv.external_id);
       const title = String(conv.title);
       const convCreated = String(conv.created_at);
+      const convModelName = String(conv.model_name || "");
+      const convProjectName = String(conv.project_name || "");
       const channelType = inferChannelType(platform);
 
       const msgs = (getMsgs.all(convId) as Array<Record<string, unknown>>).map(toStoredMessage);
       let lastNonSelfText = "";
 
       for (const m of msgs) {
+        const hasMsgSensitive = Boolean(m.sensitive_tags && m.sensitive_tags.length > 0);
+        if (excludeSensitive && hasMsgSensitive) {
+          excludedSensitiveCount += 1;
+          // Clear prompt_context if the excluded message was non-self so secrets don't bleed into the next self_only prompt_context
+          if (m.role !== "user") lastNonSelfText = "";
+          continue;
+        }
+
         const speakerRole =
           channelType === "activity"
             ? "activity"
@@ -2563,6 +3075,7 @@ export class ArchiveStorage {
           `${platform}|${accountId}|${externalId}|${m.seq}|${m.msg_hash}`,
           24
         );
+        const effModel = m.model_name || convModelName;
 
         if (mode === "self_only") {
           if (speakerRole === "self" && m.content_md.trim()) {
@@ -2576,6 +3089,9 @@ export class ArchiveStorage {
                 account_id: accountId,
                 channel_type: channelType,
                 room_name: title,
+                ...(effModel ? { model_name: effModel } : {}),
+                ...(convProjectName ? { project_name: convProjectName } : {}),
+                ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
                 prompt_context: lastNonSelfText,
                 self_text: m.content_md,
               })
@@ -2595,6 +3111,10 @@ export class ArchiveStorage {
               channel_type: channelType,
               room_id: externalId,
               room_name: title,
+              ...(effModel ? { model_name: effModel } : {}),
+              ...(convProjectName ? { project_name: convProjectName } : {}),
+              ...(hasMsgSensitive ? { sensitive_tags: m.sensitive_tags } : {}),
+              ...(m.citations && m.citations.length > 0 ? { citations: m.citations } : {}),
               speaker_role: speakerRole,
               speaker_name: speakerName,
               text: m.content_md,
@@ -2609,6 +3129,7 @@ export class ArchiveStorage {
       filename: mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl",
       content: lines.length > 0 ? `${lines.join("\n")}\n` : "",
       recordCount: lines.length,
+      excludedSensitiveCount,
     };
   }
 }

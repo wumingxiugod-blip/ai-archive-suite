@@ -8,6 +8,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const queueWarning = document.getElementById("queueWarning");
   const btnFlushQueue = document.getElementById("btnFlushQueue");
   const toggleAutoSync = document.getElementById("toggleAutoSync");
+  const exclusionControls = document.getElementById("exclusionControls");
+  const toggleExcludePlatform = document.getElementById("toggleExcludePlatform");
+  const toggleExcludeConversation = document.getElementById("toggleExcludeConversation");
   const btnBatchGoogleAi = document.getElementById("btnBatchGoogleAi");
   const statusMsg = document.getElementById("statusMsg");
   const batchLog = document.getElementById("batchLog");
@@ -17,6 +20,8 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   let activePlatform = null;
+  let activeExternalId = "";
+  let activeTitle = "";
   let resolvedApiBase = "http://127.0.0.1:18765";
 
   const stored = await chrome.storage.local.get({
@@ -24,6 +29,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     offlineQueue: [],
     offlineQueueMeta: { droppedCount: 0, lastDropAt: "", maxItems: 500 },
     accountOverrides: {},
+    excludedPlatforms: [],
+    excludedConversations: {},
     apiBase: "",
     apiToken: "",
     lastWorkingApiBase: ""
@@ -115,6 +122,47 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusMsg.textContent = val ? `已將 ${activePlatform} 帳號標記為「${val}」` : "已切回自動偵測帳號";
   });
 
+  if (toggleExcludePlatform) {
+    toggleExcludePlatform.addEventListener("change", async () => {
+      if (!activePlatform) return;
+      const data = await chrome.storage.local.get({ excludedPlatforms: [] });
+      const list = new Set(Array.isArray(data.excludedPlatforms) ? data.excludedPlatforms : []);
+      if (toggleExcludePlatform.checked) {
+        list.add(activePlatform);
+      } else {
+        list.delete(activePlatform);
+      }
+      await chrome.storage.local.set({ excludedPlatforms: Array.from(list) });
+      statusMsg.textContent = toggleExcludePlatform.checked
+        ? `已排除平台「${activePlatform}」的自動存檔`
+        : `已恢復平台「${activePlatform}」的自動存檔`;
+    });
+  }
+
+  if (toggleExcludeConversation) {
+    toggleExcludeConversation.addEventListener("change", async () => {
+      if (!activePlatform || !activeExternalId) return;
+      const key = `${activePlatform}:${activeExternalId}`;
+      const data = await chrome.storage.local.get({ excludedConversations: {} });
+      const map = data.excludedConversations && typeof data.excludedConversations === "object"
+        ? { ...data.excludedConversations }
+        : {};
+      if (toggleExcludeConversation.checked) {
+        map[key] = {
+          platform: activePlatform,
+          title: activeTitle || activeExternalId,
+          excludedAt: new Date().toISOString()
+        };
+      } else {
+        delete map[key];
+      }
+      await chrome.storage.local.set({ excludedConversations: map });
+      statusMsg.textContent = toggleExcludeConversation.checked
+        ? "已排除目前對話（不再自動存檔，仍可手動立即備份）"
+        : "已恢復目前對話的自動存檔";
+    });
+  }
+
   checkHealth();
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -125,9 +173,24 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
       activePlatform = info.platform;
+      activeExternalId = info.externalId || "";
+      activeTitle = info.title || "";
       pagePlatform.textContent = info.label || info.platform;
       const overrideVal = (stored.accountOverrides || {})[activePlatform] || "";
       accountIdInput.value = overrideVal || info.detectedAccountId || "default";
+      if (exclusionControls) {
+        exclusionControls.style.display = "block";
+        const exclPlats = Array.isArray(stored.excludedPlatforms) ? stored.excludedPlatforms : [];
+        const exclConvs = stored.excludedConversations || {};
+        if (toggleExcludePlatform) {
+          toggleExcludePlatform.checked = info.platformExcluded || exclPlats.includes(activePlatform);
+        }
+        if (toggleExcludeConversation) {
+          const convKey = activeExternalId ? `${activePlatform}:${activeExternalId}` : "";
+          toggleExcludeConversation.checked = Boolean(info.conversationExcluded || (convKey && exclConvs[convKey]));
+          toggleExcludeConversation.disabled = !activeExternalId;
+        }
+      }
       if (activePlatform === "google_ai") {
         btnBatchGoogleAi.style.display = "block";
       }

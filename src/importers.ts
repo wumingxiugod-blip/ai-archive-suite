@@ -7,7 +7,9 @@ import {
   sanitizeAccountId,
   sniffMimeFromBytes,
 } from "./storage.ts";
-import type { AttachmentInput, MessageInput } from "./storage.ts";
+import type { AttachmentInput, CitationItem, ConversationBranch, MessageInput } from "./storage.ts";
+import { sanitizeCitations } from "./detectors.ts";
+import type { BranchMessage } from "./detectors.ts";
 
 const LINE_DATE_RE =
   /^(?:(?<y>\d{4})[./-](?<m>\d{1,2})[./-](?<d>\d{1,2})\s*(?:[\(（][^\)）]+[\)）]|Sun|Mon|Tue|Wed|Thu|Fri|Sat)?|(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),\s*(?<m2>\d{1,2})\/(?<d2>\d{1,2})\/(?<y2>\d{4}))\s*$/;
@@ -745,6 +747,133 @@ async function importLineText(
   bumpSummary(summary, res.status);
 }
 
+function extractCitationsFromObjects(rawList: unknown): CitationItem[] {
+  if (!Array.isArray(rawList)) return [];
+  const collected: Array<{ url?: string; title?: string; snippet?: string }> = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const meta = (obj.metadata as Record<string, unknown>) || {};
+    const url = String(obj.url || obj.href || obj.link || meta.url || "").trim();
+    const title = String(obj.title || obj.name || meta.title || obj.attribution || "").trim();
+    const snippet = String(obj.snippet || obj.preview || obj.text || meta.text || "").trim();
+    if (url) collected.push({ url, title, snippet });
+    for (const key of ["items", "entries"]) {
+      if (Array.isArray(obj[key])) {
+        for (const sub of obj[key] as unknown[]) {
+          if (!sub || typeof sub !== "object") continue;
+          const so = sub as Record<string, unknown>;
+          const sUrl = String(so.url || so.href || "").trim();
+          if (sUrl) {
+            collected.push({
+              url: sUrl,
+              title: String(so.title || so.attribution || "").trim(),
+              snippet: String(so.snippet || "").trim(),
+            });
+          }
+        }
+      }
+    }
+  }
+  return sanitizeCitations(collected);
+}
+
+function extractChatGptNodeMessage(
+  nodeId: string,
+  node: Record<string, unknown>,
+  zipFilesByBase?: Map<string, IZipEntry>
+): {
+  kind: "message" | "system" | "custom_instructions" | "skip";
+  message?: MessageInput;
+  text?: string;
+} {
+  const msg = node.message as Record<string, unknown> | undefined;
+  if (!msg || typeof msg !== "object") return { kind: "skip" };
+  const author = (msg.author as Record<string, unknown>) || {};
+  const role = String(author.role || "assistant").toLowerCase();
+  const contentObj = (msg.content as Record<string, unknown>) || {};
+  const contentType = String(contentObj.content_type || "").toLowerCase();
+  const metadata = (msg.metadata as Record<string, unknown>) || {};
+
+  if (contentType === "user_editable_context") {
+    const profile = String(contentObj.user_profile || "").trim();
+    const instructions = String(contentObj.user_instructions || "").trim();
+    const combined = [profile, instructions].filter(Boolean).join("\n\n").trim();
+    return combined ? { kind: "custom_instructions", text: combined } : { kind: "skip" };
+  }
+
+  const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
+  const textChunks: string[] = [];
+  const attachments: AttachmentInput[] = [];
+
+  for (const part of parts) {
+    if (typeof part === "string" && part.trim()) {
+      textChunks.push(part);
+    } else if (part && typeof part === "object") {
+      const p = part as Record<string, unknown>;
+      if (p.text) textChunks.push(String(p.text));
+      const assetPtr = String(p.asset_pointer || "");
+      if (assetPtr && zipFilesByBase) {
+        const fileId = assetPtr.split("://").pop() || "";
+        if (fileId) {
+          for (const [fname, zentry] of zipFilesByBase.entries()) {
+            if (fname.includes(fileId)) {
+              attachments.push({
+                raw_bytes: zentry.getData(),
+                mime: guessMimeFromFilename(fname),
+                filename: fname,
+              });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const text = textChunks.join("\n\n").trim();
+
+  if (role === "system") {
+    const ctxData =
+      metadata.user_context_message_data && typeof metadata.user_context_message_data === "object"
+        ? (metadata.user_context_message_data as Record<string, unknown>)
+        : null;
+    if (ctxData) {
+      const ctxText = [
+        String(ctxData.about_user_message || "").trim(),
+        String(ctxData.about_model_message || "").trim(),
+      ]
+        .filter(Boolean)
+        .join("\n\n")
+        .trim();
+      if (ctxText) return { kind: "custom_instructions", text: ctxText };
+    }
+    return text ? { kind: "system", text } : { kind: "skip" };
+  }
+
+  if (!text && attachments.length === 0) return { kind: "skip" };
+
+  const citations = sanitizeCitations([
+    ...extractCitationsFromObjects(metadata.citations),
+    ...extractCitationsFromObjects(metadata.content_references),
+    ...extractCitationsFromObjects(metadata.search_result_groups),
+  ]);
+  const modelSlug = String(metadata.model_slug || metadata.default_model_slug || "").trim();
+
+  return {
+    kind: "message",
+    message: {
+      role: role === "user" ? "user" : "assistant",
+      content: text,
+      created_at: tsIso(msg.create_time),
+      platform_msg_id: String(msg.id || nodeId || "").trim() || undefined,
+      model_name: modelSlug || undefined,
+      citations: citations.length > 0 ? citations : undefined,
+      attachments,
+    },
+  };
+}
+
 async function importChatGpt(
   storage: ArchiveStorage,
   items: unknown[],
@@ -760,57 +889,139 @@ async function importChatGpt(
     const title = String(conv.title || "ChatGPT Conversation");
     const createdAt = tsIso(conv.create_time);
     const updatedAt = tsIso(conv.update_time || conv.create_time);
+    const defaultModel = String(conv.default_model_slug || "").trim();
+    const gizmoId = String(conv.gizmo_id || "").trim();
+    const gizmoName = String(conv.gizmo_name || "").trim();
+    const projectName = gizmoName || (gizmoId ? `GPT/Project (${gizmoId})` : "");
 
     const nodesById = new Map<string, Record<string, unknown>>(Object.entries(mapping));
-    const chain = walkActiveBranch(nodesById, conv.current_node, "parent");
-    const nodes = chain.length > 0 ? chain : Object.values(mapping);
+
+    // Walk active branch keeping node IDs aligned
+    const activeChainIds: string[] = [];
+    if (conv.current_node !== null && conv.current_node !== undefined && conv.current_node !== "") {
+      const seen = new Set<string>();
+      let cur: string | null = String(conv.current_node);
+      while (cur && !seen.has(cur)) {
+        const node = nodesById.get(cur);
+        if (!node) break;
+        seen.add(cur);
+        activeChainIds.push(cur);
+        const parentVal = node.parent;
+        cur = parentVal !== null && parentVal !== undefined && parentVal !== "" ? String(parentVal) : null;
+      }
+      activeChainIds.reverse();
+    }
+
+    const activeNodeIdSet = new Set<string>(activeChainIds);
+    const orderedIds = activeChainIds.length > 0 ? activeChainIds : Array.from(nodesById.keys());
 
     const messages: MessageInput[] = [];
-    for (const node of nodes) {
-      const msg = node.message as Record<string, unknown> | undefined;
-      if (!msg || typeof msg !== "object") continue;
-      const author = (msg.author as Record<string, unknown>) || {};
-      const role = String(author.role || "assistant").toLowerCase();
-      if (role === "system") continue;
+    const nodeIdToActiveSeq = new Map<string, number>();
+    const systemPromptParts: string[] = [];
+    const customInstrParts: string[] = [];
+    let inferredModel = defaultModel;
 
-      const contentObj = (msg.content as Record<string, unknown>) || {};
-      const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
-      const textChunks: string[] = [];
-      const attachments: AttachmentInput[] = [];
+    for (const nid of orderedIds) {
+      const node = nodesById.get(nid);
+      if (!node) continue;
+      const extracted = extractChatGptNodeMessage(nid, node, zipFilesByBase);
+      if (extracted.kind === "system" && extracted.text) {
+        systemPromptParts.push(extracted.text);
+      } else if (extracted.kind === "custom_instructions" && extracted.text) {
+        customInstrParts.push(extracted.text);
+      } else if (extracted.kind === "message" && extracted.message) {
+        nodeIdToActiveSeq.set(nid, messages.length);
+        if (!inferredModel && extracted.message.model_name) {
+          inferredModel = extracted.message.model_name;
+        }
+        messages.push(extracted.message);
+      }
+    }
 
-      for (const part of parts) {
-        if (typeof part === "string" && part.trim()) {
-          textChunks.push(part);
-        } else if (part && typeof part === "object") {
-          const p = part as Record<string, unknown>;
-          if (p.text) textChunks.push(String(p.text));
-          const assetPtr = String(p.asset_pointer || "");
-          if (assetPtr && zipFilesByBase) {
-            const fileId = assetPtr.split("://").pop() || "";
-            if (fileId) {
-              for (const [fname, zentry] of zipFilesByBase.entries()) {
-                if (fname.includes(fileId)) {
-                  const rawImg = zentry.getData();
-                  attachments.push({
-                    raw_bytes: rawImg,
-                    mime: guessMimeFromFilename(fname),
-                    filename: fname,
-                  });
-                  break;
-                }
-              }
-            }
+    // Preserve ALL non-active branches (regenerated answers, edited prompts, sibling subtrees)
+    const branches: ConversationBranch[] = [];
+    if (activeChainIds.length > 0 && nodesById.size > activeNodeIdSet.size) {
+      const hasValidChild = new Set<string>();
+      for (const [nid, node] of nodesById.entries()) {
+        const p = node.parent;
+        if (p !== null && p !== undefined && p !== "" && nodesById.has(String(p))) {
+          hasValidChild.add(String(p));
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) {
+            if (ch && nodesById.has(String(ch))) hasValidChild.add(nid);
           }
         }
       }
 
-      const text = textChunks.join("\n\n").trim();
-      if (text || attachments.length > 0) {
-        messages.push({
-          role: role === "user" ? "user" : "assistant",
-          content: text,
-          created_at: tsIso(msg.create_time),
-          attachments,
+      const nonActiveLeaves = Array.from(nodesById.keys()).filter(
+        (nid) => !activeNodeIdSet.has(nid) && !hasValidChild.has(nid)
+      );
+      const seenBranchKeys = new Set<string>();
+
+      for (const leafId of nonActiveLeaves) {
+        const branchIds: string[] = [];
+        const visited = new Set<string>();
+        let cur: string | null = leafId;
+        let forkAfterNodeId = "";
+
+        while (cur && !visited.has(cur)) {
+          if (activeNodeIdSet.has(cur)) {
+            forkAfterNodeId = cur;
+            break;
+          }
+          const node = nodesById.get(cur);
+          if (!node) break;
+          visited.add(cur);
+          branchIds.push(cur);
+          const p = node.parent;
+          cur = p !== null && p !== undefined && p !== "" ? String(p) : null;
+        }
+        branchIds.reverse();
+
+        const branchMsgs: BranchMessage[] = [];
+        for (const bid of branchIds) {
+          const bNode = nodesById.get(bid);
+          if (!bNode) continue;
+          const ex = extractChatGptNodeMessage(bid, bNode);
+          if (ex.kind === "message" && ex.message && ex.message.content) {
+            branchMsgs.push({
+              node_id: bid,
+              parent_node_id: bNode.parent ? String(bNode.parent) : undefined,
+              role: ex.message.role || "assistant",
+              content_md: ex.message.content,
+              created_at: ex.message.created_at || undefined,
+              model_name: ex.message.model_name,
+              citations: ex.message.citations,
+            });
+          }
+        }
+
+        if (branchMsgs.length === 0) continue;
+        const key = branchIds.join(">");
+        if (seenBranchKeys.has(key)) continue;
+        seenBranchKeys.add(key);
+
+        let forkAfterSeq = -1;
+        let walkFork: string | null = forkAfterNodeId || null;
+        const forkVisited = new Set<string>();
+        while (walkFork && !forkVisited.has(walkFork)) {
+          forkVisited.add(walkFork);
+          if (nodeIdToActiveSeq.has(walkFork)) {
+            forkAfterSeq = nodeIdToActiveSeq.get(walkFork)!;
+            break;
+          }
+          const fNode = nodesById.get(walkFork);
+          const fp = fNode?.parent;
+          walkFork = fp !== null && fp !== undefined && fp !== "" ? String(fp) : null;
+        }
+
+        branches.push({
+          branch_id: `branch_${branches.length + 1}_${leafId.slice(0, 8)}`,
+          fork_after_node_id: forkAfterNodeId || undefined,
+          fork_after_seq: forkAfterSeq >= 0 ? forkAfterSeq : undefined,
+          leaf_node_id: leafId,
+          messages: branchMsgs,
         });
       }
     }
@@ -828,6 +1039,11 @@ async function importChatGpt(
       messages,
       url: convId ? `https://chatgpt.com/c/${convId}` : "",
       source_type: "import",
+      model_name: inferredModel,
+      system_prompt: systemPromptParts.join("\n\n").trim(),
+      custom_instructions: customInstrParts.join("\n\n").trim(),
+      project_name: projectName,
+      branches,
       created_at: createdAt,
       updated_at: updatedAt,
     });
@@ -846,6 +1062,14 @@ async function importClaude(
     const conv = item as Record<string, unknown>;
     const cid = String(conv.uuid || "");
     const title = String(conv.name || "Claude Conversation");
+    const convModel = String(conv.model || "").trim();
+    const projObj = (conv.project as Record<string, unknown>) || {};
+    const projectName = String(
+      projObj.name ||
+        conv.project_name ||
+        (conv.project_uuid ? `Project (${String(conv.project_uuid)})` : "")
+    ).trim();
+    const systemPrompt = String(conv.system_prompt || "").trim();
     const messages: MessageInput[] = [];
 
     for (const rawMsg of (conv.chat_messages as unknown[]) || []) {
@@ -854,19 +1078,32 @@ async function importClaude(
       const sender = String(m.sender || "assistant").toLowerCase();
       const role = sender === "human" || sender === "user" ? "user" : "assistant";
       let text = String(m.text || "");
-      if (!text && Array.isArray(m.content)) {
-        text = m.content
-          .filter((c): c is Record<string, unknown> =>
-            Boolean(c && typeof c === "object" && (c as Record<string, unknown>).text)
-          )
-          .map((c) => String(c.text))
-          .join("\n\n");
+      const contentCitations: CitationItem[] = [];
+      if (Array.isArray(m.content)) {
+        const textBlocks: string[] = [];
+        for (const c of m.content) {
+          if (!c || typeof c !== "object") continue;
+          const co = c as Record<string, unknown>;
+          if (co.text) textBlocks.push(String(co.text));
+          if (Array.isArray(co.citations)) {
+            contentCitations.push(...extractCitationsFromObjects(co.citations));
+          }
+        }
+        if (!text) text = textBlocks.join("\n\n");
       }
+      const citations = sanitizeCitations([
+        ...contentCitations,
+        ...extractCitationsFromObjects(m.citations),
+      ]);
+      const msgModel = String(m.model || convModel || "").trim();
       if (text.trim()) {
         messages.push({
           role,
           content: text.trim(),
           created_at: String(m.created_at || ""),
+          platform_msg_id: m.uuid ? String(m.uuid) : undefined,
+          model_name: role === "assistant" && msgModel ? msgModel : undefined,
+          citations: citations.length > 0 ? citations : undefined,
         });
       }
     }
@@ -884,6 +1121,9 @@ async function importClaude(
       messages,
       url: cid ? `https://claude.ai/chat/${cid}` : "",
       source_type: "import",
+      model_name: convModel,
+      system_prompt: systemPrompt,
+      project_name: projectName,
       created_at: String(conv.created_at || ""),
       updated_at: String(conv.updated_at || conv.created_at || ""),
     });
@@ -902,6 +1142,7 @@ async function importDeepSeek(
     const conv = item as Record<string, unknown>;
     const cid = String(conv.id || "");
     const title = String(conv.title || "DeepSeek Conversation");
+    const convModel = String(conv.model || "").trim();
     const mapping = (conv.mapping as Record<string, Record<string, unknown>>) || {};
     const messages: MessageInput[] = [];
     const visited = new Set<string>();
@@ -912,15 +1153,22 @@ async function importDeepSeek(
       const node = mapping[nid];
       const msg = node.message as Record<string, unknown> | undefined;
       if (msg && typeof msg === "object") {
-        const { text, roleOverride } = extractDeepSeekFragments(
-          Array.isArray(msg.fragments) ? msg.fragments : [],
-          msg.content
-        );
+        const frags = Array.isArray(msg.fragments) ? msg.fragments : [];
+        const { text, roleOverride } = extractDeepSeekFragments(frags, msg.content);
+        const searchCitations: CitationItem[] = [];
+        for (const f of frags) {
+          if (f && typeof f === "object" && Array.isArray((f as Record<string, unknown>).results)) {
+            searchCitations.push(...extractCitationsFromObjects((f as Record<string, unknown>).results));
+          }
+        }
+        const msgModel = String(msg.model || convModel || "").trim();
         if (text) {
           messages.push({
             role: roleOverride || "assistant",
             content: text,
             created_at: String(msg.inserted_at || ""),
+            model_name: msgModel || undefined,
+            citations: searchCitations.length > 0 ? sanitizeCitations(searchCitations) : undefined,
           });
         }
       }
@@ -948,6 +1196,7 @@ async function importDeepSeek(
       messages,
       url: cid ? `https://chat.deepseek.com/a/chat/s/${cid}` : "",
       source_type: "import",
+      model_name: convModel,
       created_at: String(conv.inserted_at || ""),
       updated_at: String(conv.updated_at || conv.inserted_at || ""),
     });
@@ -964,6 +1213,7 @@ async function importDeepSeekV3(
 ): Promise<void> {
   const cid = String(conv.id || "");
   const title = String(conv.title || "DeepSeek Conversation");
+  const convModel = String(conv.model || "").trim();
   const rawMsgs = Array.isArray(conv.messages)
     ? conv.messages.filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
     : [];
@@ -982,17 +1232,24 @@ async function importDeepSeekV3(
   const messages: MessageInput[] = [];
   for (const m of ordered) {
     const rawRole = String(m.role || "ASSISTANT").toUpperCase();
-    const { text, roleOverride, attachments } = extractDeepSeekFragments(
-      Array.isArray(m.fragments) ? m.fragments : [],
-      m.content,
-      entryMap
-    );
+    const frags = Array.isArray(m.fragments) ? m.fragments : [];
+    const { text, roleOverride, attachments } = extractDeepSeekFragments(frags, m.content, entryMap);
+    const searchCitations: CitationItem[] = [];
+    for (const f of frags) {
+      if (f && typeof f === "object" && Array.isArray((f as Record<string, unknown>).results)) {
+        searchCitations.push(...extractCitationsFromObjects((f as Record<string, unknown>).results));
+      }
+    }
     const role = rawRole === "USER" ? "user" : roleOverride || "assistant";
+    const msgModel = String(m.model || convModel || "").trim();
     if (text || attachments.length > 0) {
       messages.push({
         role,
         content: text,
         created_at: tsIso(m.inserted_at || conv.inserted_at),
+        platform_msg_id: m.id !== undefined ? String(m.id) : undefined,
+        model_name: role === "assistant" && msgModel ? msgModel : undefined,
+        citations: searchCitations.length > 0 ? sanitizeCitations(searchCitations) : undefined,
         attachments,
       });
     }
@@ -1011,6 +1268,7 @@ async function importDeepSeekV3(
     messages,
     url: cid ? `https://chat.deepseek.com/a/chat/s/${cid}` : "",
     source_type: "import",
+    model_name: convModel,
     created_at: tsIso(conv.inserted_at),
     updated_at: tsIso(conv.updated_at || conv.inserted_at),
   });
@@ -1041,6 +1299,8 @@ async function importGrok(
     const conv = (entry.conversation as Record<string, unknown>) || {};
     const cid = String(conv.id || "");
     const title = String(conv.title || "Grok Conversation");
+    let convModel = String(conv.model || "").trim();
+    const systemPrompt = String(conv.system_prompt_name || conv.system_prompt || "").trim();
 
     const rawResps = Array.isArray(entry.responses) ? entry.responses : [];
     const resps = rawResps
@@ -1075,6 +1335,15 @@ async function importGrok(
       if (ts && !firstTs) firstTs = ts;
       if (ts) lastTs = ts;
 
+      const respModel = String(resp.model || "").trim();
+      if (!convModel && respModel) convModel = respModel;
+
+      const citations = sanitizeCitations([
+        ...extractCitationsFromObjects(resp.cited_web_search_results),
+        ...extractCitationsFromObjects(resp.web_search_results),
+        ...extractCitationsFromObjects(resp.citations),
+      ]);
+
       const attachments: AttachmentInput[] = [];
       const fileAtts = Array.isArray(resp.file_attachments) ? resp.file_attachments : [];
       for (const attId of fileAtts) {
@@ -1092,7 +1361,15 @@ async function importGrok(
       }
 
       if (text || attachments.length > 0) {
-        messages.push({ role, content: text, created_at: ts, attachments });
+        messages.push({
+          role,
+          content: text,
+          created_at: ts,
+          platform_msg_id: resp._id !== undefined ? String(resp._id) : undefined,
+          model_name: role === "assistant" && respModel ? respModel : undefined,
+          citations: citations.length > 0 ? citations : undefined,
+          attachments,
+        });
       }
     }
 
@@ -1109,6 +1386,8 @@ async function importGrok(
       messages,
       url: cid ? `https://grok.com/chat/${cid}` : "",
       source_type: "import",
+      model_name: convModel,
+      system_prompt: systemPrompt,
       created_at: firstTs,
       updated_at: lastTs || firstTs,
     });
@@ -1116,7 +1395,7 @@ async function importGrok(
   }
 }
 
-function extractQwenContent(msg: Record<string, unknown>, role: string): string {
+function extractQwenContent(msg: Record<string, unknown>, role: string): { text: string; citations: CitationItem[] } {
   if (role === "user") {
     let text = String(msg.content || "").trim();
     const attTags: string[] = [];
@@ -1133,11 +1412,12 @@ function extractQwenContent(msg: Record<string, unknown>, role: string): string 
     if (attTags.length > 0) {
       text = `${text}\n\n${attTags.join("\n")}`.trim();
     }
-    return text;
+    return { text, citations: [] };
   }
 
   const thinkChunks: string[] = [];
   const answerChunks: string[] = [];
+  const citationCandidates: CitationItem[] = [...extractCitationsFromObjects(msg.citations)];
   const rawReasoning = String(msg.reasoning_content || "").trim();
   if (rawReasoning) thinkChunks.push(rawReasoning);
 
@@ -1147,9 +1427,16 @@ function extractQwenContent(msg: Record<string, unknown>, role: string): string 
     const item = rawItem as Record<string, unknown>;
     const phase = String(item.phase || "");
     const content = String(item.content || "").trim();
+    const extra = (item.extra as Record<string, unknown>) || {};
+
+    if (Array.isArray(extra.web_search_info)) {
+      citationCandidates.push(...extractCitationsFromObjects(extra.web_search_info));
+    }
+    if (Array.isArray(extra.citations)) {
+      citationCandidates.push(...extractCitationsFromObjects(extra.citations));
+    }
 
     if (phase === "thinking_summary") {
-      const extra = (item.extra as Record<string, unknown>) || {};
       const st = (extra.summary_thought as Record<string, unknown>) || {};
       const thoughts = st.content;
       if (Array.isArray(thoughts)) {
@@ -1181,7 +1468,10 @@ function extractQwenContent(msg: Record<string, unknown>, role: string): string 
   if (answerChunks.length > 0) {
     parts.push(answerChunks.join("\n\n").trim());
   }
-  return parts.join("\n\n").trim();
+  return {
+    text: parts.join("\n\n").trim(),
+    citations: sanitizeCitations(citationCandidates),
+  };
 }
 
 async function importQwen(
@@ -1206,6 +1496,14 @@ async function importQwen(
     const msgsObj = hist.messages as Record<string, Record<string, unknown>> | undefined;
     if (!msgsObj || typeof msgsObj !== "object") continue;
 
+    let convModel = String(
+      (Array.isArray(chat.models) && chat.models[0]) || conv.model || ""
+    ).trim();
+    const systemPromptParts: string[] = [];
+    if (typeof chat.system === "string" && chat.system.trim()) {
+      systemPromptParts.push(chat.system.trim());
+    }
+
     const byId = new Map<string, Record<string, unknown>>(Object.entries(msgsObj));
     const curId = hist.currentId ?? conv.currentId;
     let chain = walkActiveBranch(byId, curId, "parentId");
@@ -1221,14 +1519,27 @@ async function importQwen(
 
     for (const m of chain) {
       const rawRole = String(m.role || "assistant").toLowerCase();
-      if (rawRole === "system") continue;
+      if (rawRole === "system") {
+        const sysTxt = String(m.content || "").trim();
+        if (sysTxt) systemPromptParts.push(sysTxt);
+        continue;
+      }
       const role = rawRole === "user" || rawRole === "human" ? "user" : "assistant";
-      const text = extractQwenContent(m, role);
+      const { text, citations } = extractQwenContent(m, role);
       if (!text) continue;
       const ts = tsIso(m.timestamp || conv.created_at);
       if (ts && !firstTs) firstTs = ts;
       if (ts) lastTs = ts;
-      messages.push({ role, content: text, created_at: ts });
+      const msgModel = String(m.model || m.modelName || "").trim();
+      if (!convModel && msgModel) convModel = msgModel;
+      messages.push({
+        role,
+        content: text,
+        created_at: ts,
+        platform_msg_id: m.id ? String(m.id) : undefined,
+        model_name: role === "assistant" && msgModel ? msgModel : undefined,
+        citations: citations.length > 0 ? citations : undefined,
+      });
     }
 
     if (messages.length === 0) {
@@ -1244,6 +1555,8 @@ async function importQwen(
       messages,
       url: cid ? `https://chat.qwen.ai/c/${cid}` : "",
       source_type: "import",
+      model_name: convModel,
+      system_prompt: systemPromptParts.join("\n\n").trim(),
       created_at: firstTs,
       updated_at: lastTs || firstTs,
     });
@@ -1268,6 +1581,9 @@ async function importAiArchiveRaw(
       speaker: String(m.speaker || ""),
       content: String(m.content_md || m.content || "").trim(),
       created_at: tsIso(m.created_at),
+      platform_msg_id: typeof m.platform_msg_id === "string" ? m.platform_msg_id : undefined,
+      model_name: typeof m.model_name === "string" ? m.model_name : undefined,
+      citations: sanitizeCitations(m.citations),
       attachments: Array.isArray(m.attachments) ? (m.attachments as AttachmentInput[]) : [],
     }))
     .filter((m) => Boolean(m.content) || (m.attachments && m.attachments.length > 0));
@@ -1285,6 +1601,15 @@ async function importAiArchiveRaw(
     messages,
     url: String(data.url || ""),
     source_type: String(data.source_type || "import"),
+    model_name: typeof data.model_name === "string" ? data.model_name : "",
+    system_prompt: typeof data.system_prompt === "string" ? data.system_prompt : "",
+    custom_instructions: typeof data.custom_instructions === "string" ? data.custom_instructions : "",
+    project_name: typeof data.project_name === "string" ? data.project_name : "",
+    model_params:
+      data.model_params && typeof data.model_params === "object"
+        ? (data.model_params as Record<string, unknown>)
+        : undefined,
+    branches: Array.isArray(data.branches) ? (data.branches as ConversationBranch[]) : undefined,
     created_at: tsIso(data.created_at),
     updated_at: tsIso(data.updated_at || data.created_at),
   });

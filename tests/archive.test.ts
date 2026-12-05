@@ -6,9 +6,12 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { DatabaseSync } from "node:sqlite";
+import AdmZip from "adm-zip";
 import sharp from "sharp";
 import { checkMinimumNodeVersion, createArchiveApp, isAllowedHostHeader } from "../server.ts";
 import { createDefaultConfig, loadConfig, PROJECT_ROOT, saveConfig } from "../src/config.ts";
+import { detectSensitivePatterns, sanitizeCitations } from "../src/detectors.ts";
 import { importArchiveBytes } from "../src/importers.ts";
 import { ArchiveStorage, sanitizeExternalUrl } from "../src/storage.ts";
 import { DesktopWatcherManager } from "../src/watchers.ts";
@@ -17,6 +20,7 @@ const require = createRequire(import.meta.url);
 const registry = require("../chrome_extension/adapters/registry.js");
 const netParser = require("../chrome_extension/shared/network_interceptor.js");
 const bgQueue = require("../chrome_extension/background.js");
+const contentCore = require("../chrome_extension/shared/content_core.js");
 
 const tmpRoots: string[] = [];
 
@@ -1285,5 +1289,440 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.equal(manifest.host_permissions.includes("https://x.com/*"), false);
     assert.equal(manifest.host_permissions.includes("https://www.google.com/search*"), true);
     assert.equal(manifest.host_permissions.includes("https://x.com/i/grok*"), true);
+  });
+
+  it("v2.4 Feature 1 (Backup & Integrity): runs PRAGMA integrity_check and produces valid WAL-safe VACUUM INTO ZIP backup via storage & authenticated HTTP API", async () => {
+    const rootDir = makeTempDir("ai-archive-v24-backup-");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = path.join(rootDir, "archive");
+    cfg.require_api_token = true;
+    cfg.desktop_watch_enabled = false;
+    const cfgPath = path.join(rootDir, "config.json");
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: cfg.archive_dir });
+    const integrity = storage.checkIntegrity();
+    assert.equal(integrity.ok, true);
+    assert.deepEqual(integrity.messages, ["ok"]);
+
+    await storage.upsertConversation({
+      platform: "aistudio",
+      external_id: "backup-conv-1",
+      title: "Backup Verification Chat",
+      source_type: "web",
+      messages: [
+        {
+          role: "user",
+          content: "Verify backup zip snapshot",
+          attachments: [{ raw_bytes: Buffer.from("hello-asset-bytes"), mime: "text/plain", filename: "note.txt" }],
+        },
+      ],
+    });
+
+    const watcherMgr = new DesktopWatcherManager(cfg, storage);
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      watcherMgr,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // /api/health exposes db_integrity_ok without leaking paths
+      const healthRes = await fetch(`${base}/api/health`);
+      assert.equal(healthRes.status, 200);
+      const health = (await healthRes.json()) as { db_integrity_ok: boolean };
+      assert.equal(health.db_integrity_ok, true);
+
+      // /api/integrity and /api/backup require token
+      assert.equal((await fetch(`${base}/api/integrity`)).status, 401);
+      assert.equal((await fetch(`${base}/api/backup`)).status, 401);
+
+      const intRes = await fetch(`${base}/api/integrity`, {
+        headers: { "X-Archive-Token": cfg.api_token },
+      });
+      assert.equal(intRes.status, 200);
+      const intJson = (await intRes.json()) as { ok: boolean; messages: string[] };
+      assert.equal(intJson.ok, true);
+      assert.deepEqual(intJson.messages, ["ok"]);
+
+      const backupRes = await fetch(`${base}/api/backup`, {
+        headers: { "X-Archive-Token": cfg.api_token },
+      });
+      assert.equal(backupRes.status, 200);
+      assert.equal(backupRes.headers.get("x-integrity-ok"), "true");
+      const zipBuf = Buffer.from(await backupRes.arrayBuffer());
+      const zip = new AdmZip(zipBuf);
+      const entryNames = zip.getEntries().map((e) => e.entryName);
+      assert.ok(entryNames.includes("archive.db"), "Backup ZIP must include archive.db");
+      assert.ok(entryNames.includes("config.json"), "Backup ZIP must include config.json");
+      assert.ok(entryNames.includes("backup_manifest.json"), "Backup ZIP must include backup_manifest.json");
+      assert.ok(entryNames.some((n) => n.startsWith("_assets/")), "Backup ZIP must include _assets files");
+
+      // Extract archive.db and verify SQLite snapshot is intact and contains our conversation
+      const verifyDir = makeTempDir("ai-archive-v24-verify-db-");
+      const snapDbPath = path.join(verifyDir, "archive.db");
+      fs.writeFileSync(snapDbPath, zip.readFile("archive.db")!);
+      const snapDb = new DatabaseSync(snapDbPath);
+      const chk = snapDb.prepare("PRAGMA integrity_check").get() as { integrity_check: string };
+      assert.equal(chk.integrity_check, "ok");
+      const row = snapDb.prepare("SELECT title FROM conversations WHERE external_id = ?").get("backup-conv-1") as { title: string };
+      assert.equal(row.title, "Backup Verification Chat");
+      snapDb.close();
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+  });
+
+  it("v2.4 Feature 2 (Model & Settings Metadata): persists AI Studio/platform model, system prompt, custom instructions, project, and params across DB, Markdown, raw.json, and extension parsers", async () => {
+    const dir = makeTempDir("ai-archive-v24-meta-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    const res = await storage.upsertConversation({
+      platform: "aistudio",
+      external_id: "prompt-meta-1",
+      title: "AI Studio Repro Test",
+      source_type: "web",
+      model_name: "gemini-2.5-pro",
+      system_prompt: "You are a strict SQLite engineer. Always reply in Traditional Chinese.",
+      custom_instructions: "Prefer concise bullet points.",
+      project_name: "Archive Lab",
+      model_params: { temperature: 0.3, top_p: 0.9, max_output_tokens: 4096, thinking_budget: 2048 },
+      messages: [
+        { role: "user", content: "Explain WAL mode" },
+        { role: "assistant", content: "WAL enables concurrent reads.", model_name: "gemini-2.5-pro" },
+      ],
+    });
+    assert.equal(res.status, "created");
+
+    const conv = storage.getConversation(res.conversation_id!)!;
+    assert.equal(conv.model_name, "gemini-2.5-pro");
+    assert.equal(conv.project_name, "Archive Lab");
+    assert.ok(conv.system_prompt.includes("strict SQLite engineer"));
+    assert.equal(conv.custom_instructions, "Prefer concise bullet points.");
+    assert.deepEqual(conv.model_params, {
+      temperature: 0.3,
+      top_p: 0.9,
+      max_output_tokens: 4096,
+      thinking_budget: 2048,
+    });
+    assert.equal(conv.messages[1].model_name, "gemini-2.5-pro");
+
+    const md = fs.readFileSync(path.join(dir, conv.folder_relpath, "conversation.md"), "utf8");
+    assert.ok(md.includes('model_name: "gemini-2.5-pro"'));
+    assert.ok(md.includes('project_name: "Archive Lab"'));
+    assert.ok(md.includes("<details><summary>System Instructions</summary>"));
+    assert.ok(md.includes("strict SQLite engineer"));
+
+    // Extension AI Studio DOM metadata extractor unit test
+    const fakeAiStudioDoc = {
+      querySelector: (sel: string) => {
+        if (sel.includes("ms-model-selector")) return { textContent: "gemini-2.5-pro-preview" };
+        if (sel.includes("ms-system-instructions")) return { value: "Act as a compiler expert" };
+        if (sel.includes("Temperature")) return { value: "0.7" };
+        if (sel.includes("Top P")) return { value: "0.95" };
+        if (sel.includes("Output length")) return { value: "8192" };
+        if (sel.includes("Thinking budget")) return { value: "1024" };
+        return null;
+      },
+    };
+    const domMeta = registry.extractAiStudioMetadata(fakeAiStudioDoc);
+    assert.equal(domMeta.model_name, "gemini-2.5-pro-preview");
+    assert.equal(domMeta.system_prompt, "Act as a compiler expert");
+    assert.equal(domMeta.model_params.temperature, 0.7);
+    assert.equal(domMeta.model_params.top_p, 0.95);
+    assert.equal(domMeta.model_params.max_output_tokens, 8192);
+    assert.equal(domMeta.model_params.thinking_budget, 1024);
+
+    // Extension network_interceptor batchexecute & JSON metadata extraction
+    const batchRpc = `)]}'\n100\n[["wrb.fr","RunPrompt",${JSON.stringify(
+      JSON.stringify([
+        ["models/gemini-2.5-flash", 0.4],
+        { generationConfig: { topP: 0.85, maxOutputTokens: 2048 }, systemInstruction: { parts: [{ text: "Be precise." }] } },
+        ["https://sqlite.org/wal.html", "SQLite WAL Documentation"],
+      ])
+    )}]]`;
+    const batchMeta = netParser.extractMetadataFromBatchExecute(batchRpc);
+    assert.equal(batchMeta.model_name, "gemini-2.5-flash");
+    assert.equal(batchMeta.system_prompt, "Be precise.");
+    assert.equal(batchMeta.model_params.temperature, 0.4);
+    assert.equal(batchMeta.model_params.top_p, 0.85);
+    assert.equal(batchMeta.model_params.max_output_tokens, 2048);
+    assert.equal(batchMeta.message_citations.__latest_assistant__[0].url, "https://sqlite.org/wal.html");
+
+    storage.close();
+  });
+
+  it("v2.4 Feature 3 (Sensitive Detection & Exclusion): detects secrets without redacting archive, filters sensitive_only, excludes from Corpus ETL, and enforces extension exclusions", async () => {
+    const fakeOpenAiKey = "sk-proj-1234567890abcdefghijklmnopQRSTUV";
+    const fakeGoogleKey = "AIzaSyD1234567890abcdefghijklmnopqrstuv";
+    const fakeGithubTok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz";
+    const fakeAwsKey = "AKIAIOSFODNN7EXAMPLE";
+
+    const tags = detectSensitivePatterns(
+      `keys: ${fakeOpenAiKey}, ${fakeGoogleKey}, ${fakeGithubTok}, ${fakeAwsKey}`
+    );
+    assert.ok(tags.includes("openai_key"));
+    assert.ok(tags.includes("google_api_key"));
+    assert.ok(tags.includes("github_token"));
+    assert.ok(tags.includes("aws_access_key"));
+    assert.deepEqual(detectSensitivePatterns("Hello world, this is completely clean text."), []);
+
+    const dir = makeTempDir("ai-archive-v24-sensitive-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    const sensConv = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-with-key",
+      title: "API Key Debug",
+      source_type: "web",
+      messages: [
+        { role: "user", content: `My key is ${fakeOpenAiKey} please debug why 401 happens.` },
+        { role: "assistant", content: "Never share your key publicly." },
+        { role: "user", content: "Thanks, that fixed it!" },
+      ],
+    });
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "conv-clean",
+      title: "Clean Conversation",
+      source_type: "web",
+      messages: [{ role: "user", content: "What is the capital of Japan?" }],
+    });
+
+    // Archive fidelity: exact key MUST NOT be redacted in DB or Markdown
+    const saved = storage.getConversation(sensConv.conversation_id!)!;
+    assert.equal(saved.has_sensitive, true);
+    assert.ok(saved.sensitive_types.includes("openai_key"));
+    assert.ok(saved.messages[0].content_md.includes(fakeOpenAiKey), "Stored content must remain unredacted for archive fidelity");
+    assert.ok(saved.messages[0].sensitive_tags?.includes("openai_key"));
+    assert.equal(saved.messages[2].sensitive_tags, undefined);
+    const md = fs.readFileSync(path.join(dir, saved.folder_relpath, "conversation.md"), "utf8");
+    assert.ok(md.includes(fakeOpenAiKey), "Markdown export must keep original unredacted content");
+
+    // sensitive_only filter returns only sensitive conversations
+    const sensOnly = storage.listConversations({ sensitive_only: true });
+    assert.equal(sensOnly.total, 1);
+    assert.equal(sensOnly.items[0].external_id, "conv-with-key");
+    assert.equal(sensOnly.items[0].has_sensitive, true);
+
+    // Corpus ETL: exclude_sensitive=true skips sensitive message while keeping clean ones
+    const corpusFiltered = storage.exportCorpusJsonl({ mode: "self_only", exclude_sensitive: true });
+    assert.equal(corpusFiltered.excludedSensitiveCount, 1);
+    assert.equal(corpusFiltered.content.includes(fakeOpenAiKey), false, "Sensitive key MUST be excluded from corpus when exclude_sensitive=true");
+    assert.ok(corpusFiltered.content.includes("Thanks, that fixed it!"));
+    assert.ok(corpusFiltered.content.includes("What is the capital of Japan?"));
+
+    const corpusUnfiltered = storage.exportCorpusJsonl({ mode: "self_only", exclude_sensitive: false });
+    assert.equal(corpusUnfiltered.excludedSensitiveCount, 0);
+    assert.ok(corpusUnfiltered.content.includes(fakeOpenAiKey));
+
+    // Extension per-platform & per-conversation exclusion logic
+    assert.deepEqual(
+      contentCore.isExcludedTarget("chatgpt", "c-1", ["chatgpt"], {}),
+      { excluded: true, reason: "excluded_platform", key: "chatgpt:c-1" }
+    );
+    assert.deepEqual(
+      contentCore.isExcludedTarget("claude", "c-secret", [], { "claude:c-secret": { platform: "claude" } }),
+      { excluded: true, reason: "excluded_conversation", key: "claude:c-secret" }
+    );
+    assert.deepEqual(
+      contentCore.isExcludedTarget("claude", "c-normal", ["chatgpt"], { "claude:c-secret": { platform: "claude" } }),
+      { excluded: false, reason: "", key: "claude:c-normal" }
+    );
+
+    storage.close();
+  });
+
+  it("v2.4 Features 4 & 5 (Citations & ChatGPT Multi-Branch Import): preserves citations safely and retains all non-active ChatGPT branches in DB, FTS5, Markdown, and raw.json round-trip", async () => {
+    // Citation URL sanitization blocks javascript: and data:
+    const safeCits = sanitizeCitations([
+      { url: "https://developer.mozilla.org/en-US/", title: "MDN Web Docs" },
+      { url: "javascript:alert(1)", title: "Evil XSS" },
+      { url: "data:text/html,bad", title: "Evil Data" },
+    ]);
+    assert.equal(safeCits.length, 1);
+    assert.equal(safeCits[0].domain, "developer.mozilla.org");
+
+    // Extension DOM citation extraction ignores internal chat hosts & unsafe schemes
+    const fakeNode = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("citation")
+          ? [
+              { getAttribute: (a: string) => (a === "href" ? "https://nodejs.org/api/sqlite.html" : ""), textContent: "Node SQLite Docs" },
+              { getAttribute: (a: string) => (a === "href" ? "https://chatgpt.com/c/internal" : ""), textContent: "Internal Link" },
+              { getAttribute: (a: string) => (a === "href" ? "javascript:void(0)" : ""), textContent: "Unsafe" },
+            ]
+          : [],
+    };
+    const domCits = registry.extractCitationsFromNode(fakeNode);
+    assert.equal(domCits.length, 1);
+    assert.equal(domCits[0].url, "https://nodejs.org/api/sqlite.html");
+
+    // ChatGPT official export with system prompt, custom instructions, gizmo, citations, AND 2 alternate branches (regenerated answer + edited prompt subtree)
+    const chatgptExport = [
+      {
+        id: "chatgpt-branched-1",
+        title: "SQLite Branching & Citations",
+        create_time: 1735689600,
+        update_time: 1735689900,
+        default_model_slug: "gpt-4o",
+        gizmo_id: "g-sqlite-helper",
+        current_node: "a1_v2",
+        mapping: {
+          root: { id: "root", parent: null, children: ["sys_1"], message: null },
+          sys_1: {
+            id: "sys_1",
+            parent: "root",
+            children: ["ctx_1"],
+            message: {
+              id: "sys_1",
+              author: { role: "system" },
+              content: { parts: ["You are an expert database architect."] },
+            },
+          },
+          ctx_1: {
+            id: "ctx_1",
+            parent: "sys_1",
+            children: ["u1", "u1_edited"],
+            message: {
+              id: "ctx_1",
+              author: { role: "user" },
+              content: {
+                content_type: "user_editable_context",
+                user_profile: "Backend engineer",
+                user_instructions: "Always include benchmarks.",
+              },
+            },
+          },
+          u1: {
+            id: "u1",
+            parent: "ctx_1",
+            children: ["a1_v1", "a1_v2"],
+            message: {
+              id: "u1",
+              author: { role: "user" },
+              create_time: 1735689600,
+              content: { parts: ["Compare WAL vs DELETE journal mode"] },
+            },
+          },
+          a1_v1: {
+            id: "a1_v1",
+            parent: "u1",
+            children: [],
+            message: {
+              id: "a1_v1",
+              author: { role: "assistant" },
+              create_time: 1735689630,
+              metadata: { model_slug: "gpt-4o-mini" },
+              content: { parts: ["First draft answer UNIQUE_BRANCH_TOKEN_ALPHA before regeneration."] },
+            },
+          },
+          a1_v2: {
+            id: "a1_v2",
+            parent: "u1",
+            children: [],
+            message: {
+              id: "a1_v2",
+              author: { role: "assistant" },
+              create_time: 1735689660,
+              metadata: {
+                model_slug: "gpt-4o",
+                citations: [
+                  { metadata: { url: "https://sqlite.org/wal.html", title: "Write-Ahead Logging", text: "WAL is faster" } },
+                ],
+              },
+              content: { parts: ["Final regenerated answer recommending WAL mode."] },
+            },
+          },
+          u1_edited: {
+            id: "u1_edited",
+            parent: "ctx_1",
+            children: ["a1_edited"],
+            message: {
+              id: "u1_edited",
+              author: { role: "user" },
+              create_time: 1735689700,
+              content: { parts: ["Edited prompt about FTS5 trigram"] },
+            },
+          },
+          a1_edited: {
+            id: "a1_edited",
+            parent: "u1_edited",
+            children: [],
+            message: {
+              id: "a1_edited",
+              author: { role: "assistant" },
+              create_time: 1735689730,
+              metadata: { model_slug: "o3-mini" },
+              content: { parts: ["FTS5 trigram handles CJK substrings cleanly UNIQUE_BRANCH_TOKEN_BETA."] },
+            },
+          },
+        },
+      },
+    ];
+
+    const dir = makeTempDir("ai-archive-v24-branches-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+    const imp = await importArchiveBytes(
+      storage,
+      "conversations.json",
+      Buffer.from(JSON.stringify(chatgptExport), "utf8"),
+      "chatgpt",
+      "default"
+    );
+    assert.equal(imp.created, 1);
+
+    const listed = storage.listConversations({});
+    assert.equal(listed.items[0].branch_count, 2);
+    assert.equal(listed.items[0].model_name, "gpt-4o");
+
+    const conv = storage.getConversation(listed.items[0].id)!;
+    assert.equal(conv.model_name, "gpt-4o");
+    assert.equal(conv.project_name, "GPT/Project (g-sqlite-helper)");
+    assert.equal(conv.system_prompt, "You are an expert database architect.");
+    assert.ok(conv.custom_instructions.includes("Always include benchmarks."));
+    assert.equal(conv.messages.length, 2, "Active branch has 2 messages");
+    assert.equal(conv.messages[1].model_name, "gpt-4o");
+    assert.equal(conv.messages[1].citations?.length, 1);
+    assert.equal(conv.messages[1].citations?.[0].url, "https://sqlite.org/wal.html");
+
+    assert.equal(conv.branches.length, 2, "Both non-active branches (regenerated + edited prompt) must be preserved");
+    const branchContents = conv.branches.flatMap((b) => b.messages.map((m) => m.content_md)).join("\n");
+    assert.ok(branchContents.includes("UNIQUE_BRANCH_TOKEN_ALPHA"));
+    assert.ok(branchContents.includes("UNIQUE_BRANCH_TOKEN_BETA"));
+
+    // FTS5 search MUST find text stored inside alternate branches!
+    const ftsBranchSearch = storage.listConversations({ query: "UNIQUE_BRANCH_TOKEN_ALPHA" });
+    assert.equal(ftsBranchSearch.total, 1);
+    assert.equal(ftsBranchSearch.items[0].id, conv.id);
+
+    // Markdown & raw.json include citations & alternate branches
+    const md = fs.readFileSync(path.join(dir, conv.folder_relpath, "conversation.md"), "utf8");
+    assert.ok(md.includes("Write-Ahead Logging"));
+    assert.ok(md.includes("## Alternate Branches"));
+    assert.ok(md.includes("UNIQUE_BRANCH_TOKEN_ALPHA"));
+
+    // Round-trip re-import from raw.json preserves branches & citations
+    const rawBuf = fs.readFileSync(path.join(dir, conv.folder_relpath, "raw.json"));
+    const dir2 = makeTempDir("ai-archive-v24-roundtrip-");
+    const storage2 = new ArchiveStorage({ archive_dir: dir2 });
+    const imp2 = await importArchiveBytes(storage2, "raw.json", rawBuf, "ai_archive", "default");
+    assert.equal(imp2.created, 1);
+    const rtConv = storage2.getConversation(storage2.listConversations({}).items[0].id)!;
+    assert.equal(rtConv.branches.length, 2);
+    assert.equal(rtConv.messages[1].citations?.length, 1);
+    assert.equal(rtConv.system_prompt, "You are an expert database architect.");
+
+    storage.close();
+    storage2.close();
   });
 });

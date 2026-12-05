@@ -22,13 +22,49 @@
   let lastSignature = "";
   let autoSyncEnabled = true;
   let accountOverrides = {};
+  let excludedPlatforms = [];
+  let excludedConversations = {};
   let batchRunning = false;
   let lastReconcileAt = 0;
 
   const messageFirstSeenMap = new Map();
   const networkTimestampMap = new Map();
   const networkTextTimestampMap = new Map();
+  const networkModelMap = new Map();
+  const networkCitationsMap = new Map();
+  let networkMetadata = {
+    model_name: "",
+    system_prompt: "",
+    custom_instructions: "",
+    project_name: "",
+    model_params: {}
+  };
   let firstSeenSaveTimer = null;
+
+  function resetPerConversationNetworkState() {
+    networkMetadata = {
+      model_name: "",
+      system_prompt: "",
+      custom_instructions: "",
+      project_name: "",
+      model_params: {}
+    };
+    networkModelMap.clear();
+    networkCitationsMap.clear();
+  }
+
+  function isExcludedTarget(platform, externalId, platformsList = excludedPlatforms, convMap = excludedConversations) {
+    const cleanPlatform = String(platform || "").trim().toLowerCase();
+    const cleanExtId = String(externalId || "").trim();
+    const key = cleanPlatform && cleanExtId ? `${cleanPlatform}:${cleanExtId}` : "";
+    if (Array.isArray(platformsList) && cleanPlatform && platformsList.includes(cleanPlatform)) {
+      return { excluded: true, reason: "excluded_platform", key };
+    }
+    if (convMap && typeof convMap === "object" && key && convMap[key]) {
+      return { excluded: true, reason: "excluded_conversation", key };
+    }
+    return { excluded: false, reason: "", key };
+  }
 
   function normalizeHintKey(text) {
     return String(text || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, 80);
@@ -52,10 +88,18 @@
 
   if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.local) {
     chrome.storage.local.get(
-      { autoSync: true, accountOverrides: {}, [FIRST_SEEN_STORAGE_KEY]: {} },
+      {
+        autoSync: true,
+        accountOverrides: {},
+        excludedPlatforms: [],
+        excludedConversations: {},
+        [FIRST_SEEN_STORAGE_KEY]: {}
+      },
       (res) => {
         autoSyncEnabled = res.autoSync !== false;
         accountOverrides = res.accountOverrides || {};
+        excludedPlatforms = Array.isArray(res.excludedPlatforms) ? res.excludedPlatforms : [];
+        excludedConversations = res.excludedConversations && typeof res.excludedConversations === "object" ? res.excludedConversations : {};
         const cached = res[FIRST_SEEN_STORAGE_KEY] || {};
         for (const [k, v] of Object.entries(cached)) {
           if (typeof v === "string" && v) messageFirstSeenMap.set(k, v);
@@ -65,25 +109,65 @@
     chrome.storage.onChanged.addListener((changes) => {
       if (changes.autoSync) autoSyncEnabled = changes.autoSync.newValue !== false;
       if (changes.accountOverrides) accountOverrides = changes.accountOverrides.newValue || {};
+      if (changes.excludedPlatforms) {
+        excludedPlatforms = Array.isArray(changes.excludedPlatforms.newValue) ? changes.excludedPlatforms.newValue : [];
+      }
+      if (changes.excludedConversations) {
+        excludedConversations =
+          changes.excludedConversations.newValue && typeof changes.excludedConversations.newValue === "object"
+            ? changes.excludedConversations.newValue
+            : {};
+      }
     });
   }
 
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("message", (event) => {
-      if (event.source !== window || !event.data) return;
-      if (event.data.source !== "ai-archive-net" || event.data.type !== "AI_ARCHIVE_NET_TIMESTAMPS") {
+      if (event.source !== window || !event.data || event.data.source !== "ai-archive-net") return;
+      if (event.data.type === "AI_ARCHIVE_NET_TIMESTAMPS") {
+        const entries = Array.isArray(event.data.entries) ? event.data.entries : [];
+        for (const item of entries) {
+          if (!item || !item.created_at) continue;
+          if (item.id) {
+            networkTimestampMap.set(String(item.id), String(item.created_at));
+          }
+          if (item.text_hint) {
+            const hKey = normalizeHintKey(item.text_hint);
+            if (hKey && !networkTextTimestampMap.has(hKey)) {
+              networkTextTimestampMap.set(hKey, String(item.created_at));
+            }
+          }
+        }
         return;
       }
-      const entries = Array.isArray(event.data.entries) ? event.data.entries : [];
-      for (const item of entries) {
-        if (!item || !item.created_at) continue;
-        if (item.id) {
-          networkTimestampMap.set(String(item.id), String(item.created_at));
+      if (event.data.type === "AI_ARCHIVE_NET_METADATA" && event.data.metadata) {
+        const md = event.data.metadata;
+        if (md.model_name) networkMetadata.model_name = String(md.model_name).trim();
+        if (md.system_prompt) networkMetadata.system_prompt = String(md.system_prompt).trim();
+        if (md.custom_instructions) networkMetadata.custom_instructions = String(md.custom_instructions).trim();
+        if (md.project_name) networkMetadata.project_name = String(md.project_name).trim();
+        if (md.model_params && typeof md.model_params === "object") {
+          networkMetadata.model_params = { ...networkMetadata.model_params, ...md.model_params };
         }
-        if (item.text_hint) {
-          const hKey = normalizeHintKey(item.text_hint);
-          if (hKey && !networkTextTimestampMap.has(hKey)) {
-            networkTextTimestampMap.set(hKey, String(item.created_at));
+        if (md.message_models && typeof md.message_models === "object") {
+          for (const [k, v] of Object.entries(md.message_models)) {
+            if (k && v) networkModelMap.set(String(k), String(v));
+          }
+        }
+        if (md.message_citations && typeof md.message_citations === "object") {
+          for (const [k, list] of Object.entries(md.message_citations)) {
+            if (k && Array.isArray(list) && list.length) {
+              const existing = networkCitationsMap.get(String(k)) || [];
+              const seen = new Set(existing.map((c) => c.url));
+              const merged = [...existing];
+              for (const item of list) {
+                if (item && item.url && !seen.has(item.url)) {
+                  seen.add(item.url);
+                  merged.push(item);
+                }
+              }
+              networkCitationsMap.set(String(k), merged.slice(0, 30));
+            }
           }
         }
       }
@@ -268,6 +352,7 @@
 
   async function maybeReconcileSidebar(adapter, accountId) {
     if (!adapter || typeof adapter.extractSidebarConversationIds !== "function") return;
+    if (isExcludedTarget(adapter.platform, "").excluded) return;
     const nowMs = Date.now();
     if (nowMs - lastReconcileAt < SIDEBAR_RECONCILE_INTERVAL_MS) return;
 
@@ -331,10 +416,52 @@
     const title = adapter.getTitle(messages);
     const externalId = adapter.getConversationId(location.href, messages);
 
-    // Stamp timestamps: 1) Network API exact server/send time (by ID or text hint) > 2) DOM <time> > 3) Persistent first-seen cache
+    const exclusion = isExcludedTarget(adapter.platform, externalId);
+    if (exclusion.excluded && !force) {
+      return { ok: false, reason: exclusion.reason, excluded: true, accountId, title };
+    }
+
+    const domMeta =
+      window.AIArchiveAdapters && typeof window.AIArchiveAdapters.extractPlatformMetadata === "function"
+        ? window.AIArchiveAdapters.extractPlatformMetadata(adapter.platform, document)
+        : { model_name: "", system_prompt: "", custom_instructions: "", project_name: "", model_params: {} };
+
+    const mergedModelName = (networkMetadata.model_name || domMeta.model_name || "").trim();
+    const mergedSystemPrompt = (domMeta.system_prompt || networkMetadata.system_prompt || "").trim();
+    const mergedCustomInstructions = (domMeta.custom_instructions || networkMetadata.custom_instructions || "").trim();
+    const mergedProjectName = (networkMetadata.project_name || domMeta.project_name || "").trim();
+    const mergedModelParams = {
+      ...(domMeta.model_params || {}),
+      ...(networkMetadata.model_params || {})
+    };
+
+    // Stamp timestamps, model_name, and citations
     const captureIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
     let cacheDirty = false;
+    let lastAssistantIdx = -1;
     messages.forEach((m, idx) => {
+      if (m.role === "assistant") lastAssistantIdx = idx;
+
+      if (!m.model_name && m.platform_msg_id && networkModelMap.has(m.platform_msg_id)) {
+        m.model_name = networkModelMap.get(m.platform_msg_id);
+      } else if (!m.model_name && m.role === "assistant" && mergedModelName) {
+        m.model_name = mergedModelName;
+      }
+
+      if (m.platform_msg_id && networkCitationsMap.has(m.platform_msg_id)) {
+        const netCits = networkCitationsMap.get(m.platform_msg_id) || [];
+        const domCits = Array.isArray(m.citations) ? m.citations : [];
+        const seen = new Set(domCits.map((c) => c.url));
+        const combined = [...domCits];
+        for (const c of netCits) {
+          if (c && c.url && !seen.has(c.url)) {
+            seen.add(c.url);
+            combined.push(c);
+          }
+        }
+        if (combined.length) m.citations = combined.slice(0, 30);
+      }
+
       if (m.platform_msg_id && networkTimestampMap.has(m.platform_msg_id)) {
         m.created_at = networkTimestampMap.get(m.platform_msg_id);
         m.timestamp_source = "source";
@@ -358,12 +485,26 @@
       m.created_at = messageFirstSeenMap.get(key);
       m.timestamp_source = "captured";
     });
+    if (lastAssistantIdx >= 0 && networkCitationsMap.has("__latest_assistant__")) {
+      const m = messages[lastAssistantIdx];
+      const existing = Array.isArray(m.citations) ? m.citations : [];
+      const seen = new Set(existing.map((c) => c.url));
+      const combined = [...existing];
+      for (const c of networkCitationsMap.get("__latest_assistant__") || []) {
+        if (c && c.url && !seen.has(c.url)) {
+          seen.add(c.url);
+          combined.push(c);
+        }
+      }
+      if (combined.length) m.citations = combined.slice(0, 30);
+    }
     if (cacheDirty) persistFirstSeenCache();
 
     const attSig = messages
-      .map(m => `${m.platform_msg_id || ""}:${(m.content || "").length}:${(m.attachments || []).length}:${m.timestamp_source || ""}`)
+      .map(m => `${m.platform_msg_id || ""}:${(m.content || "").length}:${(m.attachments || []).length}:${(m.citations || []).length}:${m.model_name || ""}:${m.timestamp_source || ""}`)
       .join(",");
-    const sig = `${accountId}|${externalId}|${title}|${messages.length}|${attSig}`;
+    const metaSig = `${mergedModelName}|${mergedProjectName}|${mergedSystemPrompt.length}|${JSON.stringify(mergedModelParams)}`;
+    const sig = `${accountId}|${externalId}|${title}|${metaSig}|${messages.length}|${attSig}`;
 
     if (!force && sig === lastSignature) {
       void maybeReconcileSidebar(adapter, accountId);
@@ -379,6 +520,11 @@
       title,
       url: location.href,
       source_type: "web",
+      model_name: mergedModelName,
+      system_prompt: mergedSystemPrompt,
+      custom_instructions: mergedCustomInstructions,
+      project_name: mergedProjectName,
+      model_params: mergedModelParams,
       is_streaming: streaming,
       is_partial_snapshot: isPartialSnapshot,
       messages
@@ -481,6 +627,7 @@
       if (location.href !== lastUrl) {
         lastUrl = location.href;
         lastSignature = "";
+        resetPerConversationNetworkState();
       }
       scheduleCapture();
     });
@@ -506,11 +653,23 @@
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg && msg.type === "GET_PAGE_INFO") {
         const adapter = window.AIArchiveAdapters.getAdapterForUrl(location.href);
+        let externalId = "";
+        if (adapter) {
+          try {
+            externalId = adapter.getConversationId(location.href, []);
+          } catch (_) {}
+        }
+        const platformExcluded = adapter ? excludedPlatforms.includes(adapter.platform) : false;
+        const convKey = adapter && externalId ? `${adapter.platform}:${externalId}` : "";
+        const conversationExcluded = Boolean(convKey && excludedConversations[convKey]);
         sendResponse({
           supported: !!adapter,
           platform: adapter ? adapter.platform : null,
           label: adapter ? adapter.label : null,
           title: adapter ? adapter.getTitle() : document.title,
+          externalId,
+          platformExcluded,
+          conversationExcluded,
           detectedAccountId: adapter ? resolveAccountId(adapter) : "default"
         });
         return true;
@@ -527,6 +686,6 @@
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { collectGoogleAiSidebarThreads, finalizeMessageAttachments };
+    module.exports = { collectGoogleAiSidebarThreads, finalizeMessageAttachments, isExcludedTarget };
   }
 })(typeof window !== "undefined" ? window : globalThis);

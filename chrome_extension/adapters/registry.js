@@ -243,6 +243,242 @@
     };
   }
 
+  const INTERNAL_AI_HOSTS_RE =
+    /^(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|grok\.com|chat\.deepseek\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|kimi\.com|www\.kimi\.com|copilot\.microsoft\.com)$/i;
+
+  function isSafeCitationUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    try {
+      const u = new URL(raw.trim());
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      if (INTERNAL_AI_HOSTS_RE.test(u.hostname)) return false;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function extractCitationsFromNode(node) {
+    if (!node || typeof node.querySelectorAll !== "function") return [];
+    const seen = new Set();
+    const citations = [];
+    const selectors = [
+      "[data-testid*='citation'] a[href]",
+      "[data-testid*='source'] a[href]",
+      "[class*='citation'] a[href]",
+      "[class*='grounding'] a[href]",
+      "[class*='source-chip'] a[href]",
+      "[class*='sources'] a[href]",
+      "[class*='reference'] a[href]",
+      "ms-grounding-sources a[href]",
+      "source-footnote a[href]",
+      "a[data-testid*='citation'][href]",
+      "a[class*='citation'][href]",
+      "a[target='_blank'][rel*='noopener'][href]"
+    ];
+    for (const sel of selectors) {
+      const anchors = node.querySelectorAll(sel);
+      if (!anchors || !anchors.length) continue;
+      anchors.forEach((a) => {
+        if (citations.length >= 30) return;
+        const href = (a.getAttribute && a.getAttribute("href")) || "";
+        if (!isSafeCitationUrl(href)) return;
+        try {
+          const u = new URL(href.trim());
+          if (seen.has(u.href)) return;
+          seen.add(u.href);
+          const domain = u.hostname.replace(/^www\./i, "");
+          const title = (
+            (a.getAttribute && (a.getAttribute("title") || a.getAttribute("aria-label"))) ||
+            (a.textContent || "")
+          )
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 200) || domain;
+          citations.push({ url: u.href, title, domain });
+        } catch (_) {}
+      });
+    }
+    return citations;
+  }
+
+  function extractModelFromNode(node) {
+    if (!node || typeof node.getAttribute !== "function") return "";
+    const attrs = ["data-message-model-slug", "data-model", "data-model-name", "data-model-slug"];
+    for (const attr of attrs) {
+      const val = (node.getAttribute(attr) || "").trim();
+      if (val) return val.slice(0, 120);
+    }
+    if (typeof node.querySelector === "function") {
+      const inner = node.querySelector(
+        "[data-message-model-slug], [data-model], [data-model-name], [data-testid='model-badge']"
+      );
+      if (inner) {
+        for (const attr of attrs) {
+          const val = (inner.getAttribute && inner.getAttribute(attr) || "").trim();
+          if (val) return val.slice(0, 120);
+        }
+        const txt = (inner.textContent || "").replace(/\s+/g, " ").trim();
+        if (txt && txt.length <= 80) return txt;
+      }
+    }
+    return "";
+  }
+
+  function firstCleanText(doc, selectors, maxLen = 120) {
+    if (!doc || typeof doc.querySelector !== "function") return "";
+    for (const sel of selectors) {
+      const el = doc.querySelector(sel);
+      if (!el) continue;
+      const raw =
+        typeof el.value === "string" && el.value.trim()
+          ? el.value
+          : (el.textContent || (el.getAttribute && el.getAttribute("aria-label")) || "");
+      const cleaned = raw.replace(/\s+/g, " ").trim();
+      if (cleaned) return cleaned.slice(0, maxLen);
+    }
+    return "";
+  }
+
+  function firstNumericInput(doc, selectors) {
+    if (!doc || typeof doc.querySelector !== "function") return undefined;
+    for (const sel of selectors) {
+      const el = doc.querySelector(sel);
+      if (!el) continue;
+      const raw =
+        typeof el.value === "string" && el.value.trim() !== ""
+          ? el.value.trim()
+          : ((el.getAttribute && (el.getAttribute("aria-valuenow") || el.getAttribute("value"))) ||
+              (el.textContent || "")).trim();
+      if (raw !== "" && /^-?\d+(\.\d+)?$/.test(raw)) {
+        const num = Number(raw);
+        if (Number.isFinite(num)) return num;
+      }
+    }
+    return undefined;
+  }
+
+  function extractAiStudioMetadata(doc = typeof document !== "undefined" ? document : null) {
+    const out = {
+      model_name: "",
+      system_prompt: "",
+      custom_instructions: "",
+      project_name: "",
+      model_params: {}
+    };
+    if (!doc || typeof doc.querySelector !== "function") return out;
+
+    out.model_name = firstCleanText(
+      doc,
+      [
+        "ms-model-selector [class*='model-name']",
+        "ms-model-selector button",
+        "[data-test-id='model-selector']",
+        "[data-testid='model-selector']",
+        "button[aria-label*='Model']",
+        ".model-selector-button"
+      ],
+      120
+    ).replace(/^(Model|模型)\s*[:：]?\s*/i, "");
+
+    const sysEl = doc.querySelector(
+      "ms-system-instructions textarea, textarea[aria-label*='System'], textarea[placeholder*='System instruction'], [data-test-id='system-instructions'] textarea, [data-testid='system-instructions'] textarea"
+    );
+    if (sysEl) {
+      const txt = (typeof sysEl.value === "string" ? sysEl.value : sysEl.textContent || "").trim();
+      if (txt) out.system_prompt = txt.slice(0, 12000);
+    }
+
+    const temp = firstNumericInput(doc, [
+      "input[aria-label*='Temperature']",
+      "[data-test-id='temperature-slider'] input",
+      "ms-slider[aria-label*='Temperature'] input",
+      "input[name='temperature']"
+    ]);
+    if (temp !== undefined) out.model_params.temperature = temp;
+
+    const topP = firstNumericInput(doc, [
+      "input[aria-label*='Top P']",
+      "input[aria-label*='Top-P']",
+      "[data-test-id='top-p-slider'] input",
+      "input[name='topP']"
+    ]);
+    if (topP !== undefined) out.model_params.top_p = topP;
+
+    const topK = firstNumericInput(doc, [
+      "input[aria-label*='Top K']",
+      "input[aria-label*='Top-K']",
+      "input[name='topK']"
+    ]);
+    if (topK !== undefined) out.model_params.top_k = topK;
+
+    const maxOut = firstNumericInput(doc, [
+      "input[aria-label*='Output length']",
+      "input[aria-label*='Max output tokens']",
+      "[data-test-id='output-length-input']",
+      "input[name='maxOutputTokens']"
+    ]);
+    if (maxOut !== undefined) out.model_params.max_output_tokens = maxOut;
+
+    const thinkBudget = firstNumericInput(doc, [
+      "input[aria-label*='Thinking budget']",
+      "[data-test-id='thinking-budget-input']"
+    ]);
+    if (thinkBudget !== undefined) out.model_params.thinking_budget = thinkBudget;
+
+    return out;
+  }
+
+  function extractPlatformMetadata(platform, doc = typeof document !== "undefined" ? document : null) {
+    if (platform === "aistudio") return extractAiStudioMetadata(doc);
+    const out = {
+      model_name: "",
+      system_prompt: "",
+      custom_instructions: "",
+      project_name: "",
+      model_params: {}
+    };
+    if (!doc || typeof doc.querySelector !== "function") return out;
+
+    if (platform === "chatgpt") {
+      out.model_name = firstCleanText(doc, [
+        "[data-testid='model-switcher-dropdown-button']",
+        "[data-testid='model-selector-button']",
+        "button[aria-label*='Model selector']"
+      ]);
+      out.project_name = firstCleanText(doc, [
+        "[data-testid='gizmo-title']",
+        "[data-testid='project-header']",
+        "header a[href*='/g/g-']"
+      ], 140);
+    } else if (platform === "claude") {
+      out.model_name = firstCleanText(doc, [
+        "[data-testid='model-selector-dropdown']",
+        "button[data-testid*='model-selector']"
+      ]);
+      out.project_name = firstCleanText(doc, [
+        "a[href*='/project/']",
+        "[data-testid='project-name']"
+      ], 140);
+    } else if (platform === "gemini") {
+      out.model_name = firstCleanText(doc, [
+        "[data-test-id='bard-mode-menu-button']",
+        "bard-mode-switcher button"
+      ]);
+      out.project_name = firstCleanText(doc, [
+        "[data-test-id='gem-name']",
+        "a[href*='/gem/']"
+      ], 140);
+    } else {
+      out.model_name = firstCleanText(doc, [
+        "[data-testid='model-selector']",
+        "[class*='model-selector']",
+        "[class*='model-name']"
+      ]);
+    }
+    return out;
+  }
+
   function buildMessageFromNode(node, role, domToMd) {
     const res = domToMd(node);
     const markdown = (res.markdown || "").trim();
@@ -273,6 +509,8 @@
 
     const domTs = extractDomTimestamp(node);
     const platformMsgId = extractPlatformMessageId(node);
+    const modelName = extractModelFromNode(node);
+    const citations = role === "assistant" ? extractCitationsFromNode(node) : [];
     const msg = {
       role,
       content: markdown,
@@ -280,6 +518,12 @@
     };
     if (platformMsgId) {
       msg.platform_msg_id = platformMsgId;
+    }
+    if (modelName) {
+      msg.model_name = modelName;
+    }
+    if (citations.length) {
+      msg.citations = citations;
     }
     if (domTs) {
       msg.created_at = domTs;
@@ -800,6 +1044,10 @@
     extractSidebarSnapshot,
     buildMessageFromNode,
     extractPlatformMessageId,
+    extractCitationsFromNode,
+    extractModelFromNode,
+    extractAiStudioMetadata,
+    extractPlatformMetadata,
     isPageStreaming
   };
 

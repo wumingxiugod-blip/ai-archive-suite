@@ -9,14 +9,15 @@ import multer from "multer";
 import { DEFAULT_CONFIG_PATH, loadConfig, saveConfig } from "./src/config.ts";
 import type { AppConfig } from "./src/config.ts";
 import { ArchiveStorage } from "./src/storage.ts";
-import type { AttachmentInput, MessageInput } from "./src/storage.ts";
+import type { AttachmentInput, ConversationBranch, MessageInput } from "./src/storage.ts";
+import { sanitizeCitations } from "./src/detectors.ts";
 import { importArchiveBytes } from "./src/importers.ts";
 import { DesktopWatcherManager } from "./src/watchers.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-export const APP_VERSION = "2.3.0";
+export const APP_VERSION = "2.4.0";
 export const MIN_NODE_MAJOR = 22;
 export const MIN_NODE_MINOR = 13;
 
@@ -267,7 +268,30 @@ export function createArchiveApp(options: {
       port,
       webp_enabled: storage.convert_images_to_webp,
       auth_required: config.require_api_token,
+      db_integrity_ok: storage.lastIntegrityCheck.ok,
     });
+  });
+
+  // On-demand SQLite PRAGMA integrity_check
+  app.get("/api/integrity", requireApiToken, (_req: Request, res: Response) => {
+    const result = storage.checkIntegrity();
+    res.setHeader("Cache-Control", "no-store");
+    res.json(result);
+  });
+
+  // One-click WAL-safe online backup ZIP (VACUUM INTO archive.db + _assets + config.json + manifest)
+  app.get("/api/backup", requireApiToken, (_req: Request, res: Response) => {
+    try {
+      const backup = storage.createBackupZip(configPath);
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="${backup.filename}"`);
+      res.setHeader("X-Backup-Files", String(backup.files_count));
+      res.setHeader("X-Integrity-Ok", backup.integrity.ok ? "true" : "false");
+      res.setHeader("Cache-Control", "no-store");
+      res.send(backup.buffer);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Extension-only bootstrap endpoint with allowlist + TOFU first-extension pinning
@@ -333,6 +357,8 @@ export function createArchiveApp(options: {
               ? m.timestamp_source
               : undefined,
           platform_msg_id: typeof m.platform_msg_id === "string" ? m.platform_msg_id : undefined,
+          model_name: typeof m.model_name === "string" ? m.model_name : undefined,
+          citations: Array.isArray(m.citations) ? sanitizeCitations(m.citations) : undefined,
           attachments: sanitizeHttpAttachments(m.attachments),
         }));
 
@@ -344,6 +370,16 @@ export function createArchiveApp(options: {
         messages: msgs,
         url: typeof body.url === "string" ? body.url : "",
         source_type: typeof body.source_type === "string" ? body.source_type : "web",
+        model_name: typeof body.model_name === "string" ? body.model_name : "",
+        system_prompt: typeof body.system_prompt === "string" ? body.system_prompt : "",
+        custom_instructions:
+          typeof body.custom_instructions === "string" ? body.custom_instructions : "",
+        project_name: typeof body.project_name === "string" ? body.project_name : "",
+        model_params:
+          body.model_params && typeof body.model_params === "object" && !Array.isArray(body.model_params)
+            ? (body.model_params as Record<string, unknown>)
+            : undefined,
+        branches: Array.isArray(body.branches) ? (body.branches as ConversationBranch[]) : undefined,
         created_at: typeof body.created_at === "string" ? body.created_at : "",
         updated_at: typeof body.updated_at === "string" ? body.updated_at : "",
         is_partial_snapshot: body.is_partial_snapshot === true,
@@ -394,6 +430,8 @@ export function createArchiveApp(options: {
     const q = typeof req.query.q === "string" ? req.query.q : "";
     const includeDeleted =
       req.query.include_deleted === "true" || req.query.include_deleted === "1";
+    const sensitiveOnly =
+      req.query.sensitive_only === "true" || req.query.sensitive_only === "1";
     const rawLimit = Number.parseInt(String(req.query.limit ?? "50"), 10);
     const rawOffset = Number.parseInt(String(req.query.offset ?? "0"), 10);
     const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 50;
@@ -404,6 +442,7 @@ export function createArchiveApp(options: {
       query: q,
       account_id: accountId,
       include_deleted: includeDeleted,
+      sensitive_only: sensitiveOnly,
       limit,
       offset,
     });
@@ -617,16 +656,20 @@ export function createArchiveApp(options: {
     const mode = req.query.mode === "self_only" ? "self_only" : "all";
     const platform = typeof req.query.platform === "string" ? req.query.platform : "";
     const accountId = typeof req.query.account_id === "string" ? req.query.account_id : "";
+    const excludeSensitive =
+      req.query.exclude_sensitive === "true" || req.query.exclude_sensitive === "1";
 
     const exported = storage.exportCorpusJsonl({
       mode,
       platform,
       account_id: accountId,
+      exclude_sensitive: excludeSensitive,
     });
 
     res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
     res.setHeader("Content-Disposition", `attachment; filename="${exported.filename}"`);
     res.setHeader("X-Corpus-Records", String(exported.recordCount));
+    res.setHeader("X-Excluded-Sensitive", String(exported.excludedSensitiveCount));
     res.send(exported.content);
   });
 
@@ -719,6 +762,13 @@ if (isDirectEntry) {
   const server = app.listen(PORT, HOST, () => {
     console.log(`AI Archive Suite v${APP_VERSION} running at http://${HOST}:${PORT}`);
     console.log(`Archive directory: ${storage.archive_dir}`);
+    if (storage.lastIntegrityCheck.ok) {
+      console.log(`SQLite integrity_check: OK (${storage.lastIntegrityCheck.db_size_bytes} bytes)`);
+    } else {
+      console.error(
+        `[WARN] SQLite integrity_check FAILED: ${storage.lastIntegrityCheck.messages.join("; ")}`
+      );
+    }
   });
 
   const shutdown = () => {

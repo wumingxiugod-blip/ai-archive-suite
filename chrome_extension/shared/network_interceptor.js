@@ -346,6 +346,446 @@
     return out;
   }
 
+  function isSafeHttpUrl(raw) {
+    if (!raw || typeof raw !== "string") return false;
+    try {
+      const u = new URL(raw.trim());
+      return u.protocol === "http:" || u.protocol === "https:";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function normalizeCitation(raw) {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      if (!isSafeHttpUrl(raw)) return null;
+      try {
+        const u = new URL(raw.trim());
+        return { url: u.href, title: u.hostname.replace(/^www\./i, ""), domain: u.hostname.replace(/^www\./i, "") };
+      } catch (_) {
+        return null;
+      }
+    }
+    if (typeof raw !== "object") return null;
+    const urlStr = String(
+      raw.url || raw.uri || raw.href || raw.link || raw.source_url || (raw.web && raw.web.uri) || ""
+    ).trim();
+    if (!isSafeHttpUrl(urlStr)) return null;
+    try {
+      const u = new URL(urlStr);
+      const domain = String(raw.domain || u.hostname.replace(/^www\./i, "")).trim().slice(0, 120);
+      const title = String(
+        raw.title || raw.name || (raw.web && raw.web.title) || raw.attribution || domain
+      ).trim().slice(0, 240);
+      const snippet = String(raw.snippet || raw.description || raw.quote || "").trim().slice(0, 320);
+      const item = { url: u.href, title, domain };
+      if (snippet) item.snippet = snippet;
+      return item;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function createEmptyMeta() {
+    return {
+      model_name: "",
+      system_prompt: "",
+      custom_instructions: "",
+      project_name: "",
+      model_params: {},
+      message_models: {},
+      message_citations: {}
+    };
+  }
+
+  function hasMetadata(meta) {
+    if (!meta || typeof meta !== "object") return false;
+    return Boolean(
+      meta.model_name ||
+      meta.system_prompt ||
+      meta.custom_instructions ||
+      meta.project_name ||
+      (meta.model_params && Object.keys(meta.model_params).length > 0) ||
+      (meta.message_models && Object.keys(meta.message_models).length > 0) ||
+      (meta.message_citations && Object.keys(meta.message_citations).length > 0)
+    );
+  }
+
+  function cleanModelName(raw) {
+    if (!raw || typeof raw !== "string") return "";
+    return raw.trim().replace(/^models\//i, "").slice(0, 120);
+  }
+
+  function recordParam(meta, key, val) {
+    if (val === null || val === undefined || val === "") return;
+    if (typeof val === "number" && Number.isFinite(val)) {
+      meta.model_params[key] = val;
+    } else if (typeof val === "boolean") {
+      meta.model_params[key] = val;
+    } else if (typeof val === "string" && val.trim()) {
+      const n = Number(val);
+      if (Number.isFinite(n) && /^-?\d+(\.\d+)?$/.test(val.trim())) {
+        meta.model_params[key] = n;
+      } else {
+        meta.model_params[key] = val.trim().slice(0, 80);
+      }
+    }
+  }
+
+  function pushMessageCitations(meta, msgId, rawList) {
+    if (!msgId || !Array.isArray(rawList) || !rawList.length) return;
+    const key = String(msgId).trim();
+    if (!key) return;
+    const existing = meta.message_citations[key] || [];
+    const seenUrls = new Set(existing.map((c) => c.url));
+    for (const raw of rawList) {
+      const item = normalizeCitation(raw);
+      if (!item || seenUrls.has(item.url)) continue;
+      seenUrls.add(item.url);
+      existing.push(item);
+      if (existing.length >= 30) break;
+    }
+    if (existing.length) {
+      meta.message_citations[key] = existing;
+    }
+  }
+
+  function extractTextFromSystemField(raw) {
+    if (!raw) return "";
+    if (typeof raw === "string") return raw.trim();
+    if (Array.isArray(raw)) {
+      return raw
+        .map((p) => (typeof p === "string" ? p : p && typeof p.text === "string" ? p.text : ""))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+    }
+    if (typeof raw === "object") {
+      if (Array.isArray(raw.parts)) return extractTextFromSystemField(raw.parts);
+      if (typeof raw.text === "string") return raw.text.trim();
+      if (typeof raw.content === "string") return raw.content.trim();
+    }
+    return "";
+  }
+
+  function collectCitationsFromMsgMetadata(md) {
+    const out = [];
+    if (!md || typeof md !== "object") return out;
+    const lists = [
+      md.citations,
+      md.sources,
+      md.references,
+      md.web_search_results,
+      md.webSearchResults,
+      md.citedWebSearchResults,
+      md.groundingChunks,
+      md.grounding_chunks,
+      md.groundingMetadata && md.groundingMetadata.groundingChunks
+    ];
+    for (const lst of lists) {
+      if (Array.isArray(lst)) {
+        for (const item of lst) {
+          out.push(item && item.metadata && typeof item.metadata === "object" ? item.metadata : item);
+        }
+      }
+    }
+    if (Array.isArray(md.content_references)) {
+      for (const ref of md.content_references) {
+        if (!ref || typeof ref !== "object") continue;
+        if (Array.isArray(ref.items)) out.push(...ref.items);
+        if (Array.isArray(ref.sources)) out.push(...ref.sources);
+        if (ref.url) out.push(ref);
+      }
+    }
+    if (Array.isArray(md.search_result_groups)) {
+      for (const grp of md.search_result_groups) {
+        if (grp && Array.isArray(grp.entries)) out.push(...grp.entries);
+      }
+    }
+    return out;
+  }
+
+  function extractGenerationConfig(cfg, meta) {
+    if (!cfg || typeof cfg !== "object") return;
+    recordParam(meta, "temperature", cfg.temperature);
+    recordParam(meta, "top_p", cfg.top_p !== undefined ? cfg.top_p : cfg.topP);
+    recordParam(meta, "top_k", cfg.top_k !== undefined ? cfg.top_k : cfg.topK);
+    recordParam(
+      meta,
+      "max_output_tokens",
+      cfg.max_output_tokens !== undefined
+        ? cfg.max_output_tokens
+        : cfg.maxOutputTokens !== undefined
+          ? cfg.maxOutputTokens
+          : cfg.max_tokens
+    );
+    const tb =
+      cfg.thinking_budget !== undefined
+        ? cfg.thinking_budget
+        : cfg.thinkingBudget !== undefined
+          ? cfg.thinkingBudget
+          : cfg.thinkingConfig && cfg.thinkingConfig.thinkingBudget;
+    recordParam(meta, "thinking_budget", tb);
+    recordParam(meta, "frequency_penalty", cfg.frequency_penalty);
+    recordParam(meta, "presence_penalty", cfg.presence_penalty);
+  }
+
+  function extractMetadataFromJson(data, meta = createEmptyMeta()) {
+    if (!data || typeof data !== "object") return meta;
+
+    const topModel = cleanModelName(
+      data.default_model_slug ||
+      data.model_slug ||
+      (typeof data.model === "string" ? data.model : "") ||
+      data.model_name ||
+      (data.chat && typeof data.chat.models === "object" && Array.isArray(data.chat.models) ? data.chat.models[0] : "")
+    );
+    if (topModel && !meta.model_name) meta.model_name = topModel;
+
+    const topProject = String(
+      data.gizmo_name ||
+      (data.project && typeof data.project === "object" ? data.project.name : "") ||
+      data.project_name ||
+      (data.gizmo_id ? `GPT:${data.gizmo_id}` : "") ||
+      ""
+    ).trim();
+    if (topProject && !meta.project_name) meta.project_name = topProject.slice(0, 140);
+
+    const sysPrompt = extractTextFromSystemField(
+      data.system_prompt || data.systemPrompt || data.system_instruction || data.systemInstruction || data.system
+    );
+    if (sysPrompt && !meta.system_prompt) meta.system_prompt = sysPrompt.slice(0, 12000);
+
+    extractGenerationConfig(data, meta);
+    extractGenerationConfig(data.generationConfig || data.generation_config || data.model_config || data.params, meta);
+
+    // ChatGPT mapping metadata (system prompt, custom instructions, per-message model & citations)
+    if (data.mapping && typeof data.mapping === "object") {
+      for (const [nodeId, node] of Object.entries(data.mapping)) {
+        if (!node || typeof node !== "object" || !node.message || typeof node.message !== "object") continue;
+        const msg = node.message;
+        const id = String(msg.id || nodeId || "").trim();
+        const role = (msg.author && msg.author.role) || msg.role || "";
+        const md = msg.metadata && typeof msg.metadata === "object" ? msg.metadata : {};
+
+        if (role === "system") {
+          const text = extractTextFromSystemField(msg.content);
+          if (text && !meta.system_prompt) meta.system_prompt = text.slice(0, 12000);
+        }
+        if (msg.content && msg.content.content_type === "user_editable_context") {
+          const parts = [
+            msg.content.user_profile ? `[Profile]\n${msg.content.user_profile}` : "",
+            msg.content.user_instructions ? `[Instructions]\n${msg.content.user_instructions}` : ""
+          ].filter(Boolean);
+          if (parts.length && !meta.custom_instructions) {
+            meta.custom_instructions = parts.join("\n\n").slice(0, 12000);
+          }
+        }
+        if (md.user_context_message_data && typeof md.user_context_message_data === "object") {
+          const ucmd = md.user_context_message_data;
+          const parts = [
+            ucmd.about_user_message ? `[About User]\n${ucmd.about_user_message}` : "",
+            ucmd.about_model_message ? `[Response Style]\n${ucmd.about_model_message}` : ""
+          ].filter(Boolean);
+          if (parts.length && !meta.custom_instructions) {
+            meta.custom_instructions = parts.join("\n\n").slice(0, 12000);
+          }
+        }
+
+        const msgModel = cleanModelName(md.model_slug || md.default_model_slug || msg.model_slug || msg.model || "");
+        if (msgModel) {
+          if (id) meta.message_models[id] = msgModel;
+          if (!meta.model_name) meta.model_name = msgModel;
+        }
+        const rawCits = collectCitationsFromMsgMetadata(md);
+        if (rawCits.length && id) pushMessageCitations(meta, id, rawCits);
+      }
+    }
+
+    // Single message envelope (SSE frames)
+    const directMsg =
+      (data.message && typeof data.message === "object" && data.message) ||
+      (data.v && data.v.message && typeof data.v.message === "object" && data.v.message) ||
+      (data.chat_message && typeof data.chat_message === "object" && data.chat_message) ||
+      null;
+    if (directMsg) {
+      const id = String(directMsg.id || directMsg.uuid || directMsg.message_id || "").trim();
+      const md = directMsg.metadata && typeof directMsg.metadata === "object" ? directMsg.metadata : {};
+      const mModel = cleanModelName(md.model_slug || directMsg.model_slug || directMsg.model || "");
+      if (mModel) {
+        if (id) meta.message_models[id] = mModel;
+        if (!meta.model_name) meta.model_name = mModel;
+      }
+      const rawCits = collectCitationsFromMsgMetadata(md);
+      if (rawCits.length && id) pushMessageCitations(meta, id, rawCits);
+    }
+
+    // Grok / DeepSeek / Claude / Qwen arrays
+    const arrays = [
+      data.chat_messages,
+      data.messages,
+      data.responses,
+      data.items,
+      data.data && data.data.chat_messages,
+      data.data && data.data.messages,
+      data.data && data.data.biz_data && data.data.biz_data.chat_messages
+    ];
+    for (const arr of arrays) {
+      if (!Array.isArray(arr)) continue;
+      for (const rawItem of arr) {
+        const m = rawItem && rawItem.response && typeof rawItem.response === "object" ? rawItem.response : rawItem;
+        if (!m || typeof m !== "object") continue;
+        const id = String(m.id || m.uuid || m.message_id || m.responseId || m._id || "").trim();
+        const mModel = cleanModelName(m.model || m.model_name || m.model_slug || (m.metadata && m.metadata.model_slug) || "");
+        if (mModel) {
+          if (id) meta.message_models[id] = mModel;
+          if (!meta.model_name) meta.model_name = mModel;
+        }
+        const rawCits = [
+          ...collectCitationsFromMsgMetadata(m),
+          ...collectCitationsFromMsgMetadata(m.metadata)
+        ];
+        if (rawCits.length && id) pushMessageCitations(meta, id, rawCits);
+      }
+    }
+
+    // Gemini / AI Studio candidates groundingMetadata
+    if (Array.isArray(data.candidates)) {
+      for (const cand of data.candidates) {
+        if (!cand || typeof cand !== "object") continue;
+        const cits = collectCitationsFromMsgMetadata(cand.groundingMetadata || cand);
+        if (cits.length) pushMessageCitations(meta, "__latest_assistant__", cits);
+      }
+    }
+
+    return meta;
+  }
+
+  function extractMetadataFromSseText(text) {
+    const meta = createEmptyMeta();
+    if (!text || typeof text !== "string") return meta;
+    const lines = text.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line === "[DONE]" || line === "data: [DONE]") continue;
+      const jsonStr = line.startsWith("data:") ? line.slice(5).trim() : line;
+      if (!jsonStr.startsWith("{") && !jsonStr.startsWith("[")) continue;
+      try {
+        extractMetadataFromJson(JSON.parse(jsonStr), meta);
+      } catch (_) {}
+    }
+    return meta;
+  }
+
+  const GOOGLE_MODEL_RE = /^(?:models\/)?((?:gemini|gemma|imagen|veo|learnlm)-[a-z0-9._-]+)$/i;
+
+  function walkGoogleRpcMetadata(node, meta, depth = 0) {
+    if (depth > 12 || node === null || node === undefined) return;
+    if (typeof node === "string") {
+      const trimmed = node.trim();
+      if (!meta.model_name) {
+        const mm = trimmed.match(GOOGLE_MODEL_RE);
+        if (mm && mm[1]) {
+          meta.model_name = mm[1];
+          return;
+        }
+      }
+      if ((trimmed.startsWith("[") || trimmed.startsWith("{")) && trimmed.length >= 4 && trimmed.length <= 2_000_000) {
+        try {
+          walkGoogleRpcMetadata(JSON.parse(trimmed), meta, depth + 1);
+        } catch (_) {}
+      }
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      // Detect grounding link tuples like ["https://example.com/...", "Example Title"]
+      if (
+        node.length >= 2 &&
+        typeof node[0] === "string" &&
+        /^https?:\/\//i.test(node[0]) &&
+        typeof node[1] === "string" &&
+        node[1].trim().length >= 2 &&
+        node[1].trim().length <= 200 &&
+        !/^https?:\/\//i.test(node[1])
+      ) {
+        pushMessageCitations(meta, "__latest_assistant__", [{ url: node[0], title: node[1] }]);
+      }
+      // Detect MakerSuiteService / AI Studio model+params array pattern: ["models/gemini-...", temperature, ..., topP, topK]
+      if (
+        node.length >= 2 &&
+        typeof node[0] === "string" &&
+        GOOGLE_MODEL_RE.test(node[0].trim())
+      ) {
+        const mm = node[0].trim().match(GOOGLE_MODEL_RE);
+        if (mm && mm[1] && !meta.model_name) meta.model_name = mm[1];
+        if (typeof node[1] === "number" && node[1] >= 0 && node[1] <= 2 && meta.model_params.temperature === undefined) {
+          recordParam(meta, "temperature", node[1]);
+        }
+      }
+      for (const el of node) {
+        if (el !== null && el !== undefined) {
+          walkGoogleRpcMetadata(el, meta, depth + 1);
+        }
+      }
+      return;
+    }
+
+    if (typeof node === "object") {
+      extractMetadataFromJson(node, meta);
+      for (const val of Object.values(node)) {
+        if (val && (typeof val === "object" || typeof val === "string")) {
+          walkGoogleRpcMetadata(val, meta, depth + 1);
+        }
+      }
+    }
+  }
+
+  function extractMetadataFromBatchExecute(rawText) {
+    const meta = createEmptyMeta();
+    if (!rawText || typeof rawText !== "string") return meta;
+
+    let candidateText = rawText.replace(/^\)\]\}'\s*/, "");
+    // Support form-urlencoded f.req=... from outgoing batchexecute POSTs
+    if (/(?:^|&)f\.req=/i.test(candidateText)) {
+      try {
+        const params = new URLSearchParams(candidateText);
+        const freq = params.get("f.req");
+        if (freq) candidateText = freq;
+      } catch (_) {}
+    }
+
+    const lines = candidateText.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || /^\d+$/.test(line)) continue;
+      if (!line.startsWith("[") && !line.startsWith("{")) continue;
+      try {
+        walkGoogleRpcMetadata(JSON.parse(line), meta, 0);
+      } catch (_) {}
+    }
+    return meta;
+  }
+
+  function extractMetadataFromOutgoingRequest(url, bodyText) {
+    const meta = createEmptyMeta();
+    if (!url || !bodyText || typeof bodyText !== "string") return meta;
+
+    if (/\/batchexecute|\/\$rpc\/|MakerSuiteService|GenerateContent/i.test(url)) {
+      const batchMeta = extractMetadataFromBatchExecute(bodyText);
+      if (hasMetadata(batchMeta)) return batchMeta;
+    }
+
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (parsed && typeof parsed === "object") {
+        extractMetadataFromJson(parsed, meta);
+      }
+    } catch (_) {}
+    return meta;
+  }
+
   function emitEntries(entries) {
     if (!entries || !entries.length || typeof window === "undefined" || typeof window.postMessage !== "function") {
       return;
@@ -356,25 +796,42 @@
     );
   }
 
+  function emitMetadata(metadata) {
+    if (!hasMetadata(metadata) || typeof window === "undefined" || typeof window.postMessage !== "function") {
+      return;
+    }
+    window.postMessage(
+      { source: "ai-archive-net", type: "AI_ARCHIVE_NET_METADATA", metadata },
+      "*"
+    );
+  }
+
   function inspectResponseText(url, contentType, text) {
     if (!text) return;
     const ct = (contentType || "").toLowerCase();
     let entries = [];
+    let meta = createEmptyMeta();
     if (
       text.startsWith(")]}'") ||
       /\/batchexecute|\/\$rpc\/|MakerSuiteService/i.test(url || "")
     ) {
       entries = extractEntriesFromBatchExecute(text);
+      meta = extractMetadataFromBatchExecute(text);
     } else if (ct.includes("event-stream") || ct.includes("ndjson") || text.includes("\ndata:")) {
       entries = extractEntriesFromSseText(text);
+      meta = extractMetadataFromSseText(text);
     } else {
       try {
-        entries = extractEntriesFromJson(JSON.parse(text));
+        const parsed = JSON.parse(text);
+        entries = extractEntriesFromJson(parsed);
+        meta = extractMetadataFromJson(parsed);
       } catch (_) {
         entries = extractEntriesFromSseText(text);
+        meta = extractMetadataFromSseText(text);
       }
     }
     emitEntries(entries);
+    emitMetadata(meta);
   }
 
   async function inspectStreamingResponse(url, resp) {
@@ -400,11 +857,15 @@
           buffer = buffer.slice(lastNewline + 1);
           const entries = extractEntriesFromSseText(chunk);
           if (entries.length) emitEntries(entries);
+          const meta = extractMetadataFromSseText(chunk);
+          if (hasMetadata(meta)) emitMetadata(meta);
         }
       }
       if (buffer.trim()) {
         const entries = extractEntriesFromSseText(buffer);
         if (entries.length) emitEntries(entries);
+        const meta = extractMetadataFromSseText(buffer);
+        if (hasMetadata(meta)) emitMetadata(meta);
       }
     } catch (_) {}
   }
@@ -413,7 +874,7 @@
     if (typeof window === "undefined" || window.__AI_ARCHIVE_NET_INTERCEPTOR__) return;
     window.__AI_ARCHIVE_NET_INTERCEPTOR__ = true;
 
-    // 1) Passive fetch interceptor (JSON + SSE + batchexecute + outgoing send timestamp)
+    // 1) Passive fetch interceptor (JSON + SSE + batchexecute + outgoing send timestamp & metadata)
     const origFetch = window.fetch;
     if (typeof origFetch === "function") {
       window.fetch = function (...args) {
@@ -422,13 +883,18 @@
           const init = args[1] || {};
           const url = typeof req === "string" ? req : req && typeof req.url === "string" ? req.url : "";
           const method = String(init.method || (req && req.method) || "GET").toUpperCase();
-          if (url && method === "POST" && typeof init.body === "string" && SEND_URL_RE.test(url)) {
-            const sentEntries = extractEntriesFromOutgoingRequest(
-              url,
-              init.body,
-              new Date().toISOString()
-            );
-            emitEntries(sentEntries);
+          if (url && method === "POST" && typeof init.body === "string") {
+            if (SEND_URL_RE.test(url)) {
+              const sentEntries = extractEntriesFromOutgoingRequest(
+                url,
+                init.body,
+                new Date().toISOString()
+              );
+              emitEntries(sentEntries);
+            }
+            if (SEND_URL_RE.test(url) || INTERESTING_URL_RE.test(url)) {
+              emitMetadata(extractMetadataFromOutgoingRequest(url, init.body));
+            }
           }
 
           const promise = origFetch.apply(this, args);
@@ -483,8 +949,13 @@
         try {
           const url = this.__aiArchiveUrl || "";
           const method = this.__aiArchiveMethod || "GET";
-          if (url && method === "POST" && typeof body === "string" && SEND_URL_RE.test(url)) {
-            emitEntries(extractEntriesFromOutgoingRequest(url, body, new Date().toISOString()));
+          if (url && method === "POST" && typeof body === "string") {
+            if (SEND_URL_RE.test(url)) {
+              emitEntries(extractEntriesFromOutgoingRequest(url, body, new Date().toISOString()));
+            }
+            if (SEND_URL_RE.test(url) || INTERESTING_URL_RE.test(url)) {
+              emitMetadata(extractMetadataFromOutgoingRequest(url, body));
+            }
           }
           if (url && INTERESTING_URL_RE.test(url)) {
             this.addEventListener("load", function () {
@@ -511,6 +982,10 @@
     extractEntriesFromSseText,
     extractEntriesFromBatchExecute,
     extractEntriesFromOutgoingRequest,
+    extractMetadataFromJson,
+    extractMetadataFromSseText,
+    extractMetadataFromBatchExecute,
+    extractMetadataFromOutgoingRequest
   };
 
   if (typeof module !== "undefined" && module.exports) {
