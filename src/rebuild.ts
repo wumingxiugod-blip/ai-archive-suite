@@ -14,6 +14,7 @@ import {
 import type {
   ConversationBranch,
   DeletedMessageRecord,
+  PersistedAuditEvent,
   StoredAttachmentMeta,
   StoredMessage,
 } from "./storage.ts";
@@ -26,6 +27,7 @@ export interface RebuildResult {
   deleted_conversations_rebuilt: number;
   messages_rebuilt: number;
   deleted_messages_rebuilt: number;
+  events_rebuilt: number;
   assets_indexed: number;
   from_raw_json: number;
   from_markdown_fallback: number;
@@ -41,12 +43,14 @@ export interface RebuildVerifyResult {
     deleted_conversations: number;
     active_messages: number;
     deleted_messages: number;
+    total_events: number;
   };
   rebuilt: {
     active_conversations: number;
     deleted_conversations: number;
     active_messages: number;
     deleted_messages: number;
+    total_events: number;
     from_raw_json: number;
     from_markdown_fallback: number;
   };
@@ -74,6 +78,7 @@ export interface ParsedDiskConversation {
   deleted_at: string;
   messages: StoredMessage[];
   deleted_messages: DeletedMessageRecord[];
+  events: PersistedAuditEvent[];
   source_file: "raw.json" | "conversation.md";
 }
 
@@ -163,6 +168,31 @@ function parseRawJsonConversation(filePath: string, folderRelpath: string): Pars
   const createdAt = String(data.created_at || messages[0]?.created_at || utcNowIso());
   const updatedAt = String(data.updated_at || createdAt);
 
+  const rawEvents = Array.isArray(data.events) ? data.events : [];
+  const events: PersistedAuditEvent[] = [];
+  for (const re of rawEvents) {
+    if (!re || typeof re !== "object") continue;
+    const obj = re as Record<string, unknown>;
+    const evtType = String(obj.event_type || "").trim();
+    if (!evtType) continue;
+    events.push({
+      event_type: evtType,
+      occurred_at: String(obj.occurred_at || createdAt),
+      recorded_at: String(obj.recorded_at || obj.occurred_at || createdAt),
+      last_seen_at: String(obj.last_seen_at || ""),
+      platform: String(obj.platform || platform).toLowerCase(),
+      account_id: sanitizeAccountId(String(obj.account_id || accountId)),
+      external_id: String(obj.external_id || externalId),
+      conversation_title: String(obj.conversation_title || title),
+      role: String(obj.role || ""),
+      speaker: String(obj.speaker || ""),
+      seq: typeof obj.seq === "number" && Number.isFinite(obj.seq) ? obj.seq : -1,
+      content_preview: String(obj.content_preview || ""),
+      previous_content: String(obj.previous_content || ""),
+      new_content: String(obj.new_content || ""),
+    });
+  }
+
   return {
     folder_relpath: folderRelpath,
     platform,
@@ -184,6 +214,7 @@ function parseRawJsonConversation(filePath: string, folderRelpath: string): Pars
     deleted_at: String(data.deleted_at || ""),
     messages,
     deleted_messages: deletedMessages,
+    events,
     source_file: "raw.json",
   };
 }
@@ -316,6 +347,7 @@ export function parseMarkdownConversation(
     deleted_at: frontmatter.deleted_at || "",
     messages,
     deleted_messages: [],
+    events: [],
     source_file: "conversation.md",
   };
 }
@@ -411,9 +443,68 @@ function scanAssetsForRebuild(assetsDir: string): Array<{
   return results;
 }
 
+function auditEventKey(evt: PersistedAuditEvent): string {
+  return JSON.stringify([
+    evt.event_type,
+    evt.occurred_at,
+    evt.recorded_at,
+    evt.last_seen_at,
+    evt.platform,
+    evt.account_id,
+    evt.external_id,
+    evt.conversation_title,
+    evt.role,
+    evt.speaker,
+    evt.seq,
+    evt.content_preview,
+    evt.previous_content,
+    evt.new_content,
+  ]);
+}
+
+function readAuditEventsJsonl(archiveDir: string, errors: string[]): PersistedAuditEvent[] {
+  const logPath = path.join(archiveDir, "_audit_events.jsonl");
+  if (!fs.existsSync(logPath)) return [];
+  const results: PersistedAuditEvent[] = [];
+  try {
+    const raw = fs.readFileSync(logPath, "utf8");
+    const lines = raw.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line) as Record<string, unknown>;
+        const evtType = String(obj.event_type || "").trim();
+        if (!evtType) continue;
+        results.push({
+          event_type: evtType,
+          occurred_at: String(obj.occurred_at || ""),
+          recorded_at: String(obj.recorded_at || obj.occurred_at || ""),
+          last_seen_at: String(obj.last_seen_at || ""),
+          platform: String(obj.platform || "").toLowerCase(),
+          account_id: sanitizeAccountId(String(obj.account_id || "default")),
+          external_id: String(obj.external_id || ""),
+          conversation_title: String(obj.conversation_title || ""),
+          role: String(obj.role || ""),
+          speaker: String(obj.speaker || ""),
+          seq: typeof obj.seq === "number" && Number.isFinite(obj.seq) ? obj.seq : -1,
+          content_preview: String(obj.content_preview || ""),
+          previous_content: String(obj.previous_content || ""),
+          new_content: String(obj.new_content || ""),
+        });
+      } catch (err) {
+        errors.push(`_audit_events.jsonl:${i + 1}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  } catch (err) {
+    errors.push(`_audit_events.jsonl: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return results;
+}
+
 /**
  * A1: Rebuilds a fresh SQLite archive database purely from AI_Archive/ on-disk files
- * (raw.json preferred, conversation.md fallback, plus _assets/ index).
+ * (raw.json preferred, conversation.md fallback, _assets/ index, and _audit_events.jsonl).
  * Can rebuild in-place (replacing archive.db) or into a separate temporary DB for verification.
  */
 export function rebuildDatabaseFromArchiveDir(
@@ -441,12 +532,14 @@ export function rebuildDatabaseFromArchiveDir(
     archive_dir: resolvedArchive,
     db_path: targetDbPath,
     skip_readme_write: true,
+    skip_audit_log_write: true,
   });
 
   let conversationsRebuilt = 0;
   let deletedConversationsRebuilt = 0;
   let messagesRebuilt = 0;
   let deletedMessagesRebuilt = 0;
+  let eventsRebuilt = 0;
   let fromRawJson = 0;
   let fromMarkdownFallback = 0;
   let assetsIndexed = 0;
@@ -471,6 +564,7 @@ export function rebuildDatabaseFromArchiveDir(
 
     // 2. Discover & import all conversation folders
     const convDirs = discoverConversationDirs(resolvedArchive);
+    const embeddedEvents: PersistedAuditEvent[] = [];
     for (const dir of convDirs) {
       const rawPath = path.join(dir.absDir, "raw.json");
       const mdPath = path.join(dir.absDir, "conversation.md");
@@ -488,6 +582,9 @@ export function rebuildDatabaseFromArchiveDir(
 
       if (!parsed) continue;
       rebuiltStorage.importRebuiltConversation(parsed);
+      if (parsed.events.length > 0) {
+        embeddedEvents.push(...parsed.events);
+      }
       if (parsed.source_file === "raw.json") fromRawJson += 1;
       else fromMarkdownFallback += 1;
 
@@ -500,6 +597,27 @@ export function rebuildDatabaseFromArchiveDir(
       deletedMessagesRebuilt += parsed.deleted_messages.length;
     }
 
+    // 3. Restore audit_events from _audit_events.jsonl (preserving exact chronological order)
+    //    and backfill any additional events embedded inside raw.json files if the JSONL was missing/partial.
+    const jsonlEvents = readAuditEventsJsonl(resolvedArchive, errors);
+    const mergedEvents: PersistedAuditEvent[] = [...jsonlEvents];
+    const seenKeys = new Set<string>(jsonlEvents.map(auditEventKey));
+    const extras: PersistedAuditEvent[] = [];
+    for (const evt of embeddedEvents) {
+      const key = auditEventKey(evt);
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        extras.push(evt);
+      }
+    }
+    if (extras.length > 0) {
+      extras.sort((a, b) =>
+        `${a.recorded_at}|${a.occurred_at}`.localeCompare(`${b.recorded_at}|${b.occurred_at}`)
+      );
+      mergedEvents.push(...extras);
+    }
+    eventsRebuilt = rebuiltStorage.importRebuiltAuditEvents(mergedEvents);
+
     return {
       ok: errors.length === 0,
       archive_dir: resolvedArchive,
@@ -508,6 +626,7 @@ export function rebuildDatabaseFromArchiveDir(
       deleted_conversations_rebuilt: deletedConversationsRebuilt,
       messages_rebuilt: messagesRebuilt,
       deleted_messages_rebuilt: deletedMessagesRebuilt,
+      events_rebuilt: eventsRebuilt,
       assets_indexed: assetsIndexed,
       from_raw_json: fromRawJson,
       from_markdown_fallback: fromMarkdownFallback,
@@ -521,7 +640,7 @@ export function rebuildDatabaseFromArchiveDir(
 
 /**
  * A1: Scheduled / on-demand verification that rebuilds AI_Archive/ into a temporary DB
- * and compares conversation counts, message counts, and per-conversation message hashes against live DB.
+ * and compares conversation counts, message counts, audit events, and per-conversation message hashes against live DB.
  */
 export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerifyResult {
   const checkedAt = utcNowIso();
@@ -543,6 +662,7 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
       archive_dir: liveStorage.archive_dir,
       db_path: tmpDbPath,
       skip_readme_write: true,
+      skip_audit_log_write: true,
     });
 
     try {
@@ -568,6 +688,13 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
           `已刪除訊息數不一致：live=${liveSnap.deleted_messages}, rebuilt=${rebuiltSnap.deleted_messages}`
         );
       }
+      if (liveSnap.total_events !== rebuiltSnap.total_events) {
+        mismatches.push(
+          `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
+        );
+      } else if (liveSnap.events_hash !== rebuiltSnap.events_hash) {
+        mismatches.push("事件日誌內容雜湊不一致");
+      }
 
       for (const [key, liveHash] of Object.entries(liveSnap.conversation_hashes)) {
         const rebuiltHash = rebuiltSnap.conversation_hashes[key];
@@ -591,12 +718,14 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
           deleted_conversations: liveSnap.deleted_conversations,
           active_messages: liveSnap.active_messages,
           deleted_messages: liveSnap.deleted_messages,
+          total_events: liveSnap.total_events,
         },
         rebuilt: {
           active_conversations: rebuiltSnap.active_conversations,
           deleted_conversations: rebuiltSnap.deleted_conversations,
           active_messages: rebuiltSnap.active_messages,
           deleted_messages: rebuiltSnap.deleted_messages,
+          total_events: rebuiltSnap.total_events,
           from_raw_json: rebuildSummary.from_raw_json,
           from_markdown_fallback: rebuildSummary.from_markdown_fallback,
         },
@@ -607,7 +736,7 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
         task_type: "rebuild_verify",
         status: result.ok ? "ok" : "error",
         summary: result.ok
-          ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息一致）`
+          ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件一致）`
           : `重建驗證發現 ${mismatches.length} 項不一致`,
         details: result,
         ran_at: checkedAt,

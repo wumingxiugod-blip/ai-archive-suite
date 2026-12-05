@@ -32,6 +32,7 @@ import { ARCHIVE_SCHEMA_VERSION, ensureFutureMeReadme } from "../src/schema_doc.
 import { ArchiveStorage, inferChannelType, sanitizeExternalUrl } from "../src/storage.ts";
 import { toTaipeiDate } from "../src/time.ts";
 import { DesktopWatcherManager, extractDocxText, scanNotesDirectories } from "../src/watchers.ts";
+import { sanitizeZipEntryName } from "../src/zip_stream.ts";
 
 const require = createRequire(import.meta.url);
 const registry = require("../chrome_extension/adapters/registry.js");
@@ -2365,6 +2366,432 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       (diaryFull.messages[0].previous_versions || []).some((v) => v.content_md.includes("第一版草稿內容")),
       "C4: editing a personal note MUST retain the original draft in previous_versions"
     );
+
+    storage.close();
+  });
+
+  it("Gap 1 (True Streaming ZIP64 > 2 GiB / > 4 GiB): imports a genuine 4.1 GiB ZIP64 archive via fd-based yauzl without loading archive into RAM and blocks Zip-Slip paths", async () => {
+    // 1) Zip-Slip sanitizer rejects traversal, absolute paths, Windows drive letters, and null bytes
+    assert.equal(sanitizeZipEntryName("../evil.json"), null);
+    assert.equal(sanitizeZipEntryName("foo/../../bar.json"), null);
+    assert.equal(sanitizeZipEntryName("/etc/passwd"), null);
+    assert.equal(sanitizeZipEntryName("C:\\Windows\\win.ini"), null);
+    assert.equal(sanitizeZipEntryName("good\0evil.json"), null);
+    assert.equal(sanitizeZipEntryName("./chatgpt/conversations.json"), "chatgpt/conversations.json");
+
+    // 2) Build a genuine >4.1 GiB ZIP64 file on disk using a sparse hole for padding.bin
+    //    (takes ~8 KB real disk blocks and <10 ms, yet fs.stat.size > 4.4 GB and entry 2 sits past 4 GiB!)
+    const rootDir = makeTempDir("ai-archive-zip64-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const zip64Path = path.join(rootDir, "huge_takeout_zip64.zip");
+
+    // IEEE CRC-32 helper
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i += 1) {
+      let c = i;
+      for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      crcTable[i] = c >>> 0;
+    }
+    const crc32 = (buf: Buffer): number => {
+      let c = 0xffffffff;
+      for (let i = 0; i < buf.length; i += 1) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+
+    const padName = Buffer.from("media/large_video_padding.bin", "utf8");
+    const padSize = 4_400_000_000n; // 4.10 GiB (> 2 GiB Node Buffer limit AND > 4 GiB ZIP32 limit!)
+
+    const chatPayload = Buffer.from(
+      JSON.stringify([
+        {
+          id: "zip64-chatgpt-conv-1",
+          title: "ZIP64 Streaming Verification",
+          create_time: 1746000000,
+          update_time: 1746000100,
+          current_node: "n2",
+          mapping: {
+            n1: {
+              id: "n1",
+              parent: null,
+              children: ["n2"],
+              message: {
+                id: "m1",
+                author: { role: "user" },
+                create_time: 1746000000,
+                content: { content_type: "text", parts: ["Testing streaming import past 4 GiB offset!"] },
+              },
+            },
+            n2: {
+              id: "n2",
+              parent: "n1",
+              children: [],
+              message: {
+                id: "m2",
+                author: { role: "assistant" },
+                create_time: 1746000050,
+                content: { content_type: "text", parts: ["Successfully streamed from ZIP64 archive."] },
+              },
+            },
+          },
+        },
+      ]),
+      "utf8"
+    );
+    const jsonName = Buffer.from("conversations.json", "utf8");
+    const jsonCrc = crc32(chatPayload);
+
+    const fd = fs.openSync(zip64Path, "w");
+    try {
+      // Entry 1: Local File Header (ZIP64 sizes in extra field 0x0001)
+      const lf1Extra = Buffer.alloc(20);
+      lf1Extra.writeUInt16LE(0x0001, 0);
+      lf1Extra.writeUInt16LE(16, 2);
+      lf1Extra.writeBigUInt64LE(padSize, 4);
+      lf1Extra.writeBigUInt64LE(padSize, 12);
+
+      const lf1 = Buffer.alloc(30 + padName.length + lf1Extra.length);
+      lf1.writeUInt32LE(0x04034b50, 0);
+      lf1.writeUInt16LE(45, 4); // version needed 4.5 (ZIP64)
+      lf1.writeUInt16LE(0, 6);
+      lf1.writeUInt16LE(0, 8); // stored
+      lf1.writeUInt16LE(0, 10);
+      lf1.writeUInt16LE(0, 12);
+      lf1.writeUInt32LE(0, 14); // crc32 (unused since entry isn't extracted)
+      lf1.writeUInt32LE(0xffffffff, 18); // ZIP64 marker
+      lf1.writeUInt32LE(0xffffffff, 22); // ZIP64 marker
+      lf1.writeUInt16LE(padName.length, 26);
+      lf1.writeUInt16LE(lf1Extra.length, 28);
+      padName.copy(lf1, 30);
+      lf1Extra.copy(lf1, 30 + padName.length);
+      fs.writeSync(fd, lf1, 0, lf1.length, 0);
+
+      // Entry 2 starts past 4.4 GB (leaving a sparse zero-filled hole for Entry 1's data!)
+      const lf2Offset = BigInt(lf1.length) + padSize;
+      const lf2 = Buffer.alloc(30 + jsonName.length);
+      lf2.writeUInt32LE(0x04034b50, 0);
+      lf2.writeUInt16LE(20, 4);
+      lf2.writeUInt16LE(0, 6);
+      lf2.writeUInt16LE(0, 8); // stored
+      lf2.writeUInt16LE(0, 10);
+      lf2.writeUInt16LE(0, 12);
+      lf2.writeUInt32LE(jsonCrc, 14);
+      lf2.writeUInt32LE(chatPayload.length, 18);
+      lf2.writeUInt32LE(chatPayload.length, 22);
+      lf2.writeUInt16LE(jsonName.length, 26);
+      lf2.writeUInt16LE(0, 28);
+      jsonName.copy(lf2, 30);
+      fs.writeSync(fd, lf2, 0, lf2.length, Number(lf2Offset));
+      fs.writeSync(fd, chatPayload, 0, chatPayload.length, Number(lf2Offset) + lf2.length);
+
+      // Central Directory starts right after Entry 2
+      const cdOffset = lf2Offset + BigInt(lf2.length) + BigInt(chatPayload.length);
+
+      // CD Header 1 (ZIP64 sizes)
+      const cd1Extra = Buffer.alloc(20);
+      cd1Extra.writeUInt16LE(0x0001, 0);
+      cd1Extra.writeUInt16LE(16, 2);
+      cd1Extra.writeBigUInt64LE(padSize, 4);
+      cd1Extra.writeBigUInt64LE(padSize, 12);
+
+      const cd1 = Buffer.alloc(46 + padName.length + cd1Extra.length);
+      cd1.writeUInt32LE(0x02014b50, 0);
+      cd1.writeUInt16LE(45, 4);
+      cd1.writeUInt16LE(45, 6);
+      cd1.writeUInt16LE(0, 8);
+      cd1.writeUInt16LE(0, 10);
+      cd1.writeUInt16LE(0, 12);
+      cd1.writeUInt16LE(0, 14);
+      cd1.writeUInt32LE(0, 16);
+      cd1.writeUInt32LE(0xffffffff, 20);
+      cd1.writeUInt32LE(0xffffffff, 24);
+      cd1.writeUInt16LE(padName.length, 28);
+      cd1.writeUInt16LE(cd1Extra.length, 30);
+      cd1.writeUInt16LE(0, 32);
+      cd1.writeUInt16LE(0, 34);
+      cd1.writeUInt16LE(0, 36);
+      cd1.writeUInt32LE(0, 38);
+      cd1.writeUInt32LE(0, 42); // offset1 = 0
+      padName.copy(cd1, 46);
+      cd1Extra.copy(cd1, 46 + padName.length);
+
+      // CD Header 2 (ZIP64 local header offset > 4 GiB)
+      const cd2Extra = Buffer.alloc(12);
+      cd2Extra.writeUInt16LE(0x0001, 0);
+      cd2Extra.writeUInt16LE(8, 2);
+      cd2Extra.writeBigUInt64LE(lf2Offset, 4);
+
+      const cd2 = Buffer.alloc(46 + jsonName.length + cd2Extra.length);
+      cd2.writeUInt32LE(0x02014b50, 0);
+      cd2.writeUInt16LE(45, 4);
+      cd2.writeUInt16LE(45, 6);
+      cd2.writeUInt16LE(0, 8);
+      cd2.writeUInt16LE(0, 10);
+      cd2.writeUInt16LE(0, 12);
+      cd2.writeUInt16LE(0, 14);
+      cd2.writeUInt32LE(jsonCrc, 16);
+      cd2.writeUInt32LE(chatPayload.length, 20);
+      cd2.writeUInt32LE(chatPayload.length, 24);
+      cd2.writeUInt16LE(jsonName.length, 28);
+      cd2.writeUInt16LE(cd2Extra.length, 30);
+      cd2.writeUInt16LE(0, 32);
+      cd2.writeUInt16LE(0, 34);
+      cd2.writeUInt16LE(0, 36);
+      cd2.writeUInt32LE(0, 38);
+      cd2.writeUInt32LE(0xffffffff, 42); // ZIP64 offset marker
+      jsonName.copy(cd2, 46);
+      cd2Extra.copy(cd2, 46 + jsonName.length);
+
+      const cdSize = BigInt(cd1.length + cd2.length);
+      const zip64EocdOffset = cdOffset + cdSize;
+
+      // ZIP64 End of Central Directory Record (56 bytes)
+      const zip64Eocd = Buffer.alloc(56);
+      zip64Eocd.writeUInt32LE(0x06064b50, 0);
+      zip64Eocd.writeBigUInt64LE(44n, 4);
+      zip64Eocd.writeUInt16LE(45, 12);
+      zip64Eocd.writeUInt16LE(45, 14);
+      zip64Eocd.writeUInt32LE(0, 16);
+      zip64Eocd.writeUInt32LE(0, 20);
+      zip64Eocd.writeBigUInt64LE(2n, 24);
+      zip64Eocd.writeBigUInt64LE(2n, 32);
+      zip64Eocd.writeBigUInt64LE(cdSize, 40);
+      zip64Eocd.writeBigUInt64LE(cdOffset, 48);
+
+      // ZIP64 EOCD Locator (20 bytes)
+      const zip64Loc = Buffer.alloc(20);
+      zip64Loc.writeUInt32LE(0x07064b50, 0);
+      zip64Loc.writeUInt32LE(0, 4);
+      zip64Loc.writeBigUInt64LE(zip64EocdOffset, 8);
+      zip64Loc.writeUInt32LE(1, 16);
+
+      // Standard EOCD (22 bytes, pointing to ZIP64)
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(0, 4);
+      eocd.writeUInt16LE(0, 6);
+      eocd.writeUInt16LE(2, 8);
+      eocd.writeUInt16LE(2, 10);
+      eocd.writeUInt32LE(Number(cdSize), 12);
+      eocd.writeUInt32LE(0xffffffff, 16); // ZIP64 offset marker
+      eocd.writeUInt16LE(0, 20);
+
+      const tail = Buffer.concat([cd1, cd2, zip64Eocd, zip64Loc, eocd]);
+      fs.writeSync(fd, tail, 0, tail.length, Number(cdOffset));
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    const stat = fs.statSync(zip64Path);
+    assert.ok(stat.size > 4_400_000_000, `Test ZIP64 must exceed 4 GiB (got ${stat.size} bytes)`);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+    try {
+      const rssBefore = process.memoryUsage().rss;
+      const summary = await importArchiveFile(
+        storage,
+        zip64Path,
+        "huge_takeout_zip64.zip",
+        "auto",
+        "default",
+        "",
+        { vaultRaw: false }
+      );
+      const rssAfter = process.memoryUsage().rss;
+      const rssDeltaMb = (rssAfter - rssBefore) / (1024 * 1024);
+
+      assert.equal(summary.created, 1, "Must import conversation from >4 GiB ZIP64 archive");
+      assert.ok(summary.platforms_detected.includes("chatgpt"));
+      assert.ok(rssDeltaMb < 128, `Streaming ZIP64 import must not spike RSS (delta=${rssDeltaMb.toFixed(1)} MB)`);
+
+      const list = storage.listConversations({ platform: "chatgpt" });
+      assert.equal(list.total, 1);
+      assert.equal(list.items[0].title, "ZIP64 Streaming Verification");
+    } finally {
+      storage.close();
+      fs.rmSync(zip64Path, { force: true });
+    }
+  });
+
+  it("Gap 2 (Rebuild Restores audit_events): preserves all audit_events via _audit_events.jsonl and raw.json fallback across full DB deletion and rebuild", async () => {
+    const rootDir = makeTempDir("ai-archive-rebuild-events-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+
+    // 1) Create conversation, add message, edit message, delete message, soft-delete + restore conversation
+    const created = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "evt-rebuild-conv-1",
+      title: "Event Audit Continuity",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "Original prompt v1", created_at: "2026-05-01T10:00:00Z" },
+        { role: "assistant", content: "Initial reply", created_at: "2026-05-01T10:00:05Z" },
+      ],
+    });
+    const convId = created.conversation_id!;
+
+    // Edit user message + add a 3rd message
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "evt-rebuild-conv-1",
+      title: "Event Audit Continuity",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "Edited prompt v2", created_at: "2026-05-01T10:00:00Z" },
+        { role: "assistant", content: "Initial reply", created_at: "2026-05-01T10:00:05Z" },
+        { role: "user", content: "Message soon to be deleted", created_at: "2026-05-01T10:01:00Z" },
+      ],
+    });
+
+    // Delete 3rd message (2 consecutive misses to confirm deletion)
+    for (let i = 0; i < 2; i += 1) {
+      await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "evt-rebuild-conv-1",
+        title: "Event Audit Continuity",
+        source_type: "web",
+        messages: [
+          { role: "user", content: "Edited prompt v2", created_at: "2026-05-01T10:00:00Z" },
+          { role: "assistant", content: "Initial reply", created_at: "2026-05-01T10:00:05Z" },
+        ],
+      });
+    }
+
+    // Soft-delete then restore conversation
+    storage.softDeleteConversation(convId);
+    storage.restoreConversation(convId);
+
+    const liveEvents = storage.listEvents({ limit: 100 }).items;
+    assert.ok(liveEvents.length >= 5, `Expected >= 5 audit events, got ${liveEvents.length}`);
+    assert.ok(fs.existsSync(path.join(archiveDir, "_audit_events.jsonl")), "_audit_events.jsonl must be written");
+
+    // Verify raw.json also embeds events
+    const convObj = storage.getConversation(convId)!;
+    const rawJson = JSON.parse(
+      fs.readFileSync(path.join(archiveDir, convObj.folder_relpath, "raw.json"), "utf8")
+    ) as { events?: unknown[] };
+    assert.ok(Array.isArray(rawJson.events) && rawJson.events.length === liveEvents.length);
+
+    // 2) verifyArchiveRebuild must pass including total_events & events_hash
+    const verifyRes = verifyArchiveRebuild(storage);
+    assert.equal(verifyRes.ok, true, `Rebuild verify failed: ${verifyRes.mismatches.join("; ")}`);
+    assert.equal(verifyRes.rebuilt.total_events, verifyRes.live.total_events);
+    assert.equal(verifyRes.rebuilt.total_events, liveEvents.length);
+
+    const expectedTypes = liveEvents.map((e) => e.event_type);
+    const expectedRecorded = liveEvents.map((e) => e.recorded_at);
+    storage.close();
+
+    // 3) Delete archive.db and rebuild from disk -> audit_events must be 100% restored!
+    fs.rmSync(path.join(archiveDir, "archive.db"), { force: true });
+    const rebuiltRes = rebuildDatabaseFromArchiveDir(archiveDir);
+    assert.equal(rebuiltRes.ok, true);
+    assert.equal(rebuiltRes.events_rebuilt, liveEvents.length);
+
+    const reopened = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+    const rebuiltEvents = reopened.listEvents({ limit: 100 }).items;
+    assert.equal(rebuiltEvents.length, liveEvents.length);
+    assert.deepEqual(rebuiltEvents.map((e) => e.event_type), expectedTypes);
+    assert.deepEqual(rebuiltEvents.map((e) => e.recorded_at), expectedRecorded);
+    const editEvt = rebuiltEvents.find((e) => e.event_type === "message_edited");
+    assert.ok(editEvt && editEvt.previous_content?.includes("Original prompt v1") && editEvt.new_content?.includes("Edited prompt v2"));
+    reopened.close();
+
+    // 4) Fallback test: even if _audit_events.jsonl is deleted, rebuilding recovers events from raw.json!
+    fs.rmSync(path.join(archiveDir, "_audit_events.jsonl"), { force: true });
+    fs.rmSync(path.join(archiveDir, "archive.db"), { force: true });
+    const fallbackRes = rebuildDatabaseFromArchiveDir(archiveDir);
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.events_rebuilt, liveEvents.length);
+  });
+
+  it("Gap 3 & Gap 4 (Incremental Mirror Backup for ALL Files + README_FOR_FUTURE_ME node:sqlite documentation)", async () => {
+    const rootDir = makeTempDir("ai-archive-inc-mirror-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const mirrorDir = path.join(rootDir, "MirrorBackup");
+    const cfgPath = path.join(rootDir, "config.json");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+
+    // Gap 4: README_FOR_FUTURE_ME.md explicitly documents node:sqlite and _audit_events.jsonl
+    const readmePath = ensureFutureMeReadme(archiveDir);
+    const readmeText = fs.readFileSync(readmePath, "utf8");
+    assert.ok(readmeText.includes("node:sqlite"), "README_FOR_FUTURE_ME.md must document node:sqlite dependency");
+    assert.ok(readmeText.includes("_audit_events.jsonl"), "README_FOR_FUTURE_ME.md must document _audit_events.jsonl");
+
+    // Seed two conversations
+    const c1 = await storage.upsertConversation({
+      platform: "claude",
+      external_id: "inc-c1",
+      title: "Mutable Conversation One",
+      source_type: "web",
+      messages: [{ role: "user", content: "Hello from conv one" }],
+    });
+    const c2 = await storage.upsertConversation({
+      platform: "claude",
+      external_id: "inc-c2",
+      title: "Stable Conversation Two",
+      source_type: "web",
+      messages: [{ role: "user", content: "Hello from conv two" }],
+    });
+
+    const conv1 = storage.getConversation(c1.conversation_id!)!;
+    const conv2 = storage.getConversation(c2.conversation_id!)!;
+
+    // Run 1: full mirror
+    const r1 = await runDirectoryMirrorBackup(storage, mirrorDir, { configPath: cfgPath });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.skipped_unchanged, 0);
+    assert.ok(r1.copied_files >= 6);
+
+    const mirrorC1Md = path.join(mirrorDir, ...conv1.folder_relpath.split("/"), "conversation.md");
+    const mirrorC2Md = path.join(mirrorDir, ...conv2.folder_relpath.split("/"), "conversation.md");
+    const mirrorC2Raw = path.join(mirrorDir, ...conv2.folder_relpath.split("/"), "raw.json");
+    const mtimeC1Before = fs.statSync(mirrorC1Md).mtimeMs;
+    const mtimeC2MdBefore = fs.statSync(mirrorC2Md).mtimeMs;
+    const mtimeC2RawBefore = fs.statSync(mirrorC2Raw).mtimeMs;
+
+    // Small pause so filesystem mtime would visibly change if files were erroneously rewritten
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Run 2: NOTHING changed -> must skip ALL unchanged Markdown, raw.json, README, _audit_events.jsonl, config.json!
+    const r2 = await runDirectoryMirrorBackup(storage, mirrorDir, { configPath: cfgPath });
+    assert.equal(r2.ok, true);
+    assert.ok(
+      r2.skipped_unchanged >= r2.files_count - 1,
+      `Expected nearly all files skipped on unchanged run (skipped=${r2.skipped_unchanged}, total=${r2.files_count}, copied=${r2.copied_files})`
+    );
+    assert.equal(fs.statSync(mirrorC1Md).mtimeMs, mtimeC1Before, "Unchanged conv1 conversation.md must NOT be rewritten");
+    assert.equal(fs.statSync(mirrorC2Md).mtimeMs, mtimeC2MdBefore, "Unchanged conv2 conversation.md must NOT be rewritten");
+    assert.equal(fs.statSync(mirrorC2Raw).mtimeMs, mtimeC2RawBefore, "Unchanged conv2 raw.json must NOT be rewritten");
+
+    // Now edit ONLY Conversation 1 -> Run 3 must copy conv1's updated files while STILL skipping conv2's!
+    await new Promise((r) => setTimeout(r, 30));
+    await storage.upsertConversation({
+      platform: "claude",
+      external_id: "inc-c1",
+      title: "Mutable Conversation One",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "Hello from conv one" },
+        { role: "assistant", content: "Added reply in conv one" },
+      ],
+    });
+
+    const r3 = await runDirectoryMirrorBackup(storage, mirrorDir, { configPath: cfgPath });
+    assert.equal(r3.ok, true);
+    assert.ok(r3.copied_files >= 3, "Modified conv1 markdown/raw.json + audit log must be copied");
+    assert.ok(r3.skipped_unchanged >= 4, "Untouched conv2 files + README + config.json must still be skipped");
+    assert.notEqual(fs.statSync(mirrorC1Md).mtimeMs, mtimeC1Before, "Modified conv1 conversation.md MUST be updated");
+    assert.equal(fs.statSync(mirrorC2Md).mtimeMs, mtimeC2MdBefore, "Untouched conv2 conversation.md MUST remain untouched");
+    assert.equal(fs.statSync(mirrorC2Raw).mtimeMs, mtimeC2RawBefore, "Untouched conv2 raw.json MUST remain untouched");
+
+    // Verify mirrored replica passes full SHA-256 bit-rot verification
+    const verify = await verifyBackupReplica(mirrorDir);
+    assert.equal(verify.ok, true, `Mirror replica verify failed: ${JSON.stringify(verify.mismatched)}`);
 
     storage.close();
   });

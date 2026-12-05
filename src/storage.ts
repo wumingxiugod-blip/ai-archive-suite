@@ -354,6 +354,24 @@ export interface AuditEvent {
   new_content?: string;
 }
 
+export interface PersistedAuditEvent {
+  schema_version?: number;
+  event_type: AuditEventType | string;
+  occurred_at: string;
+  recorded_at: string;
+  last_seen_at: string;
+  platform: string;
+  account_id: string;
+  external_id: string;
+  conversation_title: string;
+  role: string;
+  speaker: string;
+  seq: number;
+  content_preview: string;
+  previous_content: string;
+  new_content: string;
+}
+
 export interface StoredConversation {
   id: number;
   platform: string;
@@ -670,6 +688,7 @@ export class ArchiveStorage {
   archive_dir: string;
   assets_dir: string;
   imports_raw_dir: string;
+  audit_log_path: string;
   db_path: string;
   convert_images_to_webp: boolean;
   keep_original_images: boolean;
@@ -679,6 +698,7 @@ export class ArchiveStorage {
   lastIntegrityCheck: IntegrityCheckResult;
 
   private db: DatabaseSync;
+  private skip_audit_log_write: boolean;
 
   constructor(options?: {
     archive_dir?: string;
@@ -688,12 +708,15 @@ export class ArchiveStorage {
     webp_quality?: number;
     save_raw_json?: boolean;
     skip_readme_write?: boolean;
+    skip_audit_log_write?: boolean;
   }) {
     this.archive_dir = path.resolve(options?.archive_dir || path.resolve(process.cwd(), "AI_Archive"));
     this.assets_dir = path.join(this.archive_dir, "_assets");
     this.imports_raw_dir = path.join(this.archive_dir, "_imports_raw");
+    this.audit_log_path = path.join(this.archive_dir, "_audit_events.jsonl");
     this.db_path = path.resolve(options?.db_path || path.join(this.archive_dir, "archive.db"));
     this.schema_version = ARCHIVE_SCHEMA_VERSION;
+    this.skip_audit_log_write = Boolean(options?.skip_audit_log_write);
 
     fs.mkdirSync(this.archive_dir, { recursive: true });
     fs.mkdirSync(this.assets_dir, { recursive: true });
@@ -707,6 +730,10 @@ export class ArchiveStorage {
     this.db = new DatabaseSync(this.db_path);
     this.initDb();
     this.lastIntegrityCheck = this.checkIntegrity();
+
+    if (!this.skip_audit_log_write) {
+      this.backfillAuditLogIfNeeded();
+    }
 
     if (!options?.skip_readme_write) {
       ensureFutureMeReadme(this.archive_dir);
@@ -1102,7 +1129,48 @@ export class ArchiveStorage {
     }
   }
 
+  private backfillAuditLogIfNeeded(): void {
+    try {
+      if (fs.existsSync(this.audit_log_path)) return;
+      const rows = this.db
+        .prepare(
+          `SELECT e.event_type, e.occurred_at, e.recorded_at, e.last_seen_at,
+                  e.platform, e.account_id, COALESCE(c.external_id, '') AS external_id,
+                  e.conversation_title, e.role, e.speaker, e.seq,
+                  e.content_preview, e.previous_content, e.new_content
+           FROM audit_events e
+           LEFT JOIN conversations c ON c.id = e.conversation_id
+           ORDER BY e.id ASC`
+        )
+        .all() as Array<Record<string, unknown>>;
+      if (rows.length === 0) return;
+      const lines = rows.map((r) =>
+        JSON.stringify({
+          schema_version: ARCHIVE_SCHEMA_VERSION,
+          event_type: String(r.event_type || ""),
+          occurred_at: String(r.occurred_at || ""),
+          recorded_at: String(r.recorded_at || ""),
+          last_seen_at: String(r.last_seen_at || ""),
+          platform: String(r.platform || ""),
+          account_id: String(r.account_id || "default"),
+          external_id: String(r.external_id || ""),
+          conversation_title: String(r.conversation_title || ""),
+          role: String(r.role || ""),
+          speaker: String(r.speaker || ""),
+          seq: Number(r.seq ?? -1),
+          content_preview: String(r.content_preview || ""),
+          previous_content: String(r.previous_content || ""),
+          new_content: String(r.new_content || ""),
+        } satisfies PersistedAuditEvent)
+      );
+      fs.writeFileSync(this.audit_log_path, `${lines.join("\n")}\n`, "utf8");
+    } catch {
+      // Non-fatal if archive_dir is temporarily read-only
+    }
+  }
+
   private recordEvent(event: Omit<AuditEvent, "id" | "recorded_at">): void {
+    const recordedAt = utcNowIso();
     this.db
       .prepare(
         `INSERT INTO audit_events
@@ -1112,7 +1180,7 @@ export class ArchiveStorage {
       .run(
         event.event_type,
         event.occurred_at,
-        utcNowIso(),
+        recordedAt,
         event.last_seen_at || "",
         event.conversation_id,
         event.platform,
@@ -1125,6 +1193,38 @@ export class ArchiveStorage {
         event.previous_content || "",
         event.new_content || ""
       );
+
+    if (!this.skip_audit_log_write) {
+      try {
+        let externalId = "";
+        if (event.conversation_id > 0) {
+          const crow = this.db
+            .prepare("SELECT external_id FROM conversations WHERE id = ?")
+            .get(event.conversation_id) as Record<string, unknown> | undefined;
+          if (crow?.external_id) externalId = String(crow.external_id);
+        }
+        const persisted: PersistedAuditEvent = {
+          schema_version: ARCHIVE_SCHEMA_VERSION,
+          event_type: event.event_type,
+          occurred_at: event.occurred_at,
+          recorded_at: recordedAt,
+          last_seen_at: event.last_seen_at || "",
+          platform: event.platform,
+          account_id: event.account_id,
+          external_id: externalId,
+          conversation_title: event.conversation_title,
+          role: event.role || "",
+          speaker: event.speaker || "",
+          seq: event.seq ?? -1,
+          content_preview: event.content_preview || "",
+          previous_content: event.previous_content || "",
+          new_content: event.new_content || "",
+        };
+        fs.appendFileSync(this.audit_log_path, `${JSON.stringify(persisted)}\n`, "utf8");
+      } catch {
+        // Non-fatal if disk audit log cannot be appended
+      }
+    }
   }
 
   async storeAssetBytes(
@@ -2470,9 +2570,44 @@ export class ArchiveStorage {
     fs.writeFileSync(path.join(convDir, "conversation.md"), `${lines.join("\n").trimEnd()}\n`, "utf8");
 
     if (this.save_raw_json) {
+      let convEvents: PersistedAuditEvent[] = [];
+      try {
+        const crow = this.db
+          .prepare("SELECT id FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?")
+          .get(conv.platform, conv.account_id, conv.external_id) as Record<string, unknown> | undefined;
+        if (crow?.id) {
+          const erows = this.db
+            .prepare(
+              `SELECT event_type, occurred_at, recorded_at, last_seen_at, platform, account_id,
+                      conversation_title, role, speaker, seq, content_preview, previous_content, new_content
+               FROM audit_events
+               WHERE conversation_id = ?
+               ORDER BY id ASC`
+            )
+            .all(Number(crow.id)) as Array<Record<string, unknown>>;
+          convEvents = erows.map((r) => ({
+            event_type: String(r.event_type || ""),
+            occurred_at: String(r.occurred_at || ""),
+            recorded_at: String(r.recorded_at || ""),
+            last_seen_at: String(r.last_seen_at || ""),
+            platform: String(r.platform || conv.platform),
+            account_id: String(r.account_id || conv.account_id),
+            external_id: conv.external_id,
+            conversation_title: String(r.conversation_title || conv.title),
+            role: String(r.role || ""),
+            speaker: String(r.speaker || ""),
+            seq: Number(r.seq ?? -1),
+            content_preview: String(r.content_preview || ""),
+            previous_content: String(r.previous_content || ""),
+            new_content: String(r.new_content || ""),
+          }));
+        }
+      } catch {
+        convEvents = [];
+      }
       fs.writeFileSync(
         path.join(convDir, "raw.json"),
-        `${JSON.stringify({ schema_version: ARCHIVE_SCHEMA_VERSION, ...conv }, null, 2)}\n`,
+        `${JSON.stringify({ schema_version: ARCHIVE_SCHEMA_VERSION, ...conv, events: convEvents }, null, 2)}\n`,
         "utf8"
       );
     }
@@ -3334,11 +3469,70 @@ export class ArchiveStorage {
     }
   }
 
+  importRebuiltAuditEvents(events: PersistedAuditEvent[]): number {
+    if (!Array.isArray(events) || events.length === 0) return 0;
+    const findConv = this.db.prepare(
+      "SELECT id FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?"
+    );
+    const ins = this.db.prepare(
+      `INSERT INTO audit_events
+       (event_type, occurred_at, recorded_at, last_seen_at, conversation_id, platform, account_id, conversation_title, role, speaker, seq, content_preview, previous_content, new_content)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+    const idCache = new Map<string, number>();
+    let inserted = 0;
+
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      for (const evt of events) {
+        if (!evt || !evt.event_type) continue;
+        const platform = String(evt.platform || "");
+        const accountId = sanitizeAccountId(String(evt.account_id || "default"));
+        const externalId = String(evt.external_id || "");
+        let convId = 0;
+        if (platform && externalId) {
+          const cacheKey = `${platform}\0${accountId}\0${externalId}`;
+          if (idCache.has(cacheKey)) {
+            convId = idCache.get(cacheKey)!;
+          } else {
+            const row = findConv.get(platform, accountId, externalId) as Record<string, unknown> | undefined;
+            convId = row?.id ? Number(row.id) : 0;
+            idCache.set(cacheKey, convId);
+          }
+        }
+        ins.run(
+          String(evt.event_type),
+          String(evt.occurred_at || ""),
+          String(evt.recorded_at || evt.occurred_at || utcNowIso()),
+          String(evt.last_seen_at || ""),
+          convId,
+          platform,
+          accountId,
+          String(evt.conversation_title || ""),
+          String(evt.role || ""),
+          String(evt.speaker || ""),
+          typeof evt.seq === "number" && Number.isFinite(evt.seq) ? evt.seq : -1,
+          String(evt.content_preview || ""),
+          String(evt.previous_content || ""),
+          String(evt.new_content || "")
+        );
+        inserted += 1;
+      }
+      this.db.exec("COMMIT;");
+      return inserted;
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
   getRebuildComparisonSnapshot(): {
     active_conversations: number;
     deleted_conversations: number;
     active_messages: number;
     deleted_messages: number;
+    total_events: number;
+    events_hash: string;
     conversation_hashes: Record<string, string>;
   } {
     const convs = this.db
@@ -3381,11 +3575,44 @@ export class ArchiveStorage {
       );
     }
 
+    const eventRows = this.db
+      .prepare(
+        `SELECT e.event_type, e.occurred_at, e.recorded_at, e.last_seen_at,
+                e.platform, e.account_id, COALESCE(c.external_id, '') AS external_id,
+                e.conversation_title, e.role, e.speaker, e.seq,
+                e.content_preview, e.previous_content, e.new_content
+         FROM audit_events e
+         LEFT JOIN conversations c ON c.id = e.conversation_id
+         ORDER BY e.id ASC`
+      )
+      .all() as Array<Record<string, unknown>>;
+    const eventSignatures = eventRows.map((e) =>
+      JSON.stringify([
+        String(e.event_type || ""),
+        String(e.occurred_at || ""),
+        String(e.recorded_at || ""),
+        String(e.last_seen_at || ""),
+        String(e.platform || ""),
+        String(e.account_id || ""),
+        String(e.external_id || ""),
+        String(e.conversation_title || ""),
+        String(e.role || ""),
+        String(e.speaker || ""),
+        Number(e.seq ?? -1),
+        String(e.content_preview || ""),
+        String(e.previous_content || ""),
+        String(e.new_content || ""),
+      ])
+    );
+    const eventsHash = shortHash(JSON.stringify(eventSignatures), 24);
+
     return {
       active_conversations: activeConversations,
       deleted_conversations: deletedConversations,
       active_messages: activeMessages,
       deleted_messages: deletedMessages,
+      total_events: eventRows.length,
+      events_hash: eventsHash,
       conversation_hashes: conversationHashes,
     };
   }

@@ -546,6 +546,22 @@ export async function runDirectoryMirrorBackup(
       encryptedSensitiveCount = sensitivePayload.count;
     }
 
+    const manifestPath = path.join(resolvedDest, "backup_manifest.json");
+    const prevManifestMap = new Map<string, ManifestFileEntry>();
+    try {
+      const prevRaw = await fsp.readFile(manifestPath, "utf8");
+      const prevParsed = JSON.parse(prevRaw) as Partial<BackupManifest>;
+      if (Array.isArray(prevParsed.files)) {
+        for (const f of prevParsed.files) {
+          if (f && typeof f.path === "string" && typeof f.sha256 === "string") {
+            prevManifestMap.set(f.path, f);
+          }
+        }
+      }
+    } catch {
+      // No existing manifest or unreadable; fall back to direct destination hashing / full copy
+    }
+
     const manifestFiles: ManifestFileEntry[] = [];
     let copiedFiles = 0;
     let skippedUnchanged = 0;
@@ -555,10 +571,35 @@ export async function runDirectoryMirrorBackup(
       const destPath = path.join(resolvedDest, ...src.relPath.split("/"));
       await fsp.mkdir(path.dirname(destPath), { recursive: true });
 
+      const prevEntry = prevManifestMap.get(src.relPath);
+      let dstStat: fs.Stats | null = null;
+      try {
+        const st = await fsp.stat(destPath);
+        if (st.isFile()) dstStat = st;
+      } catch {
+        dstStat = null;
+      }
+
       if (src.buffer) {
         const info = hashBuffer(src.buffer);
-        await fsp.writeFile(destPath, src.buffer);
-        copiedFiles += 1;
+        let unchanged = false;
+        if (dstStat && dstStat.size === info.size_bytes) {
+          if (prevEntry && prevEntry.size_bytes === info.size_bytes && prevEntry.sha256 === info.sha256) {
+            unchanged = true;
+          } else {
+            const dstInfo = await hashFileStream(destPath);
+            if (dstInfo.sha256 === info.sha256) unchanged = true;
+          }
+        }
+
+        if (unchanged) {
+          skippedUnchanged += 1;
+        } else {
+          const tmpTarget = `${destPath}.tmp_${process.pid}`;
+          await fsp.writeFile(tmpTarget, src.buffer);
+          await fsp.rename(tmpTarget, destPath);
+          copiedFiles += 1;
+        }
         totalBytes += info.size_bytes;
         manifestFiles.push({ path: src.relPath, size_bytes: info.size_bytes, sha256: info.sha256 });
         continue;
@@ -566,14 +607,31 @@ export async function runDirectoryMirrorBackup(
 
       const srcStat = await fsp.stat(src.absPath!);
       let needsCopy = true;
-      if (src.immutableHint) {
-        try {
-          const dstStat = await fsp.stat(destPath);
-          if (dstStat.isFile() && dstStat.size === srcStat.size) {
-            needsCopy = false;
+      let reusedInfo: { sha256: string; size_bytes: number } | null = null;
+
+      if (dstStat && dstStat.size === srcStat.size) {
+        if (src.immutableHint) {
+          // Content-addressed immutable file (_assets/, _imports_raw/): exact size match is already identical.
+          needsCopy = false;
+          if (prevEntry && prevEntry.size_bytes === srcStat.size) {
+            reusedInfo = { sha256: prevEntry.sha256, size_bytes: srcStat.size };
+          } else {
+            reusedInfo = await hashFileStream(destPath);
           }
-        } catch {
-          needsCopy = true;
+        } else {
+          // Mutable file (conversation.md, raw.json, _audit_events.jsonl, archive.db, README):
+          // compare source SHA-256 against previous manifest (or existing dest file if no manifest).
+          const srcInfo = await hashFileStream(src.absPath!);
+          if (prevEntry && prevEntry.size_bytes === srcInfo.size_bytes && prevEntry.sha256 === srcInfo.sha256) {
+            needsCopy = false;
+            reusedInfo = srcInfo;
+          } else if (!prevEntry) {
+            const dstInfo = await hashFileStream(destPath);
+            if (dstInfo.sha256 === srcInfo.sha256) {
+              needsCopy = false;
+              reusedInfo = srcInfo;
+            }
+          }
         }
       }
 
@@ -612,7 +670,7 @@ export async function runDirectoryMirrorBackup(
           sha256: sha.digest("hex"),
         });
       } else {
-        const info = await hashFileStream(destPath);
+        const info = reusedInfo || (await hashFileStream(destPath));
         skippedUnchanged += 1;
         totalBytes += info.size_bytes;
         manifestFiles.push({
@@ -645,7 +703,6 @@ export async function runDirectoryMirrorBackup(
       files: manifestFiles,
     };
 
-    const manifestPath = path.join(resolvedDest, "backup_manifest.json");
     await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
 
     return {

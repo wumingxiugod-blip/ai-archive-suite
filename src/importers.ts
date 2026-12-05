@@ -3,8 +3,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pipeline } from "node:stream/promises";
-import AdmZip from "adm-zip";
-import type { IZipEntry } from "adm-zip";
+import { StreamingZipReader } from "./zip_stream.ts";
+import type { ZipStreamEntry } from "./zip_stream.ts";
 import { hashFileStream } from "./backup.ts";
 import {
   ArchiveStorage,
@@ -334,10 +334,10 @@ function detectAiFormat(data: unknown): string {
   return "unknown";
 }
 
-function readZipMedia(
+async function readZipMedia(
   uri: string,
-  entryMap?: Map<string, IZipEntry>
-): AttachmentInput | null {
+  entryMap?: Map<string, ZipStreamEntry>
+): Promise<AttachmentInput | null> {
   if (!entryMap) return null;
   let target = entryMap.get(uri);
   if (!target) {
@@ -349,7 +349,7 @@ function readZipMedia(
     }
   }
   if (!target) return null;
-  const raw = target.getData();
+  const raw = await target.readBuffer(100 * 1024 * 1024);
   const fname = path.posix.basename(target.entryName);
   const guessed = guessMimeFromFilename(fname);
   const sniffed = guessed === "application/octet-stream" ? sniffMimeFromBytes(raw) : null;
@@ -361,11 +361,11 @@ function readZipMedia(
   };
 }
 
-function extractDeepSeekFragments(
+async function extractDeepSeekFragments(
   fragments: unknown[],
   fallbackContent: unknown,
-  entryMap?: Map<string, IZipEntry>
-): { text: string; roleOverride: string | null; attachments: AttachmentInput[] } {
+  entryMap?: Map<string, ZipStreamEntry>
+): Promise<{ text: string; roleOverride: string | null; attachments: AttachmentInput[] }> {
   let roleOverride: string | null = null;
   const parts: string[] = [];
   const attachments: AttachmentInput[] = [];
@@ -392,7 +392,7 @@ function extractDeepSeekFragments(
         const expPath = String(fi.export_path || "").trim();
         let stored = false;
         if (expPath && entryMap) {
-          const loaded = readZipMedia(expPath, entryMap);
+          const loaded = await readZipMedia(expPath, entryMap);
           if (loaded) {
             if (fname) {
               loaded.filename = fname;
@@ -425,7 +425,7 @@ async function importMetaJson(
   accountId: string,
   selfNames: Set<string>,
   summary: ImportSummary,
-  entryMap?: Map<string, IZipEntry>,
+  entryMap?: Map<string, ZipStreamEntry>,
   platformOverride = "auto"
 ): Promise<string | null> {
   if (!Array.isArray(rawData.messages)) return null;
@@ -484,7 +484,7 @@ async function importMetaJson(
         if (!media || typeof media !== "object") continue;
         const uri = String((media as Record<string, unknown>).uri || "").replace(/^\/+/, "");
         if (!uri) continue;
-        const loaded = readZipMedia(uri, entryMap);
+        const loaded = await readZipMedia(uri, entryMap);
         if (loaded) {
           attachments.push(loaded);
         } else {
@@ -526,7 +526,7 @@ async function importMetaJson(
 
 async function importDiscordPackageZip(
   storage: ArchiveStorage,
-  entries: IZipEntry[],
+  entries: ZipStreamEntry[],
   accountId: string,
   summary: ImportSummary
 ): Promise<void> {
@@ -534,7 +534,7 @@ async function importDiscordPackageZip(
   const idxEntry = entries.find((e) => e.entryName.toLowerCase().endsWith("messages/index.json"));
   if (idxEntry) {
     try {
-      indexMap = JSON.parse(idxEntry.getData().toString("utf8"));
+      indexMap = JSON.parse(await idxEntry.readText());
     } catch {
       indexMap = {};
     }
@@ -550,11 +550,11 @@ async function importDiscordPackageZip(
 
     let rows: Array<Record<string, unknown>> = [];
     if (low.endsWith(".csv")) {
-      const text = entry.getData().toString("utf8").replace(/^\uFEFF/, "");
+      const text = (await entry.readText()).replace(/^\uFEFF/, "");
       rows = parseCsvRows(text);
     } else {
       try {
-        const parsed = JSON.parse(entry.getData().toString("utf8"));
+        const parsed = JSON.parse(await entry.readText());
         if (Array.isArray(parsed)) {
           rows = parsed.filter((r): r is Record<string, unknown> =>
             Boolean(r && typeof r === "object")
@@ -791,15 +791,15 @@ function extractCitationsFromObjects(rawList: unknown): CitationItem[] {
   return sanitizeCitations(collected);
 }
 
-function extractChatGptNodeMessage(
+async function extractChatGptNodeMessage(
   nodeId: string,
   node: Record<string, unknown>,
-  zipFilesByBase?: Map<string, IZipEntry>
-): {
+  zipFilesByBase?: Map<string, ZipStreamEntry>
+): Promise<{
   kind: "message" | "system" | "custom_instructions" | "skip";
   message?: MessageInput;
   text?: string;
-} {
+}> {
   const msg = node.message as Record<string, unknown> | undefined;
   if (!msg || typeof msg !== "object") return { kind: "skip" };
   const author = (msg.author as Record<string, unknown>) || {};
@@ -832,7 +832,7 @@ function extractChatGptNodeMessage(
           for (const [fname, zentry] of zipFilesByBase.entries()) {
             if (fname.includes(fileId)) {
               attachments.push({
-                raw_bytes: zentry.getData(),
+                raw_bytes: await zentry.readBuffer(100 * 1024 * 1024),
                 mime: guessMimeFromFilename(fname),
                 filename: fname,
               });
@@ -892,7 +892,7 @@ async function importChatGpt(
   items: unknown[],
   accountId: string,
   summary: ImportSummary,
-  zipFilesByBase?: Map<string, IZipEntry>
+  zipFilesByBase?: Map<string, ZipStreamEntry>
 ): Promise<void> {
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
@@ -937,7 +937,7 @@ async function importChatGpt(
     for (const nid of orderedIds) {
       const node = nodesById.get(nid);
       if (!node) continue;
-      const extracted = extractChatGptNodeMessage(nid, node, zipFilesByBase);
+      const extracted = await extractChatGptNodeMessage(nid, node, zipFilesByBase);
       if (extracted.kind === "system" && extracted.text) {
         systemPromptParts.push(extracted.text);
       } else if (extracted.kind === "custom_instructions" && extracted.text) {
@@ -996,7 +996,7 @@ async function importChatGpt(
         for (const bid of branchIds) {
           const bNode = nodesById.get(bid);
           if (!bNode) continue;
-          const ex = extractChatGptNodeMessage(bid, bNode);
+          const ex = await extractChatGptNodeMessage(bid, bNode);
           if (ex.kind === "message" && ex.message && ex.message.content) {
             branchMsgs.push({
               node_id: bid,
@@ -1160,14 +1160,14 @@ async function importDeepSeek(
     const messages: MessageInput[] = [];
     const visited = new Set<string>();
 
-    const walk = (nid: string) => {
+    const walk = async (nid: string): Promise<void> => {
       if (!nid || visited.has(nid) || !mapping[nid]) return;
       visited.add(nid);
       const node = mapping[nid];
       const msg = node.message as Record<string, unknown> | undefined;
       if (msg && typeof msg === "object") {
         const frags = Array.isArray(msg.fragments) ? msg.fragments : [];
-        const { text, roleOverride } = extractDeepSeekFragments(frags, msg.content);
+        const { text, roleOverride } = await extractDeepSeekFragments(frags, msg.content);
         const searchCitations: CitationItem[] = [];
         for (const f of frags) {
           if (f && typeof f === "object" && Array.isArray((f as Record<string, unknown>).results)) {
@@ -1186,14 +1186,14 @@ async function importDeepSeek(
         }
       }
       for (const child of (node.children as string[]) || []) {
-        walk(child);
+        await walk(child);
       }
     };
 
     if ("root" in mapping) {
-      walk("root");
+      await walk("root");
     } else {
-      for (const k of Object.keys(mapping)) walk(k);
+      for (const k of Object.keys(mapping)) await walk(k);
     }
 
     if (messages.length === 0) {
@@ -1222,7 +1222,7 @@ async function importDeepSeekV3(
   conv: Record<string, unknown>,
   accountId: string,
   summary: ImportSummary,
-  entryMap?: Map<string, IZipEntry>
+  entryMap?: Map<string, ZipStreamEntry>
 ): Promise<void> {
   const cid = String(conv.id || "");
   const title = String(conv.title || "DeepSeek Conversation");
@@ -1246,7 +1246,7 @@ async function importDeepSeekV3(
   for (const m of ordered) {
     const rawRole = String(m.role || "ASSISTANT").toUpperCase();
     const frags = Array.isArray(m.fragments) ? m.fragments : [];
-    const { text, roleOverride, attachments } = extractDeepSeekFragments(frags, m.content, entryMap);
+    const { text, roleOverride, attachments } = await extractDeepSeekFragments(frags, m.content, entryMap);
     const searchCitations: CitationItem[] = [];
     for (const f of frags) {
       if (f && typeof f === "object" && Array.isArray((f as Record<string, unknown>).results)) {
@@ -1293,9 +1293,9 @@ async function importGrok(
   data: Record<string, unknown>,
   accountId: string,
   summary: ImportSummary,
-  entryMap?: Map<string, IZipEntry>
+  entryMap?: Map<string, ZipStreamEntry>
 ): Promise<void> {
-  const assetMap = new Map<string, IZipEntry>();
+  const assetMap = new Map<string, ZipStreamEntry>();
   if (entryMap) {
     for (const [zp, entry] of entryMap.entries()) {
       if (zp.includes("prod-mc-asset-server")) {
@@ -1362,7 +1362,7 @@ async function importGrok(
       for (const attId of fileAtts) {
         const zentry = assetMap.get(String(attId));
         if (zentry) {
-          const raw = zentry.getData();
+          const raw = await zentry.readBuffer(100 * 1024 * 1024);
           const sniffed = sniffMimeFromBytes(raw);
           attachments.push({
             raw_bytes: raw,
@@ -1791,8 +1791,8 @@ async function dispatchAiJson(
   platformHint: string,
   accountId: string,
   summary: ImportSummary,
-  zipFilesByBase?: Map<string, IZipEntry>,
-  entryMap?: Map<string, IZipEntry>
+  zipFilesByBase?: Map<string, ZipStreamEntry>,
+  entryMap?: Map<string, ZipStreamEntry>
 ): Promise<string | null> {
   const autoDetected = detectAiFormat(data);
   const detected =
@@ -1943,107 +1943,108 @@ export async function importArchiveFile(
   const zipDetected = nameLower.endsWith(".zip") || (await isZipFile(filePath));
 
   if (zipDetected) {
-    // Open ZIP directly from disk path (reads central directory without double-buffering upload)
-    const zip = new AdmZip(filePath);
-    const entries = zip.getEntries().filter((e) => !e.isDirectory);
-    const entryMap = new Map<string, IZipEntry>();
-    const zipFilesByBase = new Map<string, IZipEntry>();
-    for (const e of entries) {
-      entryMap.set(e.entryName, e);
-      zipFilesByBase.set(path.posix.basename(e.entryName), e);
-    }
+    // True fd-based streaming ZIP/ZIP64 reader: only parses the central directory on open
+    // and streams individual entries on demand, supporting >2 GiB archives with low RSS.
+    const zip = await StreamingZipReader.open(filePath);
+    try {
+      const entries = zip.entries;
+      const entryMap = zip.entryMap;
+      const zipFilesByBase = zip.byBaseName;
 
-    const isDiscordPkg =
-      platformHint === "discord" ||
-      entries.some(
-        (e) =>
-          e.entryName.toLowerCase().endsWith("messages/index.json") ||
-          e.entryName.toLowerCase().includes("/messages.csv")
-      );
-    if (isDiscordPkg) {
-      const before = summary.created + summary.updated + summary.unchanged;
-      await importDiscordPackageZip(storage, entries, acct, summary);
-      if (summary.created + summary.updated + summary.unchanged > before) {
-        detectedSet.add("discord");
-      }
-    }
-
-    for (const entry of entries) {
-      const base = path.posix.basename(entry.entryName);
-      const low = entry.entryName.toLowerCase();
-      if (!low.endsWith(".json") || base.startsWith(".")) continue;
-      if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
-
-      let data: unknown;
-      try {
-        data = JSON.parse(entry.getData().toString("utf8"));
-      } catch {
-        continue;
-      }
-
-      if (isMetaJson(data)) {
-        const plat = await importMetaJson(
-          storage,
-          data,
-          entry.entryName,
-          acct,
-          selfNames,
-          summary,
-          entryMap
+      const isDiscordPkg =
+        platformHint === "discord" ||
+        entries.some(
+          (e) =>
+            e.entryName.toLowerCase().endsWith("messages/index.json") ||
+            e.entryName.toLowerCase().includes("/messages.csv")
         );
-        if (plat) detectedSet.add(plat);
-      } else if (isDiscordExporterJson(data)) {
-        await importDiscordExporterJson(storage, data, acct, selfNames, summary);
-        detectedSet.add("discord");
-      } else if (isChromeHistoryJson(data)) {
-        await importChromeHistoryJson(storage, data, acct, summary);
-        detectedSet.add("chrome");
-      } else {
-        const det = detectAiFormat(data);
-        if (
-          det !== "unknown" ||
-          ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
-            platformHint
-          )
-        ) {
-          const used = await dispatchAiJson(
+      if (isDiscordPkg) {
+        const before = summary.created + summary.updated + summary.unchanged;
+        await importDiscordPackageZip(storage, entries, acct, summary);
+        if (summary.created + summary.updated + summary.unchanged > before) {
+          detectedSet.add("discord");
+        }
+      }
+
+      for (const entry of entries) {
+        const base = path.posix.basename(entry.entryName);
+        const low = entry.entryName.toLowerCase();
+        if (!low.endsWith(".json") || base.startsWith(".")) continue;
+        if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
+
+        let data: unknown;
+        try {
+          data = JSON.parse(await entry.readText());
+        } catch {
+          continue;
+        }
+
+        if (isMetaJson(data)) {
+          const plat = await importMetaJson(
             storage,
             data,
-            platformHint,
+            entry.entryName,
             acct,
+            selfNames,
             summary,
-            zipFilesByBase,
             entryMap
           );
-          if (used) detectedSet.add(used);
-        }
-      }
-    }
-
-    for (const entry of entries) {
-      const base = path.posix.basename(entry.entryName);
-      const low = entry.entryName.toLowerCase();
-      if (base.startsWith(".")) continue;
-
-      if (low.endsWith(".txt")) {
-        const text = entry.getData().toString("utf8");
-        if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
-          await importLineText(storage, text, base, acct, selfNames, summary);
-          detectedSet.add("line");
-        }
-      } else if (low.endsWith(".html") || low.endsWith(".htm")) {
-        const htmlText = entry.getData().toString("utf8");
-        if (htmlText.includes("outer-cell")) {
-          const plat = await importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
           if (plat) detectedSet.add(plat);
+        } else if (isDiscordExporterJson(data)) {
+          await importDiscordExporterJson(storage, data, acct, selfNames, summary);
+          detectedSet.add("discord");
+        } else if (isChromeHistoryJson(data)) {
+          await importChromeHistoryJson(storage, data, acct, summary);
+          detectedSet.add("chrome");
+        } else {
+          const det = detectAiFormat(data);
+          if (
+            det !== "unknown" ||
+            ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
+              platformHint
+            )
+          ) {
+            const used = await dispatchAiJson(
+              storage,
+              data,
+              platformHint,
+              acct,
+              summary,
+              zipFilesByBase,
+              entryMap
+            );
+            if (used) detectedSet.add(used);
+          }
         }
       }
-    }
 
-    if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
-      throw new Error(
-        "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、Meta IG/FB/Messenger、Discord、LINE、Chrome）。"
-      );
+      for (const entry of entries) {
+        const base = path.posix.basename(entry.entryName);
+        const low = entry.entryName.toLowerCase();
+        if (base.startsWith(".")) continue;
+
+        if (low.endsWith(".txt")) {
+          const text = await entry.readText();
+          if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
+            await importLineText(storage, text, base, acct, selfNames, summary);
+            detectedSet.add("line");
+          }
+        } else if (low.endsWith(".html") || low.endsWith(".htm")) {
+          const htmlText = await entry.readText();
+          if (htmlText.includes("outer-cell")) {
+            const plat = await importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
+            if (plat) detectedSet.add(plat);
+          }
+        }
+      }
+
+      if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
+        throw new Error(
+          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、Meta IG/FB/Messenger、Discord、LINE、Chrome）。"
+        );
+      }
+    } finally {
+      zip.close();
     }
   } else if (nameLower.endsWith(".html") || nameLower.endsWith(".htm")) {
     const htmlText = await fsp.readFile(filePath, "utf8");

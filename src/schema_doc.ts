@@ -84,7 +84,8 @@ export function generateFutureMeReadme(options?: {
 \`\`\`text
 AI_Archive/
 ├── README_FOR_FUTURE_ME.md          # 本說明文件（純文字 Markdown，UTF-8）
-├── archive.db                       # SQLite 索引與全文檢索資料庫（可刪除後用資料夾完整重建）
+├── archive.db                       # SQLite 3 索引與全文檢索資料庫（可刪除後用資料夾完整重建）
+├── _audit_events.jsonl              # 附加式事件日誌（JSON Lines，完整記錄新增／修改／刪除時間，供重建還原）
 ├── _assets/                         # 圖片與附件（以原檔 SHA-256 雜湊去重儲存）
 │   ├── <sha256前兩碼>/<sha256>.<ext>  # 原始檔案逐位元保存（keep_original_images=true）
 │   └── thumbs/<sha256>.webp         # 選配衍生縮圖（不取代原檔）
@@ -94,7 +95,7 @@ AI_Archive/
     └── [<account_id>/]              # 多帳號時以子資料夾區分；單帳號直接放於平台層
         └── <YYYY-MM-DD>_<標題>_<短雜湊>/
             ├── conversation.md      # 人類直接可讀的 Markdown 對話全文（含 YAML 檔頭）
-            └── raw.json             # 結構化完整紀錄（含訊息時間、編輯歷程、刪除紀錄、分支與引用）
+            └── raw.json             # 結構化完整紀錄（含訊息時間、編輯歷程、刪除紀錄、分支、引用與事件）
 \`\`\`
 
 ---
@@ -127,13 +128,19 @@ AI_Archive/
   - \`deleted_messages[]\`：在原平台被刪除的訊息與 \`deleted_at\`。
   - \`branches[]\`：非主線分支對話。
   - \`model_params\`：當時的模型參數（如 \`temperature\`、\`top_p\` 等）。
+  - \`events[]\`：該對話專屬的稽核事件紀錄（建立、新增、編輯、刪除、還原時間），作為單資料夾自包含備援。
 
-### 2.3 \`backup_manifest.json\`（備份完整性清單）
+### 2.3 \`_audit_events.jsonl\`（全域稽核事件日誌）
+- 編碼：**UTF-8 JSON Lines**（每行一筆獨立 JSON 物件，僅附加不覆寫）。
+- 完整記錄每一筆 \`conversation_created\`、\`message_added\`、\`message_edited\`、\`message_deleted\`、\`conversation_deleted\`、\`conversation_restored\` 事件及其 \`occurred_at\`、\`recorded_at\`、\`external_id\`、\`previous_content\` 與 \`new_content\`。
+- 刪除 \`archive.db\` 執行重建時，會自動從 \`_audit_events.jsonl\`（並以各 \`raw.json\` 內的 \`events[]\` 補齊）完整還原 \`audit_events\` 資料表，不會遺失「何時新增、何時修改、何時刪除」的歷史紀錄。
+
+### 2.4 \`backup_manifest.json\`（備份完整性清單）
 - 位於每次異地備份與 ZIP 備份根目錄。
 - 內含 \`schema_version\`、\`created_at\`、\`integrity\`（資料庫完整性檢查結果）與 \`files[]\`（每個備份檔案的相對路徑 \`path\`、位元組大小 \`size_bytes\` 與 \`sha256\`）。
 - 備份內的 \`config.json\` **已移除 \`api_token\`**，以防備份檔外流造成本機 API 授權外洩；還原啟動時程式會自動重新產生新的隨機 token。
 
-### 2.4 \`archive.db\`（SQLite 3 索引資料庫）
+### 2.5 \`archive.db\`（SQLite 3 索引資料庫）
 - 標準 SQLite 3 格式（WAL 模式），主要資料表：
   - \`conversations\`、\`messages\`、\`assets\`、\`audit_events\`
   - \`conversations_fts\`（unicode61）、\`conversations_fts_trigram\`（中文 3 字以上全文檢索）
@@ -149,21 +156,26 @@ AI_Archive/
 ## 3. 不靠這個程式如何讀取、驗證與還原
 
 1. **直接閱讀對話**：打開任何 \`<platform>/<對話資料夾>/conversation.md\`（可用任何文字編輯器、Markdown 閱讀器、VS Code 或 Obsidian 開啟）。
-2. **全文搜尋**：在終端機直接執行 \`rg "關鍵字" AI_Archive\`（ripgrep）或 \`grep -rn "關鍵字" AI_Archive\`，即可搜尋全部對話。
-3. **驗證備份檔案未損毀（位元腐化檢查）**：
+2. **直接閱讀事件時間軸**：用任何文字編輯器或 \`jq\` 開啟 \`_audit_events.jsonl\`，即可查詢所有新增、編輯、刪除事件紀錄。
+3. **全文搜尋**：在終端機直接執行 \`rg "關鍵字" AI_Archive\`（ripgrep）或 \`grep -rn "關鍵字" AI_Archive\`，即可搜尋全部對話。
+4. **直接查詢 \`archive.db\`（不依賴 Node.js / \`node:sqlite\`）**：\`archive.db\` 是標準 SQLite 3 檔案，可直接用系統 \`sqlite3 archive.db\`、Python 內建 \`sqlite3\` 模組或 DB Browser for SQLite 讀取。
+5. **驗證備份檔案未損毀（位元腐化檢查）**：
    - 使用 \`backup_manifest.json\` 中的 \`sha256\` 與系統內建工具比對：
      - Windows PowerShell：\`Get-FileHash <檔案路徑> -Algorithm SHA256\`
      - macOS / Linux：\`sha256sum <檔案路徑>\`
-4. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
+6. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
    - 演算法為標準 **AES-256-GCM**，金鑰派生使用 **scrypt**（參數 \`N=16384, r=8, p=1, keylen=32\`，salt 與 iv 與 authTag 皆以 base64 明文記載於封包 JSON 檔頭）。任何支援 AES-256-GCM 與 scrypt 的語言（Node.js、Python \`cryptography\`、OpenSSL）皆可獨立解密。
-5. **用現有程式從資料夾重建 \`archive.db\`**：
-   - 即使刪除 \`archive.db\`，只要執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）與 \`_assets/\` 完整重建資料庫與全文檢索索引。
+7. **用現有程式從資料夾重建 \`archive.db\`**：
+   - 即使刪除 \`archive.db\`，只要執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\` 與 \`_assets/\` 完整重建資料庫、事件日誌與全文檢索索引。
 
 ---
 
-## 4. 建置時相依套件版本紀錄
+## 4. 建置時執行環境與相依套件版本紀錄
 
-${depsList || "- （無額外相依套件）"}
+> **長期失效風險提示**：本程式執行時依賴 Node.js 22 內建的 \`node:sqlite\` 模組（\`DatabaseSync\`，需 Node.js \`>=22.13.0\`）。未來 Node.js 版本若變更或移除 \`node:sqlite\` API，可能導致程式無法直接啟動；但這**完全不影響封存資料本身**——\`conversation.md\`、\`raw.json\`、\`_audit_events.jsonl\`、\`_assets/\`、\`_imports_raw/\` 與標準 SQLite 3 格式的 \`archive.db\` 均可獨立於本程式長期讀取。
+
+- 執行時期內建模組：\`node:sqlite\`（Node.js \`${process.version}\`，最低需求 \`>=22.13.0\`）
+${depsList || "- （無額外 npm 相依套件）"}
 
 ---
 
