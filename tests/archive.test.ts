@@ -2874,6 +2874,16 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     const geminiHtml = `<!doctype html><html><head><style>body{font-family:sans-serif;}</style></head><body>
       <div class="outer-cell mdl-cell mdl-cell--12-col">
+        <div class="content-cell mdl-cell--6-col">
+          已輸入提示詞 你好世界<br>2026年12月3日 晚上20:12:00 CST
+          <p>你好！這是繁中回覆</p>
+        </div>
+        <div class="content-cell mdl-cell--6-col mdl-typography--text-right"></div>
+        <div class="content-cell mdl-cell--12-col mdl-typography--caption">
+          <b>Details:</b><br><a href="https://gemini.google.com/app/conv_alpha_1">Open</a>
+        </div>
+      </div>
+      <div class="outer-cell mdl-cell mdl-cell--12-col">
         <div class="content-cell mdl-cell mdl-cell--6-col">
           Cleared previous feedback<br>2026年12月3日 晚上20:15:00 CST
         </div>
@@ -2922,7 +2932,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(convs[0].external_id, "gemini_app_conv_alpha_1");
 
     const detail = storage.getConversation(convs[0].id)!;
-    assert.equal(detail.messages.length, 4, "2 turns => 4 chronological messages (user, assistant, user, assistant)");
+    assert.equal(detail.messages.length, 6, "3 turns (2 EN + 1 zh-TW 已輸入提示詞) => 6 chronological messages");
     assert.equal(detail.messages[0].role, "user");
     assert.ok(detail.messages[0].content_md.includes("First question"));
     assert.equal(detail.messages[0].created_at, "2026-12-03T20:05:00+08:00");
@@ -2957,6 +2967,11 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(detail.messages[3].role, "assistant");
     assert.ok(detail.messages[3].content_md.includes('```js\nconsole.log("ok")\n```'));
 
+    assert.equal(detail.messages[4].role, "user");
+    assert.equal(detail.messages[4].content_md.trim(), "你好世界", "zh-TW 已輸入提示詞 must match without JS \\b failure and strip prefix");
+    assert.equal(detail.messages[5].role, "assistant");
+    assert.ok(detail.messages[5].content_md.includes("這是繁中回覆"));
+
     storage.close();
   });
 
@@ -2975,7 +2990,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     const aiModeHtml = `<!doctype html><html><body>
       <div class="outer-cell">
         <div class="content-cell mdl-cell--6-col">
-          Used AI Mode<br>2026年12月3日 下午5:20:00 CST
+          Used\u00a0AI Mode<br>2026年12月3日 下午5:20:00 CST
         </div>
         <div class="content-cell mdl-cell--6-col mdl-typography--text-right"></div>
       </div>
@@ -3052,9 +3067,23 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     const zip = new AdmZip();
     zip.addFile(
       "Takeout/NotebookLM/Physics Notes/ metadata.json",
-      Buffer.from(JSON.stringify({ title: "Physics Study Notebook", emoji: "⚛️" }), "utf8")
+      Buffer.from(
+        JSON.stringify({
+          title: "Physics Study Notebook",
+          emoji: "⚛️",
+          metadata: {
+            createTime: "2025-12-21T12:17:48.933014Z",
+            lastViewed: "2025-12-22T11:57:52.141525Z",
+          },
+        }),
+        "utf8"
+      )
     );
     zip.addFile("Takeout/NotebookLM/Physics Notes/Chat History/Chat Session - s1.html", Buffer.from(chatHtml, "utf8"));
+    zip.addFile(
+      "Takeout/NotebookLM/Chat History/Chat Session - root1.html",
+      Buffer.from(`<p><strong>MODEL:</strong> Root answer.</p><p><strong>USER:</strong> Root question.</p>`, "utf8")
+    );
     zip.addFile(
       "Takeout/NotebookLM/Physics Notes/Artifacts/Summary.md",
       Buffer.from("# Study Guide\nKey points about quantum mechanics.", "utf8")
@@ -3069,22 +3098,33 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     );
     zip.addFile(
       "Takeout/NotebookLM/Physics Notes/Sources/Chapter1 metadata.json",
-      Buffer.from(JSON.stringify({ title: "Chapter 1 Reference", url: "https://example.edu/ch1" }), "utf8")
+      Buffer.from(
+        JSON.stringify({
+          title: "Chapter 1 Reference",
+          url: "https://example.edu/ch1",
+          metadata: {
+            sourceAddedTimestamp: "2026-03-19T09:04:37.373821Z",
+          },
+        }),
+        "utf8"
+      )
     );
 
     const zipPath = path.join(rootDir, "takeout-nlm.zip");
     zip.writeZip(zipPath);
 
     const report = await importArchiveFile(storage, zipPath, "takeout-nlm.zip", "auto", "default", "", { vaultRaw: false });
-    assert.equal(report.created, 3);
+    assert.equal(report.created, 4);
 
     const convs = storage.listConversations({ platform: "notebooklm", limit: 10 }).items;
-    assert.equal(convs.length, 3, "Should import 1 chat session + 1 markdown artifact + 1 source (skipping Angular app-root quiz)");
+    assert.equal(convs.length, 4, "Should import 1 notebook chat + 1 root chat + 1 markdown artifact + 1 source (skipping Angular app-root quiz)");
 
-    const chatConv = convs.find((c) => c.external_id.includes("chat"))!;
+    const chatConv = convs.find((c) => c.external_id === "notebooklm_chat_s1")!;
     assert.ok(chatConv, "Chat session conversation must exist");
+    assert.ok(chatConv.created_at.includes("2025-12-21"), `Expected nested metadata.createTime on chatConv, got ${chatConv.created_at}`);
     const chatDetail = storage.getConversation(chatConv.id)!;
     assert.equal(chatDetail.messages.length, 4);
+    assert.ok(chatDetail.messages[0].created_at.includes("2025-12-22"), `Expected nested metadata.lastViewed on chat message, got ${chatDetail.messages[0].created_at}`);
     assert.equal(chatDetail.messages[0].role, "user");
     assert.ok(chatDetail.messages[0].content_md.includes("First user question"));
     assert.equal(chatDetail.messages[1].role, "assistant");
@@ -3092,6 +3132,14 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(chatDetail.messages[2].role, "user");
     assert.ok(chatDetail.messages[2].content_md.includes("Second user question"));
     assert.equal(chatDetail.messages[3].role, "assistant");
+
+    // Root-level NotebookLM/Chat History/Chat Session - root1.html must NOT be skipped
+    const rootChatConv = convs.find((c) => c.external_id === "notebooklm_chat_root1")!;
+    assert.ok(rootChatConv, "Root-level NotebookLM Chat History without notebook subfolder must be imported");
+    const rootChatDetail = storage.getConversation(rootChatConv.id)!;
+    assert.equal(rootChatDetail.messages.length, 2);
+    assert.equal(rootChatDetail.messages[0].role, "user");
+    assert.ok(rootChatDetail.messages[0].content_md.includes("Root question."));
 
     const artifactConv = convs.find((c) => c.external_id.includes("artifact"))!;
     assert.ok(artifactConv, "Markdown artifact must be imported");
@@ -3101,8 +3149,10 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     const sourceConv = convs.find((c) => c.external_id.includes("source"))!;
     assert.ok(sourceConv, "Source HTML must be imported");
+    assert.ok(sourceConv.created_at.includes("2026-03-19"), `Expected nested metadata.sourceAddedTimestamp on sourceConv, got ${sourceConv.created_at}`);
     const sourceDetail = storage.getConversation(sourceConv.id)!;
     assert.equal(sourceDetail.messages[0].role, "other", "NotebookLM Sources MUST have role='other'");
+    assert.ok(sourceDetail.messages[0].created_at.includes("2026-03-19"));
 
     // Critical corpus isolation check: self_only contains USER turns, NEVER Sources!
     const selfCorpus = storage.exportCorpusJsonl({ mode: "self_only" });
@@ -3154,6 +3204,21 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       </div>
     </body></html>`;
 
+    const ytSearchHistoryHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Watched <a href="https://www.youtube.com/watch?v=ads99999">Sponsored Ad Video</a> (From Google Ads)<br>
+          2026年12月3日 晚上20:12:00 CST
+        </div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Searched for <a href="https://www.youtube.com/results?search_query=rust">rust tutorial</a><br>
+          2026年12月3日 晚上20:13:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
     const chromeJson = {
       "Browser History": [
         {
@@ -3163,8 +3228,8 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
           page_transition_qualifier: "LINK",
         },
         {
-          title: "Example Docs Duplicate",
-          url: "https://example.com/docs",
+          title: "Example Docs Redirect Hop",
+          url: "https://redirect.example.com/hop",
           time_usec: Date.UTC(2026, 11, 3, 12, 0, 0) * 1000,
           page_transition_qualifier: "CLIENT_REDIRECT",
         },
@@ -3196,6 +3261,11 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       </div>
       <div class="outer-cell">
         <div class="content-cell mdl-cell--6-col">
+          說了 設定10分鐘鬧鐘<br>2026年12月3日 下午5:00:30 CST
+        </div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
           Used Google Assistant<br>2026年12月3日 下午5:01:00 CST
         </div>
       </div>
@@ -3213,7 +3283,14 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     const zip = new AdmZip();
     zip.addFile(
       "Takeout/YouTube 和 YouTube Music/頻道/頻道.csv",
-      Buffer.from("頻道 ID,頻道標題\nUC_ME,MyChannelName\n", "utf8")
+      Buffer.from("頻道 ID,頻道名稱 (原始),頻道瀏覽權限\nUC_ME,MyOriginalChannel,Public\n", "utf8")
+    );
+    zip.addFile(
+      "Takeout/YouTube 和 YouTube Music/影片中繼資料/影片.csv",
+      Buffer.from(
+        "影片 ID,影片說明 (原文),影片標題 (原版),影片建立時間戳記\nupl1,我的實測影片說明原文,我的原版上傳標題,2026-12-03T11:00:00Z\n",
+        "utf8"
+      )
     );
     zip.addFile(
       "Takeout/YouTube 和 YouTube Music/comments/comments.csv",
@@ -3223,6 +3300,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       )
     );
     zip.addFile("Takeout/YouTube 和 YouTube Music/觀看記錄/watch-history.html", Buffer.from(watchHtml, "utf8"));
+    zip.addFile("Takeout/YouTube 和 YouTube Music/觀看記錄/search-history.html", Buffer.from(ytSearchHistoryHtml, "utf8"));
     zip.addFile("Takeout/我的活動/YouTube/我的活動.html", Buffer.from(myActivityYtHtml, "utf8"));
     zip.addFile("Takeout/Chrome/歷史記錄.json", Buffer.from(JSON.stringify(chromeJson), "utf8"));
     zip.addFile("Takeout/Chrome/書籤.html", Buffer.from(chromeBookmarksHtml, "utf8"));
@@ -3234,30 +3312,49 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     zip.writeZip(zipPath);
 
     const report = await importArchiveFile(storage, zipPath, "takeout-full.zip", "auto", "default", "", { vaultRaw: false });
-    assert.ok(report.created >= 5, `Expected at least 5 created conversations, got ${report.created}`);
+    assert.ok(report.created >= 6, `Expected at least 6 created conversations, got ${report.created}`);
 
-    // 1) YouTube watch-history deduplicated between watch-history.html & 我的活動/YouTube
+    // 1) YouTube watch-history deduplicated between watch-history.html & 我的活動/YouTube,
+    // AND Google Ads "Watched ..." inside search-history.html routed into yt_watch_*, NOT yt_search_*!
     const ytConvs = storage.listConversations({ platform: "youtube", limit: 20 }).items;
     const watchConv = ytConvs.find((c) => c.external_id === "yt_watch_2026-12-03")!;
     assert.ok(watchConv, "YouTube daily watch conversation must exist");
     const watchDetail = storage.getConversation(watchConv.id)!;
-    assert.equal(watchDetail.messages.length, 1, "Duplicate YouTube watch record across two files must deduplicate to 1");
+    assert.equal(watchDetail.messages.length, 2, "1 deduped watch + 1 Google Ads Watched routed from search-history.html");
+    assert.ok(watchDetail.messages.some((m) => m.content_md.includes("Great Tech Video")));
+    assert.ok(watchDetail.messages.some((m) => m.content_md.includes("Sponsored Ad Video")));
     assert.equal(watchDetail.messages[0].role, "activity");
 
-    // 2) YouTube own comments decoded & stored as role="user"
+    const ytSearchConv = ytConvs.find((c) => c.external_id === "yt_search_2026-12-03")!;
+    assert.ok(ytSearchConv, "YouTube daily search conversation must exist");
+    const ytSearchDetail = storage.getConversation(ytSearchConv.id)!;
+    assert.equal(ytSearchDetail.messages.length, 1, "Only actual Searched for belongs in yt_search_*");
+    assert.ok(ytSearchDetail.messages[0].content_md.includes("rust tutorial"));
+
+    // 2) YouTube own comments & uploads decoded & stored as role="user" with real zh-TW channel speaker name
     const commentConv = ytConvs.find((c) => c.external_id.startsWith("yt_comments"))!;
     assert.ok(commentConv, "YouTube comments conversation must exist");
     const commentDetail = storage.getConversation(commentConv.id)!;
     assert.equal(commentDetail.messages.length, 1);
     assert.equal(commentDetail.messages[0].role, "user");
+    assert.equal(commentDetail.messages[0].speaker, "MyOriginalChannel");
     assert.ok(commentDetail.messages[0].content_md.includes("@u ok"));
 
-    // 3) Chrome history deduplicated (2 -> 1), bookmarks imported, 我的活動/Chrome skipped!
+    const uploadsConv = ytConvs.find((c) => c.external_id === "yt_uploads")!;
+    assert.ok(uploadsConv, "YouTube uploads from 影片.csv with real zh-TW headers must exist");
+    const uploadsDetail = storage.getConversation(uploadsConv.id)!;
+    assert.equal(uploadsDetail.messages.length, 1);
+    assert.equal(uploadsDetail.messages[0].speaker, "MyOriginalChannel");
+    assert.ok(uploadsDetail.messages[0].content_md.includes("我的原版上傳標題"));
+    assert.ok(uploadsDetail.messages[0].content_md.includes("我的實測影片說明原文"));
+
+    // 3) Chrome history collapses same-second CLIENT_REDIRECT to DIFFERENT URL via page_transition_qualifier
     const chromeConvs = storage.listConversations({ platform: "chrome", limit: 20 }).items;
     const chromeDay = chromeConvs.find((c) => c.external_id === "chrome_history_2026-12-03")!;
     assert.ok(chromeDay, "Chrome daily history must exist");
     const chromeDayDetail = storage.getConversation(chromeDay.id)!;
-    assert.equal(chromeDayDetail.messages.length, 1, "Duplicate (ts, url) CLIENT_REDIRECT must be deduplicated");
+    assert.equal(chromeDayDetail.messages.length, 1, "Same-second CLIENT_REDIRECT to different URL must be collapsed via page_transition_qualifier");
+    assert.ok(chromeDayDetail.messages[0].content_md.includes("https://example.com/docs"));
     assert.equal(chromeDayDetail.messages[0].role, "activity");
 
     const bookmarksConv = chromeConvs.find((c) => c.external_id === "chrome_bookmarks")!;
@@ -3272,25 +3369,46 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(searchConvs.length, 1);
     assert.ok(storage.getConversation(searchConvs[0].id)!.messages[0].content_md.includes("sqlite fts5"));
 
-    // 5) Corpus self_only check: YouTube own comment + Assistant Said INCLUDED; watch/chrome/search/non-Said EXCLUDED
+    // 5) Corpus self_only check: YT comment + YT upload + Assistant Said (EN & zh-TW 說了) INCLUDED; activity EXCLUDED
     const selfCorpus = storage.exportCorpusJsonl({ mode: "self_only" });
     const selfRecords = selfCorpus.content
       .trim()
       .split("\n")
       .filter(Boolean)
       .map((line) => JSON.parse(line) as { self_text: string; platform: string });
-    assert.equal(selfRecords.length, 2, `Expected exactly 2 self_only records (YT comment + Assistant Said), got ${selfRecords.length}`);
+    assert.equal(
+      selfRecords.length,
+      4,
+      `Expected 4 self_only records (YT comment + YT upload + EN Said + zh-TW 說了), got ${selfRecords.length}`
+    );
     const selfTexts = selfRecords.map((r) => r.self_text).join("\n");
     assert.ok(selfTexts.includes("@u ok"), "YouTube own comments must appear in corpus_self_only.jsonl");
+    assert.ok(selfTexts.includes("我的實測影片說明原文"), "YouTube upload description must appear in corpus_self_only.jsonl");
     assert.ok(
       selfTexts.includes("set timer for 10 minutes"),
-      "Google Assistant Said command must appear in corpus_self_only.jsonl"
+      "Google Assistant EN Said command must appear in corpus_self_only.jsonl"
+    );
+    assert.ok(
+      selfTexts.includes("設定10分鐘鬧鐘"),
+      "Google Assistant zh-TW 說了 command must appear in corpus_self_only.jsonl"
     );
     assert.ok(!selfTexts.includes("Great Tech Video"), "YouTube watch history must NOT appear in self_only");
+    assert.ok(!selfTexts.includes("Sponsored Ad Video"), "YouTube ad watch must NOT appear in self_only");
     assert.ok(!selfTexts.includes("Example Docs"), "Chrome history must NOT appear in self_only");
     assert.ok(!selfTexts.includes("Node.js Official"), "Chrome bookmarks must NOT appear in self_only");
     assert.ok(!selfTexts.includes("sqlite fts5"), "Google Search activity must NOT appear in self_only");
     assert.ok(!selfTexts.includes("Used Google Assistant"), "Non-Said Assistant activity must NOT appear in self_only");
+
+    // Verify speaker_name in full corpus for YouTube uploads matches real 頻道名稱 (原始)
+    const allCorpus = storage.exportCorpusJsonl({ mode: "all" });
+    const allRecords = allCorpus.content
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { text: string; speaker_name: string });
+    const uploadRec = allRecords.find((r) => r.text.includes("我的實測影片說明原文"));
+    assert.ok(uploadRec, "YouTube upload should appear in full corpus");
+    assert.equal(uploadRec.speaker_name, "MyOriginalChannel");
 
     storage.close();
   });
@@ -3367,6 +3485,80 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(detail.messages.length, 4);
     assert.equal(detail.messages[2].attachments.length, 1, "Sibling chart.png should attach to turn 2 user message");
     assert.equal(detail.messages[2].attachments[0].mime, "image/png");
+
+    // 3) Real Google Takeout single-sided schema: inner turn_index, turn_last_modified, display_text citations, sibling image ID
+    const realWorkspaceJson = {
+      creation_time: "2026-06-15T08:24:46.231599+00:00",
+      title: "這兩段再說什麼",
+      conversation_turns: [
+        {
+          system_turn: {
+            citations: [
+              {
+                display_text: "Why I Love Genshin Impact",
+                url: "https://docs.google.com/presentation/d/genshin123/edit",
+              },
+            ],
+            images: ["conversation_1781511886_turn_1_images_0"],
+            text: [{ data: "這兩段主要在介紹提瓦特的音樂主題。" }],
+            turn_index: 1,
+            turn_last_modified: "2026-06-15T08:24:48.000000+00:00",
+          },
+        },
+        {
+          user_turn: {
+            prompt: "這兩段再說什麼",
+            turn_index: 0,
+            turn_last_modified: "2026-06-15T08:24:46.231599+00:00",
+          },
+        },
+      ],
+    };
+
+    const realZip = new AdmZip();
+    realZip.addFile(
+      "Takeout/Gemini in Workspace/Conversation History/real_chat.txt",
+      Buffer.from(JSON.stringify(realWorkspaceJson), "utf8")
+    );
+    realZip.addFile(
+      "Takeout/Gemini in Workspace/Conversation History/conversation_1781511886_turn_1_images_0.png",
+      pngBytes
+    );
+    const realZipPath = path.join(rootDir, "takeout-workspace-real.zip");
+    realZip.writeZip(realZipPath);
+
+    const realReport = await importArchiveFile(storage, realZipPath, "takeout-workspace-real.zip", "auto", "default", "", {
+      vaultRaw: false,
+    });
+    assert.equal(realReport.created, 1);
+
+    convs = storage.listConversations({ platform: "gemini", limit: 10 }).items;
+    const realConv = convs.find((c) => c.title === "這兩段再說什麼")!;
+    assert.ok(realConv, "Real single-sided Workspace conversation must exist");
+    const realDetail = storage.getConversation(realConv.id)!;
+    assert.equal(realDetail.messages.length, 2, "Single-sided user_turn + system_turn sorted by inner turn_index");
+    assert.equal(realDetail.messages[0].role, "user");
+    assert.equal(realDetail.messages[0].content_md, "這兩段再說什麼");
+    assert.ok(
+      realDetail.messages[0].created_at.includes("2026-06-15T16:24:46") ||
+        realDetail.messages[0].created_at.includes("2026-06-15T08:24:46"),
+      `Expected user turn_last_modified timestamp, got ${realDetail.messages[0].created_at}`
+    );
+    assert.equal(realDetail.messages[1].role, "assistant");
+    assert.ok(realDetail.messages[1].content_md.includes("提瓦特的音樂主題"));
+    assert.ok(
+      realDetail.messages[1].created_at.includes("2026-06-15T16:24:48") ||
+        realDetail.messages[1].created_at.includes("2026-06-15T08:24:48"),
+      `Expected system turn_last_modified timestamp, got ${realDetail.messages[1].created_at}`
+    );
+    assert.ok(
+      realDetail.messages[1].citations.some(
+        (c) => c.title === "Why I Love Genshin Impact" && c.url === "https://docs.google.com/presentation/d/genshin123/edit"
+      ),
+      `Expected citation display_text title, got ${JSON.stringify(realDetail.messages[1].citations)}`
+    );
+    assert.equal(realDetail.messages[1].attachments.length, 1, "Sibling image by ID without extension must attach");
+    assert.equal(realDetail.messages[1].attachments[0].mime, "image/png");
 
     storage.close();
   });

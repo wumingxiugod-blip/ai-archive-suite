@@ -46,7 +46,8 @@ export function decodeHtmlEntities(str: string): string {
     .replace(/&#(\d+);/g, (_, dec) => {
       const cp = parseInt(dec, 10);
       return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : _;
-    });
+    })
+    .replace(/\u00a0/g, " ");
 }
 
 function parseTzOffset(tzRaw?: string): string {
@@ -718,18 +719,19 @@ export async function importGeminiAppsHtml(
   for (let idx = 0; idx < cells.length; idx += 1) {
     const cell = cells[idx];
     const plainHead = decodeHtmlEntities(cell.leftHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
+      .replace(/\u00a0/g, " ")
       .replace(/^\s+/, "")
       .trim();
     if (!plainHead) continue;
 
     // Skip pure feedback / noise records
     if (GEMINI_NOISE_RE.test(plainHead)) continue;
-    if (/^Created Gemini Canvas titled\b/i.test(plainHead) && !/^Prompted\b/i.test(plainHead)) {
+    if (/^Created Gemini Canvas titled\b/i.test(plainHead) && !/^Prompted(?=\s|$)/i.test(plainHead)) {
       continue;
     }
 
-    // Only process Prompted records
-    if (!/^(?:Prompted|已輸入提示詞|輸入提示詞)\b/i.test(plainHead)) {
+    // Only process Prompted records (avoid JS \b after CJK characters)
+    if (!/^(?:Prompted(?=\s|$)|已輸入提示詞|輸入提示詞)/i.test(plainHead)) {
       continue;
     }
 
@@ -783,7 +785,7 @@ export async function importGeminiAppsHtml(
     }
 
     let promptMd = htmlFragmentToMarkdown(cleanedBeforeHtml2)
-      .replace(/^(?:Prompted|已輸入提示詞|輸入提示詞)\s*/i, "")
+      .replace(/^(?:Prompted(?=\s|$)|已輸入提示詞|輸入提示詞)[ \t]*/i, "")
       .trim();
     const responseMd = htmlFragmentToMarkdown(cleanedAfterHtml).trim();
 
@@ -916,11 +918,12 @@ export async function importAiModeHtml(
   for (let idx = 0; idx < cells.length; idx += 1) {
     const cell = cells[idx];
     const plainHead = decodeHtmlEntities(cell.leftHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
+      .replace(/\u00a0/g, " ")
       .replace(/^\s+/, "")
       .trim();
     if (!plainHead) continue;
 
-    if (/^(?:Used AI Mode|已使用 AI 模式)/i.test(plainHead)) continue;
+    if (/^(?:Used\s+AI\s+Mode|已使用\s*AI\s*模式)/i.test(plainHead)) continue;
 
     const tsInfo = extractTimestampMatchInHtml(cell.leftHtml);
     const ts = tsInfo.ts;
@@ -961,7 +964,7 @@ export async function importAiModeHtml(
       continue;
     }
 
-    if (/^(?:Attached|已附加)\b/i.test(plainHead)) {
+    if (/^(?:Attached(?=\s|$)|已附加)/i.test(plainHead)) {
       await collectRefs(cell.leftHtml);
       await collectRefs(cell.rightHtml);
       events.push({
@@ -1185,13 +1188,43 @@ export async function importGeminiWorkspaceTxt(
   const title = String(parsed.title || stem || "Gemini in Workspace").trim();
   const convCreated = parseTakeoutTs(String(parsed.creation_time || "")) || String(parsed.creation_time || "");
 
-  const hasTurnIndex = rawTurns.some((t) => t.turn_index !== undefined && t.turn_index !== null);
+  const getTurnIndex = (t: Record<string, unknown>): number | null => {
+    const ut = t.user_turn && typeof t.user_turn === "object" ? (t.user_turn as Record<string, unknown>) : null;
+    const st = t.system_turn && typeof t.system_turn === "object" ? (t.system_turn as Record<string, unknown>) : null;
+    const raw = t.turn_index ?? ut?.turn_index ?? st?.turn_index;
+    if (raw === undefined || raw === null || raw === "") return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : null;
+  };
+
+  const getTurnFallbackTs = (t: Record<string, unknown>): string => {
+    const ut = t.user_turn && typeof t.user_turn === "object" ? (t.user_turn as Record<string, unknown>) : null;
+    const st = t.system_turn && typeof t.system_turn === "object" ? (t.system_turn as Record<string, unknown>) : null;
+    return String(
+      t.creation_time ||
+        t.timestamp ||
+        t.turn_last_modified ||
+        ut?.creation_time ||
+        ut?.timestamp ||
+        ut?.turn_last_modified ||
+        st?.creation_time ||
+        st?.timestamp ||
+        st?.turn_last_modified ||
+        ""
+    );
+  };
+
+  const hasTurnIndex = rawTurns.some((t) => getTurnIndex(t) !== null);
   const sortedTurns = [...rawTurns].sort((a, b) => {
     if (hasTurnIndex) {
-      return Number(a.turn_index ?? 0) - Number(b.turn_index ?? 0);
+      const ia = getTurnIndex(a);
+      const ib = getTurnIndex(b);
+      if (ia !== null && ib !== null && ia !== ib) return ia - ib;
+      if (ia !== null && ib === null) return -1;
+      if (ia === null && ib !== null) return 1;
     }
-    const ta = String(a.creation_time || a.timestamp || "");
-    const tb = String(b.creation_time || b.timestamp || "");
+    const ta = getTurnFallbackTs(a);
+    const tb = getTurnFallbackTs(b);
     const ma = ta ? parseTimestampMs(parseTakeoutTs(ta) || ta) : null;
     const mb = tb ? parseTimestampMs(parseTakeoutTs(tb) || tb) : null;
     if (ma !== null && mb !== null && ma !== mb) return ma - mb;
@@ -1200,6 +1233,12 @@ export async function importGeminiWorkspaceTxt(
   const messages: MessageInput[] = [];
   let firstTs = convCreated;
   let lastTs = convCreated;
+
+  const trackTs = (ts: string) => {
+    if (!ts) return;
+    if (!firstTs) firstTs = ts;
+    lastTs = ts;
+  };
 
   const resolveWorkspaceImages = async (rawImages: unknown[]): Promise<AttachmentInput[]> => {
     const out: AttachmentInput[] = [];
@@ -1228,10 +1267,9 @@ export async function importGeminiWorkspaceTxt(
   };
 
   for (const turn of sortedTurns) {
-    const turnTsRaw = String(turn.creation_time || turn.timestamp || "");
+    const turnTsRaw = String(turn.creation_time || turn.timestamp || turn.turn_last_modified || "");
     const turnTs = (turnTsRaw ? parseTakeoutTs(turnTsRaw) || turnTsRaw : "") || convCreated;
-    if (turnTs && !firstTs) firstTs = turnTs;
-    if (turnTs) lastTs = turnTs;
+    trackTs(turnTs);
 
     const userTurn = (turn.user_turn as Record<string, unknown>) || null;
     const flatUserPrompt = typeof turn.user_prompt === "string" ? turn.user_prompt.trim() : "";
@@ -1239,8 +1277,9 @@ export async function importGeminiWorkspaceTxt(
 
     if (userTurn && typeof userTurn === "object") {
       const prompt = String(userTurn.prompt || userTurn.text || "").trim();
-      const uTsRaw = String(userTurn.creation_time || userTurn.timestamp || "");
+      const uTsRaw = String(userTurn.creation_time || userTurn.timestamp || userTurn.turn_last_modified || "");
       const uTs = (uTsRaw ? parseTakeoutTs(uTsRaw) || uTsRaw : "") || turnTs;
+      trackTs(uTs);
       const uAtts = Array.isArray(userTurn.attachments)
         ? await resolveWorkspaceImages(userTurn.attachments)
         : flatUserAtts;
@@ -1266,8 +1305,9 @@ export async function importGeminiWorkspaceTxt(
 
     if ((sysTurn && typeof sysTurn === "object") || flatModelResp) {
       const sObj = sysTurn && typeof sysTurn === "object" ? sysTurn : {};
-      const sTsRaw = String(sObj.creation_time || sObj.timestamp || "");
+      const sTsRaw = String(sObj.creation_time || sObj.timestamp || sObj.turn_last_modified || "");
       const sTs = (sTsRaw ? parseTakeoutTs(sTsRaw) || sTsRaw : "") || turnTs;
+      trackTs(sTs);
 
       const textChunks: string[] = [];
       if (Array.isArray(sObj.text)) {
@@ -1297,7 +1337,7 @@ export async function importGeminiWorkspaceTxt(
         if (!c || typeof c !== "object") continue;
         const co = c as Record<string, unknown>;
         const url = String(co.url || co.uri || co.link || "").trim();
-        const cTitle = String(co.title || co.name || url).trim();
+        const cTitle = String(co.display_text || co.title || co.name || url).trim();
         if (url && /^https?:\/\//i.test(url)) {
           citInputs.push({ url, title: cTitle, snippet: String(co.snippet || "").trim() });
           citLines.push(`- [${cTitle}](${url})`);
@@ -1365,13 +1405,18 @@ export async function importNotebookLmFromZip(
   }
 
   // Extract notebook folder key: everything up to `<prefix>/NotebookLM/<notebookName>`
+  // Also tolerate untitled/root exports where Chat History / Sources / Artifacts sit directly under NotebookLM/
   const getNotebookRoot = (entryName: string): { root: string; nbName: string; subPath: string } | null => {
     const m = /^((?:.*\/)?notebooklm)\/([^/]+)\/(.+)$/i.exec(entryName);
     if (!m) return null;
+    if (/^(?:chat history|sources|artifacts)$/i.test(m[2])) {
+      return { root: `${m[1]}/__root__`, nbName: "NotebookLM", subPath: `${m[2]}/${m[3]}` };
+    }
     return { root: `${m[1]}/${m[2]}`, nbName: m[2], subPath: m[3] };
   };
 
-  // 1) Load notebook metadata (note: Takeout sometimes names it " metadata.json" with a leading space!)
+  // 1) Load notebook metadata (note: Takeout sometimes names it " metadata.json" with a leading space,
+  // and nests createTime / lastViewed inside a `metadata` sub-object!)
   const nbMetaMap = new Map<string, NbMeta>();
   for (const e of nbEntries) {
     const info = getNotebookRoot(e.entryName);
@@ -1381,10 +1426,18 @@ export async function importNotebookLmFromZip(
     if (!info.subPath.includes("/") && lowSub.endsWith("metadata.json")) {
       try {
         const data = JSON.parse(await e.readText()) as Record<string, unknown>;
+        const innerMeta =
+          data.metadata && typeof data.metadata === "object"
+            ? (data.metadata as Record<string, unknown>)
+            : {};
         nbMetaMap.set(info.root, {
           title: String(data.title || info.nbName).trim(),
-          createTime: String(data.createTime || data.createdTime || "").trim(),
-          lastViewed: String(data.lastViewed || data.lastViewedTime || "").trim(),
+          createTime: String(
+            data.createTime || data.createdTime || innerMeta.createTime || innerMeta.createdTime || ""
+          ).trim(),
+          lastViewed: String(
+            data.lastViewed || data.lastViewedTime || innerMeta.lastViewed || innerMeta.lastViewedTime || ""
+          ).trim(),
         });
       } catch {
         // ignore invalid metadata
@@ -1497,10 +1550,14 @@ export async function importNotebookLmFromZip(
       let srcTitle = stem;
       let srcAddedTs = meta.createTime || "";
 
+      const innerStem = stem.replace(/\.(?:pdf|docx?|pptx?|xlsx?|txt|md|html?)$/i, "");
       const metaCandidates = [
         `${srcDir}/${stem} metadata.json`,
         `${srcDir}/${stem}.metadata.json`,
         `${srcDir}/${base} metadata.json`,
+        ...(innerStem && innerStem !== stem
+          ? [`${srcDir}/${innerStem} metadata.json`, `${srcDir}/${innerStem}.metadata.json`]
+          : []),
       ];
       for (const cand of metaCandidates) {
         const metaEntry = entryMap.get(cand);
@@ -1508,7 +1565,16 @@ export async function importNotebookLmFromZip(
           try {
             const sMeta = JSON.parse(await metaEntry.readText()) as Record<string, unknown>;
             if (sMeta.title) srcTitle = String(sMeta.title).trim();
-            if (sMeta.sourceAddedTimestamp) srcAddedTs = String(sMeta.sourceAddedTimestamp).trim();
+            const sInner =
+              sMeta.metadata && typeof sMeta.metadata === "object"
+                ? (sMeta.metadata as Record<string, unknown>)
+                : {};
+            const sRev =
+              sInner.revisionData && typeof sInner.revisionData === "object"
+                ? (sInner.revisionData as Record<string, unknown>)
+                : {};
+            const rawAdded = sMeta.sourceAddedTimestamp || sInner.sourceAddedTimestamp || sRev.dateAdded;
+            if (rawAdded) srcAddedTs = String(rawAdded).trim();
           } catch {
             // ignore
           }
@@ -1680,7 +1746,16 @@ export async function importYouTubeFromTakeout(
       try {
         const rows = parseCsvSimple(await e.readText());
         if (rows.length > 0) {
-          const name = pickCsvCol(rows[0], ["頻道標題", "Channel title", "Title", "名稱", "Channel Name"]).trim();
+          const name = pickCsvCol(rows[0], [
+            "頻道名稱 (原始)",
+            "頻道標題",
+            "Channel name (original)",
+            "Channel title (original)",
+            "Channel title",
+            "Title",
+            "名稱",
+            "Channel Name",
+          ]).trim();
           if (name) {
             selfSpeaker = name;
             break;
@@ -1764,8 +1839,22 @@ export async function importYouTubeFromTakeout(
     ) {
       const rows = parseCsvSimple(await e.readText());
       for (const r of rows) {
-        const title = pickCsvCol(r, ["影片標題 (原始)", "Video title (original)", "影片標題", "Video title", "Title"]).trim();
-        const desc = pickCsvCol(r, ["影片說明 (原始)", "Video description (original)", "影片說明", "Video description", "Description"]).trim();
+        const title = pickCsvCol(r, [
+          "影片標題 (原版)",
+          "影片標題 (原始)",
+          "Video title (original)",
+          "影片標題",
+          "Video title",
+          "Title",
+        ]).trim();
+        const desc = pickCsvCol(r, [
+          "影片說明 (原文)",
+          "影片說明 (原始)",
+          "Video description (original)",
+          "影片說明",
+          "Video description",
+          "Description",
+        ]).trim();
         if (!title && !desc) continue;
         const tsRaw = pickCsvCol(r, ["影片建立時間戳記", "Video create timestamp", "影片發布時間戳記", "Timestamp"]);
         const ts = parseTakeoutTs(tsRaw) || (tsRaw ? toTaipeiIso(tsRaw) || tsRaw : "");
@@ -1875,8 +1964,10 @@ export async function importYouTubeFromTakeout(
       const md = htmlFragmentToMarkdown(beforeTs).trim();
       if (!md) continue;
 
+      const isWatched = /^(?:Watched|Viewed|已觀看)/i.test(md);
       const isSearch =
-        /^(?:Searched for|已搜尋)/i.test(md) || low.includes("search-history") || low.includes("搜尋記錄");
+        !isWatched &&
+        (/^(?:Searched for|已搜尋)/i.test(md) || low.includes("search-history") || low.includes("搜尋記錄"));
       const day = ts ? toTaipeiDate(ts) || "undated" : "undated";
       const msgId = ytMsgDedupId(ts, md);
 
@@ -2064,7 +2155,8 @@ export async function importGenericMyActivityHtml(
     const md = htmlFragmentToMarkdown(beforeTs).trim();
     if (!md) continue;
 
-    const isAssistantSaid = isAssistant && /^(?:Said|說了)\b/i.test(md);
+    const mdHead = md.replace(/\u00a0/g, " ");
+    const isAssistantSaid = isAssistant && /^(?:Said(?=\s|$)|說了)/i.test(mdHead);
     const role = isAssistantSaid ? "user" : "activity";
     const speaker = isAssistantSaid ? "Me" : serviceName;
 

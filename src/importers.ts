@@ -1696,7 +1696,7 @@ async function importChromeHistoryJson(
     if (!title && !url) continue;
     const usec = Number(item.time_usec || 0);
     const ts = usec > 0 ? tsIso(Math.floor(usec / 1000)) : "";
-    const transition = String(item.page_transition || "").toUpperCase();
+    const transition = String(item.page_transition_qualifier || item.page_transition || "").toUpperCase();
 
     // Deduplicate identical (timestamp, url) and collapse same-second CLIENT_REDIRECT hops
     const dedupKey = `${ts}|${url}`;
