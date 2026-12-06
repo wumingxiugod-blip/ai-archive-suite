@@ -171,6 +171,8 @@
 
     for (const c of containers) {
       if (c.getAttribute && c.getAttribute("aria-hidden") === "true") continue;
+      if (c.hasAttribute && c.hasAttribute("inert")) continue;
+      if (typeof c.closest === "function" && c.closest("[inert], [aria-hidden='true']")) continue;
       if (typeof c.getBoundingClientRect === "function") {
         const rect = c.getBoundingClientRect();
         if (rect.width >= 60 && rect.height >= 120) anyVisible = true;
@@ -572,14 +574,17 @@
   }
 
   function inferGoogleAiTitle(urlStr, extractedMessages) {
+    let q = "";
     try {
-      const q = new URL(urlStr).searchParams.get("q");
-      if (q && q.trim()) return q.trim();
+      q = (new URL(urlStr).searchParams.get("q") || "").trim();
     } catch (_) {}
     const docTitle = (typeof document !== "undefined" ? document.title : "")
       .replace(/\s*-\s*Google.*$/i, "")
       .trim();
-    if (docTitle && !/^google$/i.test(docTitle)) return docTitle;
+    const isGenericGoogleTitle = !docTitle || /^google(?:\s*(?:搜尋|搜索|search))?$/i.test(docTitle);
+    if (!isGenericGoogleTitle && (!q || q.length > 80)) return docTitle;
+    if (q) return q.split("\n")[0].slice(0, 120);
+    if (!isGenericGoogleTitle) return docTitle;
     if (Array.isArray(extractedMessages)) {
       for (const m of extractedMessages) {
         if (m.role === "user") {
@@ -596,13 +601,24 @@
 
   /**
    * Item E: Stable Google AI Mode conversation ID.
-   * Prefers DOM thread/conversation ID attributes or active sidebar thread link,
+   * Prefers URL mtid/thread_id/cid or active DOM thread ID attributes (never inactive sidebar items),
    * and otherwise hashes ONLY stable query/first-user-turn text (ignoring volatile ved/mstk/gs_lcrp params).
    */
   function resolveStableGoogleAiId(urlStr, extractedMessages, doc = typeof document !== "undefined" ? document : null) {
+    let stableQ = "";
+    try {
+      const u = new URL(urlStr);
+      const explicitThread =
+        u.searchParams.get("mtid") || u.searchParams.get("thread_id") || u.searchParams.get("cid") || "";
+      if (explicitThread.trim()) {
+        return `gai_t_${explicitThread.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+      }
+      stableQ = (u.searchParams.get("q") || "").trim().replace(/\s+/g, " ").toLowerCase();
+    } catch (_) {}
+
     if (doc && typeof doc.querySelector === "function") {
       const activeThread = doc.querySelector(
-        "[aria-current='page'][data-thread-id], [aria-selected='true'][data-thread-id], [data-aim-thread-id], [data-thread-id], [data-conversation-id]"
+        "[aria-current='true'][data-thread-id], [aria-current='page'][data-thread-id], [aria-selected='true'][data-thread-id], [aria-current='true'][data-aim-thread-id], [aria-current='page'][data-aim-thread-id], [aria-selected='true'][data-aim-thread-id], [aria-current='true'][data-conversation-id], [aria-selected='true'][data-conversation-id]"
       );
       if (activeThread) {
         const tid = (
@@ -613,17 +629,29 @@
         ).trim();
         if (tid) return `gai_t_${tid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
       }
-    }
 
-    let stableQ = "";
-    try {
-      const u = new URL(urlStr);
-      const explicitThread = u.searchParams.get("thread_id") || u.searchParams.get("cid") || "";
-      if (explicitThread.trim()) {
-        return `gai_t_${explicitThread.trim().replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+      if (typeof doc.querySelectorAll === "function") {
+        const candidates = doc.querySelectorAll("[data-aim-thread-id], [data-thread-id], [data-conversation-id]");
+        for (const cand of candidates) {
+          if (
+            typeof cand.closest === "function" &&
+            cand.closest(
+              "[data-xid='threads-list-root'], #aim-lhs-panel-threads-view-container, [data-xid='aim-threads-view'], [role='navigation'], nav, aside"
+            )
+          ) {
+            continue;
+          }
+          const tid = (
+            (cand.getAttribute &&
+              (cand.getAttribute("data-aim-thread-id") ||
+                cand.getAttribute("data-thread-id") ||
+                cand.getAttribute("data-conversation-id"))) ||
+            ""
+          ).trim();
+          if (tid) return `gai_t_${tid.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+        }
       }
-      stableQ = (u.searchParams.get("q") || "").trim().replace(/\s+/g, " ").toLowerCase();
-    } catch (_) {}
+    }
 
     let firstUser = "";
     if (Array.isArray(extractedMessages)) {
@@ -694,7 +722,18 @@
   function extractGoogleAiSidebarIds(doc = typeof document !== "undefined" ? document : null) {
     if (!doc || typeof doc.querySelectorAll !== "function") return [];
     const containers = [];
-    for (const sel of ["nav", "aside", "[role='navigation']", "[aria-label*='History']", "[aria-label*='紀錄']"]) {
+    for (const sel of [
+      "[data-xid='threads-list-root']",
+      "#aim-lhs-panel-threads-view-container",
+      "[data-xid='aim-threads-view']",
+      "[aria-label*='AI 模式']",
+      "[aria-label*='記錄']",
+      "[aria-label*='紀錄']",
+      "[aria-label*='History']",
+      "nav",
+      "aside",
+      "[role='navigation']"
+    ]) {
       doc.querySelectorAll(sel).forEach((el) => containers.push(el));
     }
     const scopes = containers.length > 0 ? containers : [doc];
@@ -702,6 +741,7 @@
 
     for (const scope of scopes) {
       scope.querySelectorAll("[data-aim-thread-id], [data-thread-id], [data-conversation-id], a[href*='udm=50']").forEach((el) => {
+        if (el.hasAttribute && el.hasAttribute("data-journey-id")) return;
         const tid = (
           (el.getAttribute && (el.getAttribute("data-aim-thread-id") || el.getAttribute("data-thread-id") || el.getAttribute("data-conversation-id"))) ||
           ""
@@ -711,7 +751,7 @@
           return;
         }
         const href = (el.getAttribute && el.getAttribute("href")) || "";
-        if (href && /udm=50/i.test(href)) {
+        if (href && /[?&]udm=50(?:&|$)/i.test(href) && /[?&](?:q|mtid|thread_id|cid)=/i.test(href)) {
           try {
             const fullUrl = href.startsWith("http") ? href : `https://www.google.com${href.startsWith("/") ? "" : "/"}${href}`;
             ids.add(resolveStableGoogleAiId(fullUrl, null, null));
@@ -830,25 +870,101 @@
       getAccountId: (url) => detectGoogleAccountId(url),
       getConversationId: (url, extractedMessages) => resolveStableGoogleAiId(url, extractedMessages),
       getTitle: (extractedMessages) => inferGoogleAiTitle(location.href, extractedMessages),
-      sidebarSelectors: ["nav", "aside", "[role='navigation']", "[aria-label*='History']", "[aria-label*='紀錄']"],
+      sidebarSelectors: [
+        "[data-xid='threads-list-root']",
+        "#aim-lhs-panel-threads-view-container",
+        "[role='navigation'][aria-label*='AI']",
+        "aside",
+        "[aria-label*='History']",
+        "[aria-label*='紀錄']",
+        "[aria-label*='記錄']"
+      ],
       extractSidebarConversationIds: (doc) => extractGoogleAiSidebarIds(doc),
       extractMessages: (domToMd) => {
-        const nodes = queryFirst([
-          "[data-attrid='aim_turn'], [data-scope-id='turn'], [data-aim-turn]",
-          "[data-aim-user-turn], [data-aim-model-turn]",
-          "[role='main'] [role='listitem']"
+        const turnNodes = queryFirst([
+          "[data-attrid='aim_turn'], [data-scope-id='turn'], [data-aim-turn]"
         ]);
-        if (nodes.length >= 1) {
-          const extracted = extractAlternating(nodes, (el, idx) => {
-            const attrRole = (el.getAttribute("data-role") || el.getAttribute("data-turn-role") || "").toLowerCase();
-            if (attrRole === "user" || el.hasAttribute("data-aim-user-turn")) return "user";
-            if (attrRole === "assistant" || attrRole === "model" || el.hasAttribute("data-aim-model-turn")) return "assistant";
-            const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
-            if (cls.includes("user") || cls.includes("query")) return "user";
-            if (cls.includes("model") || cls.includes("response") || cls.includes("answer")) return "assistant";
+        if (turnNodes.length >= 1) {
+          const splitMsgs = [];
+          turnNodes.forEach((turnEl, idx) => {
+            const aimcEls = turnEl.querySelectorAll
+              ? Array.from(turnEl.querySelectorAll("[data-subtree='aimc']"))
+              : [];
+            if (aimcEls.length > 0) {
+              const userNodes = [];
+              const explicitUser = turnEl.querySelectorAll
+                ? Array.from(turnEl.querySelectorAll("[data-aim-user-turn], [data-rfsp]"))
+                : [];
+              if (explicitUser.length > 0) {
+                for (const u of explicitUser) {
+                  if (!u.closest || !u.closest("[data-subtree='aimc']")) {
+                    userNodes.push(u);
+                  }
+                }
+              } else if (turnEl.children) {
+                for (const ch of Array.from(turnEl.children)) {
+                  const isAimc =
+                    (ch.getAttribute && ch.getAttribute("data-subtree") === "aimc") ||
+                    (ch.querySelector && ch.querySelector("[data-subtree='aimc']"));
+                  if (!isAimc) userNodes.push(ch);
+                }
+              }
+              for (const uNode of userNodes) {
+                const uMsg = buildMessageFromNode(uNode, "user", domToMd);
+                if (uMsg) splitMsgs.push(uMsg);
+              }
+              for (const aNode of aimcEls) {
+                if (
+                  aNode.parentElement &&
+                  aNode.parentElement.closest &&
+                  aNode.parentElement.closest("[data-subtree='aimc']")
+                ) {
+                  continue;
+                }
+                const aMsg = buildMessageFromNode(aNode, "assistant", domToMd);
+                if (aMsg) splitMsgs.push(aMsg);
+              }
+              return;
+            }
+            const attrRole = (turnEl.getAttribute("data-role") || turnEl.getAttribute("data-turn-role") || "").toLowerCase();
+            let role = idx % 2 === 0 ? "user" : "assistant";
+            if (attrRole === "user" || turnEl.hasAttribute("data-aim-user-turn")) role = "user";
+            else if (attrRole === "assistant" || attrRole === "model" || turnEl.hasAttribute("data-aim-model-turn")) role = "assistant";
+            else {
+              const cls = (typeof turnEl.className === "string" ? turnEl.className : "").toLowerCase();
+              if (cls.includes("user") || cls.includes("query")) role = "user";
+              else if (cls.includes("model") || cls.includes("response") || cls.includes("answer")) role = "assistant";
+            }
+            const msg = buildMessageFromNode(turnEl, role, domToMd);
+            if (msg) splitMsgs.push(msg);
+          });
+          if (splitMsgs.length > 0) return splitMsgs;
+        }
+
+        const explicitTurnNodes = queryFirst([
+          "[data-aim-user-turn], [data-aim-model-turn]"
+        ]);
+        if (explicitTurnNodes.length >= 1) {
+          const extracted = extractAlternating(explicitTurnNodes, (el, idx) => {
+            if (el.hasAttribute("data-aim-user-turn")) return "user";
+            if (el.hasAttribute("data-aim-model-turn")) return "assistant";
             return idx % 2 === 0 ? "user" : "assistant";
           }, domToMd);
           if (extracted.length > 0) return extracted;
+        }
+
+        let hasConversationSignal = false;
+        try {
+          const sp = new URL(location.href).searchParams;
+          if ((sp.get("q") || "").trim() || (sp.get("mtid") || "").trim() || (sp.get("thread_id") || "").trim()) {
+            hasConversationSignal = true;
+          }
+        } catch (_) {}
+        if (!hasConversationSignal && document.querySelector("[data-aim-query], [data-subtree='aimc'], [data-scope-id='turn']")) {
+          hasConversationSignal = true;
+        }
+        if (!hasConversationSignal) {
+          return [];
         }
 
         const mainArea = document.querySelector("[role='main']") || document.querySelector("#rcnt") || document.body;

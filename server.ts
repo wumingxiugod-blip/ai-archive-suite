@@ -298,7 +298,7 @@ export function createApp(options?: {
     });
   });
 
-  app.get("/api/auth/token", (req, res) => {
+  const handleAuthTokenBootstrap: express.RequestHandler = (req, res) => {
     const origin = String(req.headers.origin || "");
     const extId = extractExtensionId(origin);
     if (!extId) {
@@ -330,7 +330,11 @@ export function createApp(options?: {
       extension_id: extId,
       pinned: true,
     });
-  });
+  };
+
+  // Chromium MV3 extensions with host_permissions omit Origin on GET, so POST is preferred and GET kept for compatibility
+  app.post("/api/auth/token", handleAuthTokenBootstrap);
+  app.get("/api/auth/token", handleAuthTokenBootstrap);
 
   // ==================== Integrity, Backup & Maintenance (F1, F2, A1, A4, B2, B3) ====================
 
@@ -1023,6 +1027,7 @@ export function createApp(options?: {
         `script-src 'nonce-${nonce}'`,
         "style-src 'self' 'unsafe-inline'",
         "img-src 'self' blob: data:",
+        "media-src 'self' blob:",
         "connect-src 'self'",
         "object-src 'none'",
         "base-uri 'self'",

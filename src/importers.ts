@@ -779,14 +779,247 @@ function extractCitationsFromObjects(rawList: unknown): CitationItem[] {
   return sanitizeCitations(collected);
 }
 
+interface ChatGptLibraryItem {
+  file_id: string;
+  file_name: string;
+  mime_type: string;
+  origination_thread_id: string;
+  origination_message_id: string;
+  created_at: string;
+}
+
+interface ChatGptZipContext {
+  assetFileNames: Map<string, string>;
+  entryByFileId: Map<string, ZipStreamEntry>;
+  libraryByFileId: Map<string, ChatGptLibraryItem>;
+  libraryByThreadId: Map<string, ChatGptLibraryItem[]>;
+}
+
+const CHATGPT_METADATA_JSON_NAMES = new Set([
+  "ads.json",
+  "conversation_asset_file_names.json",
+  "conversation_summaries.json",
+  "export_manifest.json",
+  "library_files.json",
+  "message_feedback.json",
+  "sectioned_conversations.json",
+  "shared_conversations.json",
+  "user.json",
+  "user_settings.json",
+]);
+
+function indexChatGptEntryKey(map: Map<string, ZipStreamEntry>, key: string, entry: ZipStreamEntry): void {
+  if (key && !map.has(key)) {
+    map.set(key, entry);
+  }
+}
+
+async function buildChatGptZipContext(
+  entries: ZipStreamEntry[],
+  zipFilesByBase?: Map<string, ZipStreamEntry>
+): Promise<ChatGptZipContext> {
+  const assetFileNames = new Map<string, string>();
+  const entryByFileId = new Map<string, ZipStreamEntry>();
+  const libraryByFileId = new Map<string, ChatGptLibraryItem>();
+  const libraryByThreadId = new Map<string, ChatGptLibraryItem[]>();
+
+  for (const e of entries) {
+    const base = path.posix.basename(e.entryName);
+    if (!base || base.startsWith(".")) continue;
+    indexChatGptEntryKey(entryByFileId, e.entryName, e);
+    indexChatGptEntryKey(entryByFileId, base, e);
+    const stem = path.posix.parse(base).name;
+    if (stem) indexChatGptEntryKey(entryByFileId, stem, e);
+    const idToken = /^(file[-_][A-Za-z0-9]+)/i.exec(base)?.[1];
+    if (idToken) indexChatGptEntryKey(entryByFileId, idToken, e);
+  }
+
+  const assetNamesEntry = zipFilesByBase?.get("conversation_asset_file_names.json");
+  if (assetNamesEntry) {
+    try {
+      const parsed = JSON.parse(await assetNamesEntry.readText()) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [rawKey, rawVal] of Object.entries(parsed as Record<string, unknown>)) {
+          const val = String(rawVal || "").trim();
+          if (!rawKey || !val) continue;
+          assetFileNames.set(rawKey, val);
+          const keyBase = path.posix.basename(rawKey.replace(/\\/g, "/"));
+          if (keyBase) assetFileNames.set(keyBase, val);
+        }
+      }
+    } catch {
+      // ignore malformed conversation_asset_file_names.json
+    }
+  }
+
+  const libEntry = zipFilesByBase?.get("library_files.json");
+  if (libEntry) {
+    try {
+      const parsed = JSON.parse(await libEntry.readText()) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const obj = item as Record<string, unknown>;
+          const fileId = String(obj.file_id || "").trim();
+          if (!fileId) continue;
+          const rec: ChatGptLibraryItem = {
+            file_id: fileId,
+            file_name: String(obj.file_name || "").trim(),
+            mime_type: String(obj.mime_type || "").trim(),
+            origination_thread_id: String(obj.origination_thread_id || "").trim(),
+            origination_message_id: String(obj.origination_message_id || "").trim(),
+            created_at: String(obj.created_at || "").trim(),
+          };
+          if (!libraryByFileId.has(fileId)) {
+            libraryByFileId.set(fileId, rec);
+          }
+          if (rec.origination_thread_id) {
+            const list = libraryByThreadId.get(rec.origination_thread_id) || [];
+            list.push(rec);
+            libraryByThreadId.set(rec.origination_thread_id, list);
+          }
+        }
+      }
+    } catch {
+      // ignore malformed library_files.json
+    }
+  }
+
+  return { assetFileNames, entryByFileId, libraryByFileId, libraryByThreadId };
+}
+
+function findChatGptZipEntry(
+  fileId: string,
+  zipCtx?: ChatGptZipContext,
+  zipFilesByBase?: Map<string, ZipStreamEntry>
+): ZipStreamEntry | undefined {
+  if (!fileId) return undefined;
+  const direct =
+    zipCtx?.entryByFileId.get(fileId) ||
+    zipCtx?.entryByFileId.get(`${fileId}.dat`) ||
+    zipFilesByBase?.get(fileId) ||
+    zipFilesByBase?.get(`${fileId}.dat`);
+  if (direct) return direct;
+  if (fileId.length >= 6 && zipFilesByBase) {
+    for (const [fname, zentry] of zipFilesByBase.entries()) {
+      if (fname.includes(fileId)) return zentry;
+    }
+  }
+  return undefined;
+}
+
+async function resolveChatGptZipAttachment(
+  fileId: string,
+  opts: { preferredName?: string; preferredMime?: string },
+  zipCtx?: ChatGptZipContext,
+  zipFilesByBase?: Map<string, ZipStreamEntry>
+): Promise<{ attachment: AttachmentInput; entryName: string } | null> {
+  const zentry = findChatGptZipEntry(fileId, zipCtx, zipFilesByBase);
+  if (!zentry) return null;
+
+  const entryBase = path.posix.basename(zentry.entryName);
+  const libMeta = zipCtx?.libraryByFileId.get(fileId);
+  const mappedName =
+    zipCtx?.assetFileNames.get(zentry.entryName) ||
+    zipCtx?.assetFileNames.get(entryBase) ||
+    "";
+  const rawDisplayName = mappedName || opts.preferredName || libMeta?.file_name || entryBase;
+  const displayName = path.posix.basename(rawDisplayName.replace(/\\/g, "/")) || entryBase;
+
+  const rawBytes = await zentry.readBuffer(100 * 1024 * 1024);
+  const sniffed = sniffMimeFromBytes(rawBytes);
+  const guessed =
+    opts.preferredMime ||
+    libMeta?.mime_type ||
+    guessMimeFromFilename(displayName) ||
+    guessMimeFromFilename(entryBase);
+
+  let finalMime = guessed || "application/octet-stream";
+  if (finalMime === "application/octet-stream") {
+    finalMime = sniffed?.mime || "application/octet-stream";
+  } else if (
+    sniffed &&
+    sniffed.mime !== "application/zip" &&
+    finalMime !== sniffed.mime &&
+    (finalMime.startsWith("image/") || finalMime.startsWith("audio/"))
+  ) {
+    finalMime = sniffed.mime;
+  }
+
+  return {
+    entryName: zentry.entryName,
+    attachment: {
+      raw_bytes: rawBytes,
+      mime: finalMime,
+      filename: displayName,
+      alt: displayName,
+    },
+  };
+}
+
+function extractPointerIdFromValue(val: unknown): string {
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return "";
+    return trimmed.includes("://") ? trimmed.split("://").pop() || "" : trimmed;
+  }
+  if (val && typeof val === "object" && !Array.isArray(val)) {
+    const ptr = (val as Record<string, unknown>).asset_pointer;
+    return extractPointerIdFromValue(ptr);
+  }
+  return "";
+}
+
+function extractChatGptPointerIdsFromPart(partObj: Record<string, unknown>): string[] {
+  const ids: string[] = [];
+  for (const key of ["asset_pointer", "audio_asset_pointer", "video_container_asset_pointer"]) {
+    const id = extractPointerIdFromValue(partObj[key]);
+    if (id) ids.push(id);
+  }
+  if (Array.isArray(partObj.frames_asset_pointers)) {
+    for (const frame of partObj.frames_asset_pointers) {
+      const id = extractPointerIdFromValue(frame);
+      if (id) ids.push(id);
+    }
+  }
+  return ids;
+}
+
+function formatChatGptThoughts(rawThoughts: unknown): string {
+  if (!Array.isArray(rawThoughts)) return "";
+  const blocks: string[] = [];
+  for (const item of rawThoughts) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const summary = String(obj.summary || "").trim();
+    let body = String(obj.content || "").trim();
+    if (!body && Array.isArray(obj.chunks)) {
+      body = obj.chunks.map((c) => String(c || "")).join("").trim();
+    }
+    if (summary && body) {
+      blocks.push(`**${summary}**\n\n${body}`);
+    } else if (body) {
+      blocks.push(body);
+    } else if (summary) {
+      blocks.push(`**${summary}**`);
+    }
+  }
+  return blocks.join("\n\n").trim();
+}
+
 async function extractChatGptNodeMessage(
   nodeId: string,
   node: Record<string, unknown>,
-  zipFilesByBase?: Map<string, ZipStreamEntry>
+  zipFilesByBase?: Map<string, ZipStreamEntry>,
+  zipCtx?: ChatGptZipContext,
+  attachedFileIds?: Set<string>
 ): Promise<{
-  kind: "message" | "system" | "custom_instructions" | "skip";
+  kind: "message" | "empty_assistant_slot" | "thought" | "reasoning_recap" | "system" | "custom_instructions" | "skip";
   message?: MessageInput;
   text?: string;
+  created_at?: string;
+  model_name?: string;
+  citations?: CitationItem[];
 }> {
   const msg = node.message as Record<string, unknown> | undefined;
   if (!msg || typeof msg !== "object") return { kind: "skip" };
@@ -795,6 +1028,13 @@ async function extractChatGptNodeMessage(
   const contentObj = (msg.content as Record<string, unknown>) || {};
   const contentType = String(contentObj.content_type || "").toLowerCase();
   const metadata = (msg.metadata as Record<string, unknown>) || {};
+  const citations = sanitizeCitations([
+    ...extractCitationsFromObjects(metadata.citations),
+    ...extractCitationsFromObjects(metadata.content_references),
+    ...extractCitationsFromObjects(metadata.search_result_groups),
+  ]);
+  const modelSlug = String(metadata.model_slug || metadata.default_model_slug || "").trim();
+  const createdAt = tsIso(msg.create_time);
 
   if (contentType === "user_editable_context") {
     const profile = String(contentObj.user_profile || "").trim();
@@ -803,9 +1043,71 @@ async function extractChatGptNodeMessage(
     return combined ? { kind: "custom_instructions", text: combined } : { kind: "skip" };
   }
 
+  if (contentType === "thoughts") {
+    const thoughtText = formatChatGptThoughts(contentObj.thoughts);
+    return thoughtText
+      ? {
+          kind: "thought",
+          text: thoughtText,
+          created_at: createdAt,
+          model_name: modelSlug || undefined,
+          citations: citations.length > 0 ? citations : undefined,
+        }
+      : { kind: "skip" };
+  }
+
+  if (contentType === "reasoning_recap") {
+    const recapText = String(contentObj.content || "").trim();
+    return {
+      kind: "reasoning_recap",
+      text: recapText,
+      created_at: createdAt,
+      model_name: modelSlug || undefined,
+    };
+  }
+
+  const metaAttById = new Map<string, { name: string; mime_type: string }>();
+  const metaAttOrder: string[] = [];
+  if (Array.isArray(metadata.attachments)) {
+    for (const rawAtt of metadata.attachments) {
+      if (!rawAtt || typeof rawAtt !== "object") continue;
+      const attObj = rawAtt as Record<string, unknown>;
+      const fid = String(attObj.id || "").trim();
+      if (!fid) continue;
+      if (!metaAttById.has(fid)) {
+        metaAttOrder.push(fid);
+        metaAttById.set(fid, {
+          name: String(attObj.name || "").trim(),
+          mime_type: String(attObj.mime_type || "").trim(),
+        });
+      }
+    }
+  }
+
   const parts = Array.isArray(contentObj.parts) ? contentObj.parts : [];
   const textChunks: string[] = [];
   const attachments: AttachmentInput[] = [];
+  const seenFileIds = new Set<string>();
+  const seenZipEntries = new Set<string>();
+
+  const tryAttachFileId = async (fileId: string): Promise<void> => {
+    if (!fileId || seenFileIds.has(fileId)) return;
+    seenFileIds.add(fileId);
+    if (!zipFilesByBase && !zipCtx) return;
+    const metaHint = metaAttById.get(fileId);
+    const resolved = await resolveChatGptZipAttachment(
+      fileId,
+      { preferredName: metaHint?.name, preferredMime: metaHint?.mime_type },
+      zipCtx,
+      zipFilesByBase
+    );
+    if (!resolved) return;
+    if (seenZipEntries.has(resolved.entryName)) return;
+    seenZipEntries.add(resolved.entryName);
+    attachments.push(resolved.attachment);
+    attachedFileIds?.add(fileId);
+    attachedFileIds?.add(path.posix.parse(path.posix.basename(resolved.entryName)).name);
+  };
 
   for (const part of parts) {
     if (typeof part === "string" && part.trim()) {
@@ -813,23 +1115,14 @@ async function extractChatGptNodeMessage(
     } else if (part && typeof part === "object") {
       const p = part as Record<string, unknown>;
       if (p.text) textChunks.push(String(p.text));
-      const assetPtr = String(p.asset_pointer || "");
-      if (assetPtr && zipFilesByBase) {
-        const fileId = assetPtr.split("://").pop() || "";
-        if (fileId) {
-          for (const [fname, zentry] of zipFilesByBase.entries()) {
-            if (fname.includes(fileId)) {
-              attachments.push({
-                raw_bytes: await zentry.readBuffer(100 * 1024 * 1024),
-                mime: guessMimeFromFilename(fname),
-                filename: fname,
-              });
-              break;
-            }
-          }
-        }
+      for (const fid of extractChatGptPointerIdsFromPart(p)) {
+        await tryAttachFileId(fid);
       }
     }
+  }
+
+  for (const fid of metaAttOrder) {
+    await tryAttachFileId(fid);
   }
 
   const text = textChunks.join("\n\n").trim();
@@ -852,27 +1145,36 @@ async function extractChatGptNodeMessage(
     return text ? { kind: "system", text } : { kind: "skip" };
   }
 
-  if (!text && attachments.length === 0) return { kind: "skip" };
+  const normalizedRole = role === "user" ? "user" : "assistant";
+  const builtMsg: MessageInput = {
+    role: normalizedRole,
+    content: text,
+    created_at: createdAt,
+    platform_msg_id: String(msg.id || nodeId || "").trim() || undefined,
+    model_name: modelSlug || undefined,
+    citations: citations.length > 0 ? citations : undefined,
+    attachments,
+  };
 
-  const citations = sanitizeCitations([
-    ...extractCitationsFromObjects(metadata.citations),
-    ...extractCitationsFromObjects(metadata.content_references),
-    ...extractCitationsFromObjects(metadata.search_result_groups),
-  ]);
-  const modelSlug = String(metadata.model_slug || metadata.default_model_slug || "").trim();
+  if (!text && attachments.length === 0) {
+    return normalizedRole === "assistant" && createdAt
+      ? { kind: "empty_assistant_slot", message: builtMsg }
+      : { kind: "skip" };
+  }
 
   return {
     kind: "message",
-    message: {
-      role: role === "user" ? "user" : "assistant",
-      content: text,
-      created_at: tsIso(msg.create_time),
-      platform_msg_id: String(msg.id || nodeId || "").trim() || undefined,
-      model_name: modelSlug || undefined,
-      citations: citations.length > 0 ? citations : undefined,
-      attachments,
-    },
+    message: builtMsg,
   };
+}
+
+interface ChatGptMessageSlot {
+  nodeIds: string[];
+  msg: MessageInput;
+  thoughts: string[];
+  recap: string;
+  thoughtCitations: CitationItem[];
+  isPlaceholder: boolean;
 }
 
 async function importChatGpt(
@@ -880,18 +1182,20 @@ async function importChatGpt(
   items: unknown[],
   accountId: string,
   summary: ImportSummary,
-  zipFilesByBase?: Map<string, ZipStreamEntry>
+  zipFilesByBase?: Map<string, ZipStreamEntry>,
+  zipCtx?: ChatGptZipContext
 ): Promise<void> {
   for (const item of items) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const conv = item as Record<string, unknown>;
+    if (!("mapping" in conv)) continue;
     const mapping = (conv.mapping as Record<string, Record<string, unknown>>) || {};
     const convId = String(conv.id || conv.conversation_id || "");
     const title = String(conv.title || "ChatGPT Conversation");
     const createdAt = tsIso(conv.create_time);
     const updatedAt = tsIso(conv.update_time || conv.create_time);
     const defaultModel = String(conv.default_model_slug || "").trim();
-    const gizmoId = String(conv.gizmo_id || "").trim();
+    const gizmoId = String(conv.gizmo_id || conv.conversation_template_id || "").trim();
     const gizmoName = String(conv.gizmo_name || "").trim();
     const projectName = gizmoName || (gizmoId ? `GPT/Project (${gizmoId})` : "");
 
@@ -916,27 +1220,210 @@ async function importChatGpt(
     const activeNodeIdSet = new Set<string>(activeChainIds);
     const orderedIds = activeChainIds.length > 0 ? activeChainIds : Array.from(nodesById.keys());
 
-    const messages: MessageInput[] = [];
-    const nodeIdToActiveSeq = new Map<string, number>();
+    const slots: ChatGptMessageSlot[] = [];
     const systemPromptParts: string[] = [];
     const customInstrParts: string[] = [];
+    const attachedFileIdsInConv = new Set<string>();
     let inferredModel = defaultModel;
+
+    let pendingThoughts: string[] = [];
+    let pendingRecap = "";
+    let pendingThoughtCitations: CitationItem[] = [];
+    let pendingThoughtCreatedAt = "";
+    let pendingThoughtModel = "";
+
+    const flushPendingThoughts = () => {
+      if (pendingThoughts.length === 0) {
+        pendingRecap = "";
+        pendingThoughtCitations = [];
+        pendingThoughtCreatedAt = "";
+        pendingThoughtModel = "";
+        return;
+      }
+      slots.push({
+        nodeIds: [],
+        msg: {
+          role: "assistant",
+          content: "",
+          created_at: pendingThoughtCreatedAt,
+          model_name: pendingThoughtModel || undefined,
+          attachments: [],
+        },
+        thoughts: pendingThoughts,
+        recap: pendingRecap,
+        thoughtCitations: pendingThoughtCitations,
+        isPlaceholder: false,
+      });
+      pendingThoughts = [];
+      pendingRecap = "";
+      pendingThoughtCitations = [];
+      pendingThoughtCreatedAt = "";
+      pendingThoughtModel = "";
+    };
 
     for (const nid of orderedIds) {
       const node = nodesById.get(nid);
       if (!node) continue;
-      const extracted = await extractChatGptNodeMessage(nid, node, zipFilesByBase);
+      const extracted = await extractChatGptNodeMessage(
+        nid,
+        node,
+        zipFilesByBase,
+        zipCtx,
+        attachedFileIdsInConv
+      );
       if (extracted.kind === "system" && extracted.text) {
         systemPromptParts.push(extracted.text);
       } else if (extracted.kind === "custom_instructions" && extracted.text) {
         customInstrParts.push(extracted.text);
-      } else if (extracted.kind === "message" && extracted.message) {
-        nodeIdToActiveSeq.set(nid, messages.length);
-        if (!inferredModel && extracted.message.model_name) {
-          inferredModel = extracted.message.model_name;
+      } else if (extracted.kind === "thought" && extracted.text) {
+        pendingThoughts.push(extracted.text);
+        if (!pendingThoughtCreatedAt && extracted.created_at) {
+          pendingThoughtCreatedAt = extracted.created_at;
         }
-        messages.push(extracted.message);
+        if (!pendingThoughtModel && extracted.model_name) {
+          pendingThoughtModel = extracted.model_name;
+        }
+        if (extracted.citations?.length) {
+          pendingThoughtCitations.push(...extracted.citations);
+        }
+      } else if (extracted.kind === "reasoning_recap") {
+        if (extracted.text) pendingRecap = extracted.text;
+        if (!pendingThoughtCreatedAt && extracted.created_at) {
+          pendingThoughtCreatedAt = extracted.created_at;
+        }
+        if (!pendingThoughtModel && extracted.model_name) {
+          pendingThoughtModel = extracted.model_name;
+        }
+      } else if (
+        (extracted.kind === "message" || extracted.kind === "empty_assistant_slot") &&
+        extracted.message
+      ) {
+        const msg = extracted.message;
+        if (msg.role === "user") {
+          flushPendingThoughts();
+          if (extracted.kind === "message") {
+            slots.push({
+              nodeIds: [nid],
+              msg,
+              thoughts: [],
+              recap: "",
+              thoughtCitations: [],
+              isPlaceholder: false,
+            });
+          }
+        } else {
+          slots.push({
+            nodeIds: [nid],
+            msg,
+            thoughts: pendingThoughts,
+            recap: pendingRecap,
+            thoughtCitations: pendingThoughtCitations,
+            isPlaceholder: extracted.kind === "empty_assistant_slot" && pendingThoughts.length === 0,
+          });
+          pendingThoughts = [];
+          pendingRecap = "";
+          pendingThoughtCitations = [];
+          pendingThoughtCreatedAt = "";
+          pendingThoughtModel = "";
+        }
       }
+    }
+    flushPendingThoughts();
+
+    // Recover orphaned ChatGPT Library generated images (e.g., GPT-5/6 image_gen outputs stripped from mapping)
+    const threadLibItems = convId ? zipCtx?.libraryByThreadId.get(convId) || [] : [];
+    for (const libItem of threadLibItems) {
+      if (!libItem.file_id || attachedFileIdsInConv.has(libItem.file_id)) continue;
+      const resolved = await resolveChatGptZipAttachment(
+        libItem.file_id,
+        { preferredName: libItem.file_name, preferredMime: libItem.mime_type },
+        zipCtx,
+        zipFilesByBase
+      );
+      if (!resolved) continue;
+      attachedFileIdsInConv.add(libItem.file_id);
+      attachedFileIdsInConv.add(path.posix.parse(path.posix.basename(resolved.entryName)).name);
+
+      let targetSlot: ChatGptMessageSlot | undefined;
+      if (libItem.origination_message_id) {
+        targetSlot = slots.find(
+          (s) => s.msg.platform_msg_id === libItem.origination_message_id
+        );
+      }
+      if (!targetSlot && libItem.created_at) {
+        const libMs = Date.parse(libItem.created_at);
+        if (Number.isFinite(libMs)) {
+          let bestDiff = 180 * 1000;
+          for (const s of slots) {
+            if (s.msg.role !== "assistant" || !s.msg.created_at) continue;
+            const sMs = Date.parse(s.msg.created_at);
+            if (!Number.isFinite(sMs)) continue;
+            const diff = Math.abs(sMs - libMs);
+            if (diff <= bestDiff) {
+              bestDiff = diff;
+              targetSlot = s;
+            }
+          }
+        }
+      }
+      if (targetSlot) {
+        targetSlot.msg.attachments = targetSlot.msg.attachments || [];
+        targetSlot.msg.attachments.push(resolved.attachment);
+        targetSlot.isPlaceholder = false;
+      } else {
+        const libMs = Date.parse(libItem.created_at || "");
+        const newSlot: ChatGptMessageSlot = {
+          nodeIds: [],
+          msg: {
+            role: "assistant",
+            content: "",
+            created_at: tsIso(libItem.created_at) || updatedAt || createdAt,
+            model_name: inferredModel || defaultModel || undefined,
+            attachments: [resolved.attachment],
+          },
+          thoughts: [],
+          recap: "",
+          thoughtCitations: [],
+          isPlaceholder: false,
+        };
+        let insertIdx = slots.length;
+        if (Number.isFinite(libMs)) {
+          insertIdx = slots.findIndex((s) => {
+            const sMs = Date.parse(String(s.msg.created_at || ""));
+            return Number.isFinite(sMs) && sMs > libMs;
+          });
+          if (insertIdx < 0) insertIdx = slots.length;
+        }
+        slots.splice(insertIdx, 0, newSlot);
+      }
+    }
+
+    const messages: MessageInput[] = [];
+    const nodeIdToActiveSeq = new Map<string, number>();
+    for (const slot of slots) {
+      if (slot.thoughts.length > 0) {
+        const recapSuffix = slot.recap ? ` (${slot.recap})` : "";
+        const thoughtBlock = `<details><summary>Thinking${recapSuffix}</summary>\n\n${slot.thoughts.join("\n\n")}\n\n</details>`;
+        const body = String(slot.msg.content || "").trim();
+        slot.msg.content = body ? `${thoughtBlock}\n\n${body}` : thoughtBlock;
+      }
+      if (slot.thoughtCitations.length > 0) {
+        slot.msg.citations = sanitizeCitations([
+          ...(slot.msg.citations || []),
+          ...slot.thoughtCitations,
+        ]);
+      }
+      const hasBody = Boolean(String(slot.msg.content || "").trim());
+      const hasAtt = Boolean(slot.msg.attachments && slot.msg.attachments.length > 0);
+      if (!hasBody && !hasAtt) continue;
+      const seqIdx = messages.length;
+      for (const nid of slot.nodeIds) {
+        nodeIdToActiveSeq.set(nid, seqIdx);
+      }
+      if (!inferredModel && slot.msg.model_name) {
+        inferredModel = slot.msg.model_name;
+      }
+      messages.push(slot.msg);
     }
 
     // Preserve ALL non-active branches (regenerated answers, edited prompts, sibling subtrees)
@@ -981,20 +1468,43 @@ async function importChatGpt(
         branchIds.reverse();
 
         const branchMsgs: BranchMessage[] = [];
+        let branchThoughts: string[] = [];
+        let branchRecap = "";
+        let branchThoughtCitations: CitationItem[] = [];
         for (const bid of branchIds) {
           const bNode = nodesById.get(bid);
           if (!bNode) continue;
           const ex = await extractChatGptNodeMessage(bid, bNode);
-          if (ex.kind === "message" && ex.message && ex.message.content) {
-            branchMsgs.push({
-              node_id: bid,
-              parent_node_id: bNode.parent ? String(bNode.parent) : undefined,
-              role: ex.message.role || "assistant",
-              content_md: ex.message.content,
-              created_at: ex.message.created_at || undefined,
-              model_name: ex.message.model_name,
-              citations: ex.message.citations,
-            });
+          if (ex.kind === "thought" && ex.text) {
+            branchThoughts.push(ex.text);
+            if (ex.citations?.length) branchThoughtCitations.push(...ex.citations);
+          } else if (ex.kind === "reasoning_recap" && ex.text) {
+            branchRecap = ex.text;
+          } else if (ex.kind === "message" && ex.message) {
+            let contentMd = ex.message.content;
+            if (ex.message.role !== "user" && branchThoughts.length > 0) {
+              const suffix = branchRecap ? ` (${branchRecap})` : "";
+              const block = `<details><summary>Thinking${suffix}</summary>\n\n${branchThoughts.join("\n\n")}\n\n</details>`;
+              contentMd = contentMd ? `${block}\n\n${contentMd}` : block;
+              branchThoughts = [];
+              branchRecap = "";
+            }
+            const mergedCits = sanitizeCitations([
+              ...(ex.message.citations || []),
+              ...(ex.message.role !== "user" ? branchThoughtCitations : []),
+            ]);
+            if (ex.message.role !== "user") branchThoughtCitations = [];
+            if (contentMd) {
+              branchMsgs.push({
+                node_id: bid,
+                parent_node_id: bNode.parent ? String(bNode.parent) : undefined,
+                role: ex.message.role || "assistant",
+                content_md: contentMd,
+                created_at: ex.message.created_at || undefined,
+                model_name: ex.message.model_name,
+                citations: mergedCits.length > 0 ? mergedCits : undefined,
+              });
+            }
           }
         }
 
@@ -1739,7 +2249,8 @@ async function dispatchAiJson(
   accountId: string,
   summary: ImportSummary,
   zipFilesByBase?: Map<string, ZipStreamEntry>,
-  entryMap?: Map<string, ZipStreamEntry>
+  entryMap?: Map<string, ZipStreamEntry>,
+  chatGptZipCtx?: ChatGptZipContext
 ): Promise<string | null> {
   const autoDetected = detectAiFormat(data);
   const detected =
@@ -1767,7 +2278,7 @@ async function dispatchAiJson(
 
   if (!Array.isArray(data)) return null;
   if (detected === "chatgpt") {
-    await importChatGpt(storage, data, accountId, summary, zipFilesByBase);
+    await importChatGpt(storage, data, accountId, summary, zipFilesByBase, chatGptZipCtx);
     return "chatgpt";
   }
   if (detected === "claude") {
@@ -1931,11 +2442,20 @@ export async function importArchiveFile(
           }
         }
 
+        const hasChatGptMeta =
+          zipFilesByBase.has("conversation_asset_file_names.json") ||
+          zipFilesByBase.has("library_files.json") ||
+          entries.some((e) => /^conversations(?:-\d+)?\.json$/i.test(path.posix.basename(e.entryName)));
+        const chatGptZipCtx = hasChatGptMeta
+          ? await buildChatGptZipContext(entries, zipFilesByBase)
+          : undefined;
+
         for (const entry of entries) {
           const base = path.posix.basename(entry.entryName);
           const low = entry.entryName.toLowerCase();
           if (!low.endsWith(".json") || base.startsWith(".")) continue;
           if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
+          if (CHATGPT_METADATA_JSON_NAMES.has(base.toLowerCase())) continue;
 
           let data: unknown;
           try {
@@ -1976,7 +2496,8 @@ export async function importArchiveFile(
                 acct,
                 summary,
                 zipFilesByBase,
-                entryMap
+                entryMap,
+                chatGptZipCtx
               );
               if (used) detectedSet.add(used);
             }

@@ -300,43 +300,105 @@
     return messages;
   }
 
+  const GOOGLE_AI_SKIP_LABELS =
+    /^(新對話|新增對話串|New chat|New thread|開始新對話|搜尋討論串|Search threads|新增筆記本|New notebook|筆電|Notebooks|最近的討論串|Recent threads|隱藏|展開|開啟側欄|關閉側欄|Open sidebar|Close sidebar|Expand sidebar|Collapse sidebar|設定|Settings|搜尋|Search|登入|Sign in|刪除|Delete|更多|More|顯示更多|載入更多|Show more|Load more|關閉|Close|返回|Back|歷史紀錄|History|AI 模式|AI Mode|全部|All|圖片|Images|影片|Videos|新聞|News|購物|Shopping|書籍|Books|航班|Flights|財經|Finance)$/i;
+
+  function isNonAiSearchHref(rawHref) {
+    if (!rawHref) return false;
+    const s = String(rawHref).trim();
+    if (!s) return false;
+    if (/\/webhp\b|[?&]source=lnms\b|[?&]tbm=/i.test(s)) return true;
+    if (/[?&]udm=(?!50(?:&|$))/i.test(s)) return true;
+    return !/[?&]udm=50(?:&|$)/i.test(s);
+  }
+
+  function isGoogleAiElementVisible(el) {
+    if (!el) return false;
+    if (el.getAttribute && el.getAttribute("aria-hidden") === "true") return false;
+    if (typeof el.closest === "function" && el.closest("[inert], [aria-hidden='true']")) {
+      return false;
+    }
+    if (typeof getComputedStyle === "function" && el.nodeType === 1) {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch (_) {}
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      const rect = el.getBoundingClientRect();
+      if (rect && typeof rect.width === "number" && typeof rect.height === "number") {
+        if (rect.width < 40 || rect.height < 16) return false;
+        if (typeof rect.left === "number" && rect.left > 440) return false;
+      }
+    }
+    return true;
+  }
+
   function collectGoogleAiSidebarThreads(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
     const rawEls = Array.from(
       doc.querySelectorAll(
-        "nav a, aside a, [role='navigation'] a, [role='navigation'] [role='listitem'], [role='navigation'] button, nav button, aside button, [data-thread-id], [data-conversation-id]"
+        [
+          "[data-xid='threads-list-root'] [data-thread-id]",
+          "[data-xid='threads-list-root'] [data-aim-thread-id]",
+          "#aim-lhs-panel-threads-view-container [data-thread-id]",
+          "[data-aim-thread-id]",
+          "[data-thread-id]",
+          "[data-conversation-id]",
+          "aside a[href*='udm=50']",
+          "[data-xid='aim-threads-view'] a[href*='udm=50']",
+          "[aria-label*='History'] a[href*='udm=50']",
+          "[aria-label*='紀錄'] a[href*='udm=50']",
+          "[aria-label*='記錄'] a[href*='udm=50']",
+          "nav a[href*='udm=50']",
+          "[role='navigation'] a[href*='udm=50']"
+        ].join(", ")
       )
     );
-    const SKIP_LABELS = /^(新對話|New chat|開始新對話|隱藏|展開|設定|Settings|搜尋|Search|登入|Sign in|刪除|Delete|更多|More|關閉|Close|返回|Back|歷史紀錄|History)$/i;
     const seenKeys = new Set();
     const items = [];
 
     for (let idx = 0; idx < rawEls.length; idx++) {
       const el = rawEls[idx];
-      if (typeof el.getBoundingClientRect === "function") {
-        const rect = el.getBoundingClientRect();
-        if ((rect.width > 0 || rect.height > 0) && (rect.width < 40 || rect.height < 16 || rect.left > 440)) {
-          continue;
-        }
-      }
+      if (!isGoogleAiElementVisible(el)) continue;
+      if (el.hasAttribute && el.hasAttribute("data-journey-id")) continue;
 
-      const href = (el.getAttribute && el.getAttribute("href")) || "";
+      const tagName = (el.tagName || "").toUpperCase();
+      const anchor = tagName === "A" ? el : (typeof el.closest === "function" ? el.closest("a[href]") : null);
+      const anchorHref = anchor && anchor.getAttribute ? (anchor.getAttribute("href") || "").trim() : "";
+      const href = ((el.getAttribute && el.getAttribute("href")) || anchorHref || "").trim();
+      if (href && isNonAiSearchHref(href)) continue;
+
       const aria = (el.getAttribute && (el.getAttribute("aria-label") || el.getAttribute("title"))) || "";
-      const threadId = (el.getAttribute && (el.getAttribute("data-thread-id") || el.getAttribute("data-conversation-id"))) || "";
+      const threadId = (
+        (el.getAttribute &&
+          (el.getAttribute("data-aim-thread-id") ||
+            el.getAttribute("data-thread-id") ||
+            el.getAttribute("data-conversation-id"))) ||
+        ""
+      ).trim();
       const visibleText = (el.textContent || "").trim().replace(/\s+/g, " ");
       const childImg = el.querySelector ? el.querySelector("img") : null;
       const imgAlt = childImg ? (childImg.getAttribute("alt") || "").trim() : "";
 
-      const isThreadLink = /udm=50/i.test(href) || Boolean(threadId);
-      const hasAttachmentThumb = Boolean(childImg) && (isThreadLink || Boolean(aria));
+      const isThreadHref =
+        Boolean(href) &&
+        /[?&]udm=50(?:&|$)/i.test(href) &&
+        /[?&](?:q|mtid|thread_id|cid)=/i.test(href);
+      const isThreadItem = Boolean(threadId) || isThreadHref;
+      if (!isThreadItem) continue;
 
-      const rawLabel = visibleText || aria || imgAlt || (threadId ? `討論串 ${threadId}` : "") || (isThreadLink ? `檔案/圖片對話 #${items.length + 1}` : "");
+      const rawLabel =
+        visibleText ||
+        aria ||
+        imgAlt ||
+        (threadId ? `討論串 ${threadId}` : "") ||
+        `檔案/圖片對話 #${items.length + 1}`;
       if (!rawLabel) continue;
-      if (SKIP_LABELS.test(rawLabel) || SKIP_LABELS.test(visibleText)) continue;
-      if (!isThreadLink && !hasAttachmentThumb && !aria && visibleText.length > 140) continue;
-      if (!isThreadLink && !hasAttachmentThumb && !aria && visibleText.length < 2) continue;
+      if (GOOGLE_AI_SKIP_LABELS.test(rawLabel) || GOOGLE_AI_SKIP_LABELS.test(visibleText)) continue;
 
-      const dedupKey = threadId || href || (aria ? `aria:${aria}` : `txt:${visibleText}:${idx}`);
-      if (seenKeys.has(dedupKey)) continue;
+      const dedupKey = threadId || href;
+      if (!dedupKey || seenKeys.has(dedupKey)) continue;
       seenKeys.add(dedupKey);
 
       items.push({
@@ -540,11 +602,115 @@
         }
         void maybeReconcileSidebar(adapter, accountId);
       } else if (resp && resp.queued) {
-        showSavedToast(`⏳ 後台未開，已暫存離線佇列 (${resp.queuedCount})`, "#b45309");
+        if (resp.authFailed) {
+          showSavedToast(`⚠ 後台驗證失敗 (${resp.httpStatus || "Auth"})，已暫存離線佇列 (${resp.queuedCount})`, "#dc2626");
+        } else {
+          showSavedToast(`⏳ 後台未開，已暫存離線佇列 (${resp.queuedCount})`, "#b45309");
+        }
       }
       return resp ? { ...resp, title, accountId } : { ok: false, reason: "no_background_response", title, accountId };
     } catch (err) {
       return { ok: false, error: String(err), title, accountId };
+    }
+  }
+
+  function findGoogleAiSidebarToggle(doc = document) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return null;
+    const candidates = doc.querySelectorAll(
+      "button[aria-label*='開啟側欄'], button[aria-label*='Open sidebar'], button[aria-label*='Expand sidebar'], button[aria-label*='展開側欄'], button[aria-label*='歷史']"
+    );
+    for (const btn of candidates) {
+      const label = (btn.getAttribute && btn.getAttribute("aria-label")) || "";
+      if (/關閉|close|collapse/i.test(label)) continue;
+      if (btn.getAttribute && btn.getAttribute("aria-hidden") === "true") continue;
+      if (typeof btn.closest === "function" && btn.closest("[inert], [aria-hidden='true']")) continue;
+      if (typeof btn.getBoundingClientRect === "function") {
+        const rect = btn.getBoundingClientRect();
+        if (!rect || rect.width < 16 || rect.height < 16) continue;
+      }
+      return btn;
+    }
+    return null;
+  }
+
+  async function ensureGoogleAiSidebarOpen(doc = document, maxWaitMs = 2500) {
+    if (collectGoogleAiSidebarThreads(doc).length > 0) return true;
+    const toggle = findGoogleAiSidebarToggle(doc);
+    if (!toggle) return false;
+    toggle.click();
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (collectGoogleAiSidebarThreads(doc).length > 0) return true;
+    }
+    return collectGoogleAiSidebarThreads(doc).length > 0;
+  }
+
+  function findGoogleAiSidebarScrollBox(doc = document) {
+    const listRoot = doc.querySelector("[data-xid='threads-list-root'], #aim-lhs-panel-threads-view-container");
+    let cur = listRoot;
+    while (cur && cur !== doc.body) {
+      if (typeof cur.scrollHeight === "number" && typeof cur.clientHeight === "number" && cur.scrollHeight > cur.clientHeight + 40) {
+        return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return doc.querySelector(".cIl10d") || null;
+  }
+
+  async function findLiveGoogleAiThreadElement(doc, item) {
+    const matchInCurrent = () => {
+      const currentItems = collectGoogleAiSidebarThreads(doc);
+      const found = currentItems.find(
+        (c) =>
+          (item.threadId && c.threadId === item.threadId) ||
+          (item.href && c.href === item.href) ||
+          c.key === item.key
+      );
+      return found ? found.el : null;
+    };
+
+    let target = matchInCurrent();
+    if (target) return target;
+
+    const scrollBox = findGoogleAiSidebarScrollBox(doc);
+    if (scrollBox) {
+      for (let step = 0; step < 12; step++) {
+        const nextTop = (scrollBox.scrollTop || 0) + 320;
+        if (nextTop > scrollBox.scrollHeight) break;
+        scrollBox.scrollTop = nextTop;
+        await new Promise((r) => setTimeout(r, 180));
+        target = matchInCurrent();
+        if (target) return target;
+      }
+    }
+
+    if (item.el && item.el.isConnected && isGoogleAiElementVisible(item.el)) {
+      return item.el;
+    }
+    return null;
+  }
+
+  async function waitForGoogleAiThreadSettle(prevUrl, targetThreadId) {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    await sleep(450);
+    const start = Date.now();
+    const minWaitMs = 1800;
+    const maxWaitMs = 4500;
+    while (Date.now() - start < maxWaitMs) {
+      const elapsed = Date.now() - start;
+      const streaming = Boolean(
+        window.AIArchiveAdapters &&
+          typeof window.AIArchiveAdapters.isPageStreaming === "function" &&
+          window.AIArchiveAdapters.isPageStreaming(document)
+      );
+      const urlMatched =
+        (targetThreadId && location.href.includes(targetThreadId)) ||
+        location.href !== prevUrl;
+      if (elapsed >= minWaitMs && !streaming && (urlMatched || elapsed >= 3200)) {
+        break;
+      }
+      await sleep(200);
     }
   }
 
@@ -555,8 +721,8 @@
       return { ok: false, reason: "not_google_ai_page" };
     }
 
-    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
+    await ensureGoogleAiSidebarOpen(document);
     const items = collectGoogleAiSidebarThreads(document);
 
     if (!items.length) {
@@ -571,10 +737,30 @@
     try {
       for (let i = 0; i < items.length; i++) {
         const item = items[i];
+        if (!adapter.match(location.href)) {
+          failed.push({ label: item.label, reason: "頁面已離開 Google AI 模式，已中止批次備份" });
+          break;
+        }
         showSavedToast(`⏳ 批次備份中 [${i + 1}/${items.length}] ${item.label.slice(0, 18)}...`, "#1d4ed8");
         try {
-          item.el.click();
-          await sleep(3200);
+          await ensureGoogleAiSidebarOpen(document);
+          const targetEl = await findLiveGoogleAiThreadElement(document, item);
+          if (!targetEl) {
+            failed.push({ label: item.label, reason: "側欄中已找不到該討論串項目" });
+            continue;
+          }
+          const href = (targetEl.getAttribute && targetEl.getAttribute("href")) || "";
+          if (href && isNonAiSearchHref(href)) {
+            skipped.push({ label: item.label, reason: "非 AI 模式討論串連結，已略過" });
+            continue;
+          }
+          const prevUrl = location.href;
+          targetEl.click();
+          await waitForGoogleAiThreadSettle(prevUrl, item.threadId);
+          if (!adapter.match(location.href)) {
+            failed.push({ label: item.label, reason: "點擊後離開 Google AI 模式，已中止批次備份" });
+            break;
+          }
           const res = await captureAndSend(true, accountId);
           if (res && (res.ok || res.queued)) {
             const st = (res.result && res.result.status) || (res.queued ? "queued" : "saved");

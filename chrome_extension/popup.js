@@ -56,15 +56,23 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   renderQueueStatus((stored.offlineQueue || []).length, stored.offlineQueueMeta);
 
-  if (btnFlushQueue) {
-    btnFlushQueue.addEventListener("click", () => {
-      statusMsg.textContent = "正在同步離線佇列...";
-      chrome.runtime.sendMessage({ type: "FLUSH_QUEUE" }, (res) => {
-        if (res) {
-          renderQueueStatus(res.remaining || 0, { droppedCount: 0, maxItems: 500 });
+  function flushQueueAndRender(prefix = "正在同步離線佇列...") {
+    statusMsg.textContent = prefix;
+    chrome.runtime.sendMessage({ type: "FLUSH_QUEUE" }, (res) => {
+      if (res) {
+        renderQueueStatus(res.remaining || 0, { droppedCount: 0, maxItems: 500 });
+        if (res.remaining > 0 && res.lastError) {
+          statusMsg.textContent = `同步中斷：已送出 ${res.flushed || 0} 筆，剩餘 ${res.remaining} 筆（${res.lastError}）`;
+        } else {
           statusMsg.textContent = `同步完成：已送出 ${res.flushed || 0} 筆，剩餘 ${res.remaining || 0} 筆`;
         }
-      });
+      }
+    });
+  }
+
+  if (btnFlushQueue) {
+    btnFlushQueue.addEventListener("click", () => {
+      flushQueueAndRender();
     });
   }
 
@@ -74,7 +82,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function checkHealth() {
     statusPill.textContent = "檢查中...";
-    chrome.runtime.sendMessage({ type: "CHECK_HEALTH" }, (res) => {
+    chrome.runtime.sendMessage({ type: "CHECK_HEALTH" }, async (res) => {
       if (res && res.apiBase) {
         resolvedApiBase = res.apiBase;
         if (!apiBaseInput.value.trim()) {
@@ -82,8 +90,20 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
       }
       if (res && res.online) {
-        statusPill.textContent = "後台已連線";
-        statusPill.className = "pill online";
+        if (res.authOk === false) {
+          statusPill.textContent = "驗證未授權";
+          statusPill.className = "pill offline";
+          statusMsg.textContent = res.authError
+            ? `後台已連線但驗證失敗：${res.authError}`
+            : `後台已連線但擴充功能未獲授權 (HTTP ${res.authStatus || 401})，請至 Dashboard「儲存設定」核對擴充 ID 或 API Token。`;
+        } else {
+          statusPill.textContent = "後台已連線";
+          statusPill.className = "pill online";
+          const latest = await chrome.storage.local.get({ offlineQueue: [] });
+          if (Array.isArray(latest.offlineQueue) && latest.offlineQueue.length > 0) {
+            flushQueueAndRender("已連線並授權，正在自動同步離線佇列...");
+          }
+        }
       } else {
         statusPill.textContent = "後台未啟動";
         statusPill.className = "pill offline";
@@ -103,6 +123,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const val = apiTokenInput.value.trim();
       await chrome.storage.local.set({ apiToken: val });
       statusMsg.textContent = val ? "已儲存手動 API Token" : "已切回自動配對本機 Token";
+      checkHealth();
     });
   }
 
@@ -214,8 +235,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           const acct = (res.result && res.result.account_id) || accountIdInput.value.trim();
           statusMsg.textContent = `同步成功 (${st} · 帳號：${acct})`;
         } else if (res && res.queued) {
-          queueCount.textContent = `${res.queuedCount} 筆`;
-          statusMsg.textContent = "後台未啟動，已先存入離線佇列！";
+          renderQueueStatus(res.queuedCount, { droppedCount: res.droppedCount || 0, maxItems: 500 });
+          statusMsg.textContent = res.authFailed
+            ? `後台驗證失敗 (${res.httpStatus || "Auth"})，已暫存離線佇列！`
+            : "後台未啟動，已先存入離線佇列！";
         } else {
           statusMsg.textContent = "未偵測到對話內容：" + ((res && (res.reason || res.error)) || "unknown");
         }

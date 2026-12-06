@@ -9,6 +9,7 @@ import {
   PLATFORM_LABELS,
   sanitizeAccountId,
   shortHash,
+  sniffMimeFromBytes,
   utcNowIso,
 } from "./storage.ts";
 import type {
@@ -424,11 +425,27 @@ function scanAssetsForRebuild(assetsDir: string): Array<{
               ? stem.toLowerCase()
               : crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
           const thumbCandidate = path.join(assetsDir, "thumbs", `${sha256}.webp`);
+          let mime = guessMimeFromFilename(entry.name);
+          if (mime === "application/octet-stream") {
+            try {
+              const fd = fs.openSync(full, "r");
+              try {
+                const head = Buffer.alloc(Math.min(8192, stat.size));
+                const bytesRead = fs.readSync(fd, head, 0, head.length, 0);
+                const sniffed = sniffMimeFromBytes(head.subarray(0, bytesRead));
+                if (sniffed) mime = sniffed.mime;
+              } finally {
+                fs.closeSync(fd);
+              }
+            } catch {
+              // keep fallback mime
+            }
+          }
           results.push({
             sha256,
             relpath: `_assets/${rel.replace(/\\/g, "/")}`,
             thumb_relpath: fs.existsSync(thumbCandidate) ? `_assets/thumbs/${sha256}.webp` : "",
-            mime: guessMimeFromFilename(entry.name),
+            mime,
             size_bytes: stat.size,
             created_at: stat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z"),
           });

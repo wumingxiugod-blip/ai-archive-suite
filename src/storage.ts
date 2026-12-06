@@ -133,6 +133,25 @@ export function sniffMimeFromBytes(rawBytes: Buffer): { mime: string; ext: strin
     }
   }
   if (rawBytes[0] === 0x50 && rawBytes[1] === 0x4b && rawBytes[2] === 0x03 && rawBytes[3] === 0x04) {
+    const headAscii = rawBytes.subarray(0, Math.min(rawBytes.length, 8192)).toString("latin1");
+    if (headAscii.includes("word/")) {
+      return {
+        mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ext: ".docx",
+      };
+    }
+    if (headAscii.includes("xl/")) {
+      return {
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ext: ".xlsx",
+      };
+    }
+    if (headAscii.includes("ppt/")) {
+      return {
+        mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ext: ".pptx",
+      };
+    }
     return { mime: "application/zip", ext: ".zip" };
   }
   return null;
@@ -155,8 +174,19 @@ const EXT_TO_MIME: Record<string, string> = {
   ".m4a": "audio/mp4",
   ".aac": "audio/aac",
   ".pdf": "application/pdf",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".doc": "application/msword",
+  ".xls": "application/vnd.ms-excel",
+  ".csv": "text/csv",
+  ".md": "text/markdown",
   ".txt": "text/plain",
   ".json": "application/json",
+  ".xml": "application/xml",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".zip": "application/zip",
 };
 
 const MIME_TO_EXT: Record<string, string> = {
@@ -174,8 +204,18 @@ const MIME_TO_EXT: Record<string, string> = {
   "audio/mp4": ".m4a",
   "audio/aac": ".aac",
   "application/pdf": ".pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "application/msword": ".doc",
+  "application/vnd.ms-excel": ".xls",
+  "text/csv": ".csv",
+  "text/markdown": ".md",
   "text/plain": ".txt",
   "application/json": ".json",
+  "application/xml": ".xml",
+  "text/html": ".html",
+  "application/zip": ".zip",
 };
 
 export interface AttachmentInput {
@@ -648,15 +688,23 @@ export function guessMimeFromFilename(filename: string): string {
   return EXT_TO_MIME[ext] || "application/octet-stream";
 }
 
+const GENERIC_CONTAINER_EXTS = new Set(["dat", "bin", "tmp", "raw", "octet"]);
+
 function guessExtension(mime: string, filename = ""): string {
+  const normalizedMime = (mime || "").split(";")[0].trim().toLowerCase();
+  const mimeExt = MIME_TO_EXT[normalizedMime];
   if (filename && filename.includes(".")) {
     const ext = filename.split(".").pop()?.toLowerCase() || "";
     if (ext.length >= 1 && ext.length <= 5 && /^[a-z0-9]+$/.test(ext)) {
-      return `.${ext}`;
+      if (!GENERIC_CONTAINER_EXTS.has(ext)) {
+        const extMime = EXT_TO_MIME[`.${ext}`];
+        if (!normalizedMime || normalizedMime === "application/octet-stream" || !extMime || extMime === normalizedMime) {
+          return `.${ext}`;
+        }
+      }
     }
   }
-  const normalizedMime = (mime || "").split(";")[0].trim().toLowerCase();
-  return MIME_TO_EXT[normalizedMime] || ".bin";
+  return mimeExt || ".bin";
 }
 
 function normalizeForLooseMatch(text: string): string {
@@ -843,6 +891,7 @@ export class ArchiveStorage {
   }
 
   private initDb(): void {
+    this.db.exec("PRAGMA busy_timeout=5000;");
     this.db.exec("PRAGMA journal_mode=WAL;");
     this.db.exec("PRAGMA foreign_keys=ON;");
 
@@ -1017,12 +1066,25 @@ export class ArchiveStorage {
   }
 
   private ensureSchemaVersion(): void {
+    const existingRows = this.db
+      .prepare("SELECT version FROM schema_meta")
+      .all() as Array<{ version: number }>;
+    const applied = new Set(existingRows.map((r) => Number(r.version)));
+    const userVerRow = this.db.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined;
+    const allMigrationsApplied = SCHEMA_MIGRATIONS.every((m) => applied.has(m.version));
+    if (allMigrationsApplied && Number(userVerRow?.user_version || 0) === ARCHIVE_SCHEMA_VERSION) {
+      return;
+    }
     const now = utcNowIso();
     const ins = this.db.prepare(
       "INSERT OR IGNORE INTO schema_meta (version, applied_at, summary) VALUES (?, ?, ?)"
     );
     for (const m of SCHEMA_MIGRATIONS) {
-      ins.run(m.version, now, m.summary);
+      if (!applied.has(m.version)) {
+        ins.run(m.version, now, m.summary);
+      }
     }
     this.db.exec(`PRAGMA user_version = ${ARCHIVE_SCHEMA_VERSION};`);
   }
@@ -1319,8 +1381,17 @@ export class ArchiveStorage {
       (filename ? guessMimeFromFilename(filename) : "") ||
       sniffed?.mime ||
       "application/octet-stream";
-    let storedMime =
-      originalMime === "application/octet-stream" && sniffed ? sniffed.mime : originalMime;
+    let storedMime = originalMime;
+    if (!storedMime || storedMime === "application/octet-stream") {
+      storedMime = sniffed?.mime || "application/octet-stream";
+    } else if (
+      sniffed &&
+      sniffed.mime !== "application/zip" &&
+      storedMime !== sniffed.mime &&
+      (storedMime.startsWith("image/") || storedMime.startsWith("audio/"))
+    ) {
+      storedMime = sniffed.mime;
+    }
     let ext = guessExtension(storedMime, filename);
     let width = 0;
     let height = 0;

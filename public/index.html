@@ -837,8 +837,8 @@
     }
 
     function hydrateAuthenticatedAssets(container) {
-      container.querySelectorAll("img[data-asset-path]").forEach(async (img) => {
-        const assetPath = img.getAttribute("data-asset-path");
+      container.querySelectorAll("img[data-asset-path], audio[data-asset-path]").forEach(async (mediaEl) => {
+        const assetPath = mediaEl.getAttribute("data-asset-path");
         if (!assetPath) return;
         try {
           const res = await fetch(`/api/assets/${encodeURI(assetPath)}`, { headers: authHeaders() });
@@ -846,7 +846,7 @@
           const blob = await res.blob();
           const objUrl = URL.createObjectURL(blob);
           activeAssetObjectUrls.push(objUrl);
-          img.src = objUrl;
+          mediaEl.src = objUrl;
         } catch (_) {}
       });
       container.querySelectorAll("button[data-asset-download]").forEach((btn) => {
@@ -858,7 +858,7 @@
       });
     }
 
-    function renderMarkdown(md) {
+    function renderMarkdown(md, depth = 0) {
       let text = String(md || "");
       const codeBlocks = [];
       text = text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
@@ -866,6 +866,16 @@
         codeBlocks.push(`<pre><code class="lang-${escapeHtml(lang)}">${escapeHtml(code)}</code></pre>`);
         return `@@CODEBLOCK_${idx}@@`;
       });
+      const detailBlocks = [];
+      if (depth < 2) {
+        text = text.replace(/<details>\s*<summary>([\s\S]*?)<\/summary>([\s\S]*?)<\/details>/gi, (_, summaryTxt, bodyTxt) => {
+          const idx = detailBlocks.length;
+          const cleanSummary = escapeHtml(String(summaryTxt || "").trim());
+          const renderedBody = renderMarkdown(String(bodyTxt || "").trim(), depth + 1);
+          detailBlocks.push(`<details class="sys-prompt-box" style="margin:6px 0;"><summary>${cleanSummary}</summary><div style="margin-top:8px;">${renderedBody}</div></details>`);
+          return `@@DETAILS_${idx}@@`;
+        });
+      }
       text = escapeHtml(text);
       text = text.replace(/!\[([^\]]*)\]\((?:(?:\.\.\/)+)?(_assets\/[^)]+)\)/g, (_, alt, p) => {
         return `<img data-asset-path="${p}" alt="${alt}" loading="lazy" />`;
@@ -876,6 +886,7 @@
       text = text.replace(/^## (.+)$/gm, "<h3>$1</h3>");
       text = text.replace(/^# (.+)$/gm, "<h2>$1</h2>");
       text = text.split(/\n{2,}/).map(p => `<p>${p.replace(/\n/g, "<br>")}</p>`).join("");
+      detailBlocks.forEach((html, idx) => { text = text.replace(`@@DETAILS_${idx}@@`, html); });
       codeBlocks.forEach((html, idx) => { text = text.replace(`@@CODEBLOCK_${idx}@@`, html); });
       return text;
     }
@@ -1095,6 +1106,8 @@
           if (a.relpath && !(m.content_md || "").includes(a.relpath)) {
             if (String(a.mime || "").startsWith("image/")) {
               attHtml += `<img data-asset-path="${escapeHtml(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
+            } else if (String(a.mime || "").startsWith("audio/")) {
+              attHtml += `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"><audio controls preload="metadata" data-asset-path="${escapeHtml(a.relpath)}" style="max-width:100%;"></audio><div><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'audio')}" style="font-size:12px;">🎵 下載 ${escapeHtml(a.alt || a.relpath)}</button></div></div>`;
             } else {
               attHtml += `<div style="margin-top:6px;"><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'attachment')}" style="font-size:12px;">📎 下載 ${escapeHtml(a.alt || a.relpath)}</button></div>`;
             }

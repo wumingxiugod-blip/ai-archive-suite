@@ -1,11 +1,15 @@
-# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
+﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
 # Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
+
+param([string]$ProjectDir = "")
 
 $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 
-$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+if ([string]::IsNullOrWhiteSpace($ProjectDir)) {
+    $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+}
 $LogDir = Join-Path $ProjectDir "logs"
 if (!(Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir | Out-Null }
 $LogFile = Join-Path $LogDir "daemon.log"
@@ -17,7 +21,7 @@ $ApiToken = ""
 function Reload-LocalConfig {
     if (Test-Path $ConfigPath) {
         try {
-            $cfg = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+            $cfg = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             if ($cfg.port) { $script:Port = [int]$cfg.port }
             if ($cfg.api_token) { $script:ApiToken = [string]$cfg.api_token }
         } catch {}
@@ -26,21 +30,52 @@ function Reload-LocalConfig {
 Reload-LocalConfig
 $BaseUrl = "http://127.0.0.1:$Port"
 
-# Prevent duplicate tray instances using a named mutex
+# Prevent duplicate tray instances using a named mutex (fallback to Local\ if Global\ is denied)
 $mutexName = "Global\AIArchiveSuiteTrayDaemon_$Port"
 $createdNew = $false
-$mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+$mutex = $null
+try {
+    $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+} catch {
+    $mutex = $null
+}
+if (-not $mutex) {
+    $mutexName = "Local\AIArchiveSuiteTrayDaemon_$Port"
+    try {
+        $mutex = New-Object System.Threading.Mutex($true, $mutexName, [ref]$createdNew)
+    } catch {
+        $createdNew = $true
+    }
+}
 if (-not $createdNew) {
     exit 0
 }
 
 $script:ServerProc = $null
+$script:AttachedExternal = $false
 $script:Stopping = $false
 $script:LastAlertFingerprint = ""
 
 function Write-Log($msg) {
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
-    Add-Content -Path $LogFile -Value "[$ts] $msg"
+    Add-Content -Path $LogFile -Value "[$ts] $msg" -Encoding UTF8
+}
+
+function Test-ArchiveHealth {
+    try {
+        $h = Invoke-RestMethod -Uri "$BaseUrl/api/health" -Method GET -TimeoutSec 2 -ErrorAction Stop
+        return ($h -and $h.status -eq "ok")
+    } catch {
+        return $false
+    }
+}
+
+function Get-ListeningServerPid {
+    try {
+        $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($conn -and $conn.OwningProcess -gt 0) { return [int]$conn.OwningProcess }
+    } catch {}
+    return 0
 }
 
 function Invoke-ArchiveApi($method, $endpoint) {
@@ -52,6 +87,12 @@ function Invoke-ArchiveApi($method, $endpoint) {
 
 function Start-ArchiveServer {
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) { return }
+    if (Test-ArchiveHealth) {
+        $script:AttachedExternal = $true
+        Write-Log "Detected running AI Archive Suite server on $BaseUrl; attached tray monitor."
+        return
+    }
+    $script:AttachedExternal = $false
     Write-Log "Starting AI Archive Suite Node.js server on $BaseUrl ..."
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
@@ -63,13 +104,26 @@ function Start-ArchiveServer {
     $script:ServerProc = [System.Diagnostics.Process]::Start($psi)
 }
 
-function Stop-ArchiveServer {
-    $script:Stopping = $true
+function Stop-RunningServerProcess {
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
         try {
             & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
         } catch {}
+        $script:ServerProc = $null
+    } elseif ($script:AttachedExternal) {
+        $extPid = Get-ListeningServerPid
+        if ($extPid -gt 0) {
+            try {
+                & taskkill /PID $extPid /T /F | Out-Null
+            } catch {}
+        }
+        $script:AttachedExternal = $false
     }
+}
+
+function Stop-ArchiveServer {
+    $script:Stopping = $true
+    Stop-RunningServerProcess
     Write-Log "AI Archive Suite server stopped by user."
 }
 
@@ -142,9 +196,7 @@ $itemLog.Add_Click({ if (Test-Path $LogFile) { Start-Process notepad.exe $LogFil
 $itemRestart = $menu.Items.Add("重新啟動背景服務")
 $itemRestart.Add_Click({
     Write-Log "Manual restart requested."
-    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
-        & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
-    }
+    Stop-RunningServerProcess
     Start-Sleep -Milliseconds 600
     Start-ArchiveServer
     $tray.ShowBalloonTip(2500, "AI Archive Suite", "背景封存服務已重新啟動。", [System.Windows.Forms.ToolTipIcon]::Info)
@@ -172,7 +224,13 @@ $timer = New-Object System.Windows.Forms.Timer
 $timer.Interval = 15000
 $timer.Add_Tick({
     if (-not $script:Stopping) {
-        if (-not $script:ServerProc -or $script:ServerProc.HasExited) {
+        if ($script:AttachedExternal) {
+            if (-not (Test-ArchiveHealth)) {
+                Write-Log "Attached external server stopped responding. Starting managed server..."
+                $script:AttachedExternal = $false
+                Start-ArchiveServer
+            }
+        } elseif (-not $script:ServerProc -or $script:ServerProc.HasExited) {
             Write-Log "Server process exited unexpectedly. Auto-restarting..."
             Start-ArchiveServer
         }

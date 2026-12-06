@@ -84,27 +84,57 @@ async function getCandidateBases() {
   return candidates;
 }
 
-async function resolveApiToken(base, forceRefresh = false) {
+let activeFlushPromise = null;
+
+function createHttpError(message, httpStatus = 0, authFailed = false) {
+  const err = new Error(message);
+  err.httpStatus = httpStatus;
+  err.authFailed = authFailed;
+  return err;
+}
+
+async function resolveApiTokenDetails(base, forceRefresh = false) {
   const stored = await chrome.storage.local.get({ apiToken: "", cachedTokens: {} });
   if (stored.apiToken && stored.apiToken.trim()) {
-    return stored.apiToken.trim();
+    return { token: stored.apiToken.trim(), manual: true, status: 200, error: "" };
   }
   const cacheMap = stored.cachedTokens || {};
   if (!forceRefresh && cacheMap[base]) {
-    return cacheMap[base];
+    return { token: cacheMap[base], manual: false, status: 200, error: "" };
   }
   try {
-    const res = await fetch(`${base}/api/auth/token`, { method: "GET" });
+    // MV3 extensions with host_permissions only include Origin header on non-GET/HEAD requests
+    let res = await fetch(`${base}/api/auth/token`, { method: "POST" });
+    if (res.status === 404 || res.status === 405) {
+      res = await fetch(`${base}/api/auth/token`, { method: "GET" });
+    }
     if (res.ok) {
       const data = await res.json();
       if (data && data.api_token) {
         cacheMap[base] = String(data.api_token);
         await chrome.storage.local.set({ cachedTokens: cacheMap });
-        return cacheMap[base];
+        return { token: cacheMap[base], manual: false, status: res.status, error: "" };
       }
     }
-  } catch (_) {}
-  return "";
+    let detail = "";
+    try {
+      const errBody = await res.json();
+      if (errBody && errBody.detail) detail = String(errBody.detail);
+    } catch (_) {}
+    return {
+      token: "",
+      manual: false,
+      status: res.status,
+      error: detail || `HTTP ${res.status}`
+    };
+  } catch (err) {
+    return { token: "", manual: false, status: 0, error: String(err) };
+  }
+}
+
+async function resolveApiToken(base, forceRefresh = false) {
+  const info = await resolveApiTokenDetails(base, forceRefresh);
+  return info.token;
 }
 
 async function resolveWorkingApiBase() {
@@ -118,15 +148,31 @@ async function resolveWorkingApiBase() {
       if (res.ok) {
         const data = await res.json();
         await chrome.storage.local.set({ lastWorkingApiBase: base });
-        await resolveApiToken(base, false);
-        return { online: true, apiBase: base, data };
+        const auth = await resolveApiTokenDetails(base, true);
+        let authOk = Boolean(auth.token);
+        let authStatus = auth.status || (authOk ? 200 : 401);
+        let authError = auth.error || "";
+        if (authOk && auth.manual) {
+          try {
+            const verifyRes = await fetch(`${base}/api/life-stages`, {
+              method: "GET",
+              headers: { "X-Archive-Token": auth.token }
+            });
+            if (!verifyRes.ok) {
+              authOk = false;
+              authStatus = verifyRes.status;
+              authError = `手動 API Token 驗證失敗 (HTTP ${verifyRes.status})`;
+            }
+          } catch (_) {}
+        }
+        return { online: true, authOk, authStatus, authError, apiBase: base, data };
       }
     } catch (_) {
       // try next candidate
     }
   }
   const { apiBase } = await chrome.storage.local.get({ apiBase: "" });
-  return { online: false, apiBase: normalizeBase(apiBase || DEFAULT_API_BASE), data: null };
+  return { online: false, authOk: false, authStatus: 0, authError: "", apiBase: normalizeBase(apiBase || DEFAULT_API_BASE), data: null };
 }
 
 async function postJsonToDaemon(endpointPath, payload) {
@@ -135,40 +181,59 @@ async function postJsonToDaemon(endpointPath, payload) {
 
   for (const base of candidates) {
     try {
-      let token = await resolveApiToken(base, false);
+      let auth = await resolveApiTokenDetails(base, false);
+      if (!auth.token) {
+        if (auth.status > 0) {
+          const isAuth = auth.status === 401 || auth.status === 403;
+          throw createHttpError(auth.error || `HTTP ${auth.status}`, auth.status, isAuth);
+        }
+        throw createHttpError(auth.error || "Daemon unreachable", 0, false);
+      }
+
       let res = await fetch(`${base}${endpointPath}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(token ? { "X-Archive-Token": token } : {})
+          "X-Archive-Token": auth.token
         },
         body: JSON.stringify(payload)
       });
 
-      if (res.status === 401) {
-        token = await resolveApiToken(base, true);
-        if (token) {
+      if (res.status === 401 && !auth.manual) {
+        auth = await resolveApiTokenDetails(base, true);
+        if (auth.token) {
           res = await fetch(`${base}${endpointPath}`, {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "X-Archive-Token": token
+              "X-Archive-Token": auth.token
             },
             body: JSON.stringify(payload)
           });
+        } else if (auth.status > 0) {
+          const isAuth = auth.status === 401 || auth.status === 403;
+          throw createHttpError(auth.error || `HTTP ${auth.status}`, auth.status, isAuth);
         }
       }
 
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        let detail = "";
+        try {
+          const errBody = await res.json();
+          if (errBody && errBody.detail) detail = String(errBody.detail);
+        } catch (_) {}
+        const isAuth = res.status === 401 || res.status === 403;
+        throw createHttpError(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`, res.status, isAuth);
       }
       await chrome.storage.local.set({ lastWorkingApiBase: base });
       return await res.json();
     } catch (err) {
-      lastErr = err;
+      if (!lastErr || !lastErr.authFailed || (err && (err.authFailed || (err.httpStatus && err.httpStatus > 0)))) {
+        lastErr = err;
+      }
     }
   }
-  throw lastErr || new Error("Daemon unreachable");
+  throw lastErr || createHttpError("Daemon unreachable", 0, false);
 }
 
 async function enqueueOffline(payload) {
@@ -200,38 +265,66 @@ async function enqueueOffline(payload) {
   return { queuedCount: queue.length, droppedCount: meta.droppedCount || 0, maxItems: MAX_QUEUE_ITEMS };
 }
 
-async function flushOfflineQueue() {
+async function flushOfflineQueueInternal() {
   const data = await chrome.storage.local.get({
     [QUEUE_KEY]: [],
     [QUEUE_META_KEY]: { droppedCount: 0, lastDropAt: "", maxItems: MAX_QUEUE_ITEMS }
   });
   const queue = Array.isArray(data[QUEUE_KEY]) ? data[QUEUE_KEY] : [];
-  if (!queue.length) return { flushed: 0, remaining: 0 };
+  if (!queue.length) return { flushed: 0, remaining: 0, lastError: "", authFailed: false, httpStatus: 0 };
 
   const remaining = [];
   let flushed = 0;
-  for (const rawItem of queue) {
+  let lastError = "";
+  let authFailed = false;
+  let httpStatus = 0;
+  for (let i = 0; i < queue.length; i++) {
+    const rawItem = queue[i];
     const clean = { ...rawItem };
     delete clean.__fp;
     delete clean.__queued_at;
     try {
       await postJsonToDaemon("/api/ingest", clean);
       flushed++;
-    } catch (_) {
+    } catch (err) {
+      lastError = err && err.message ? err.message : String(err);
+      authFailed = Boolean(err && err.authFailed);
+      httpStatus = (err && err.httpStatus) || 0;
+      if (!httpStatus || authFailed) {
+        remaining.push(...queue.slice(i));
+        break;
+      }
       remaining.push(rawItem);
     }
   }
+  const prevMeta = data[QUEUE_META_KEY] || { droppedCount: 0, lastDropAt: "", maxItems: MAX_QUEUE_ITEMS };
   const nextMeta =
     remaining.length === 0
       ? { droppedCount: 0, lastDropAt: "", maxItems: MAX_QUEUE_ITEMS }
-      : { ...(data[QUEUE_META_KEY] || {}), maxItems: MAX_QUEUE_ITEMS };
-  await chrome.storage.local.set({ [QUEUE_KEY]: remaining, [QUEUE_META_KEY]: nextMeta });
-  if (remaining.length === 0) {
-    try {
-      chrome.action.setBadgeText({ text: "" });
-    } catch (_) {}
+      : { ...prevMeta, maxItems: MAX_QUEUE_ITEMS };
+  const storagePatch = { [QUEUE_KEY]: remaining, [QUEUE_META_KEY]: nextMeta };
+  if (flushed > 0) {
+    storagePatch.lastSyncAt = new Date().toISOString();
   }
-  return { flushed, remaining: remaining.length };
+  await chrome.storage.local.set(storagePatch);
+  try {
+    if (remaining.length === 0) {
+      chrome.action.setBadgeText({ text: "" });
+    } else if ((nextMeta.droppedCount || 0) > 0 || remaining.length >= Math.floor(MAX_QUEUE_ITEMS * 0.8)) {
+      chrome.action.setBadgeText({ text: "!" });
+      chrome.action.setBadgeBackgroundColor({ color: "#dc2626" });
+    }
+  } catch (_) {}
+  return { flushed, remaining: remaining.length, lastError, authFailed, httpStatus };
+}
+
+function flushOfflineQueue() {
+  if (!activeFlushPromise) {
+    activeFlushPromise = flushOfflineQueueInternal().finally(() => {
+      activeFlushPromise = null;
+    });
+  }
+  return activeFlushPromise;
 }
 
 async function fetchImageAsDataUrl(url) {
@@ -271,13 +364,17 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
         })
         .catch(async (err) => {
           const qInfo = await enqueueOffline(msg.payload);
-          setTabBadge(tabId, qInfo.droppedCount > 0 ? "!" : "Q", qInfo.droppedCount > 0 ? "#dc2626" : "#d97706");
+          const httpStatus = (err && err.httpStatus) || 0;
+          const authFailed = Boolean(err && err.authFailed);
+          setTabBadge(tabId, qInfo.droppedCount > 0 || authFailed ? "!" : "Q", qInfo.droppedCount > 0 || authFailed ? "#dc2626" : "#d97706");
           sendResponse({
             ok: false,
             queued: true,
             queuedCount: qInfo.queuedCount,
             droppedCount: qInfo.droppedCount,
-            error: String(err)
+            httpStatus,
+            authFailed,
+            error: (err && err.message) || String(err)
           });
         });
       return true;
@@ -312,5 +409,13 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { compactOfflineQueue, snapshotFingerprint, MAX_QUEUE_ITEMS };
+  module.exports = {
+    compactOfflineQueue,
+    snapshotFingerprint,
+    resolveApiTokenDetails,
+    resolveApiToken,
+    postJsonToDaemon,
+    flushOfflineQueue,
+    MAX_QUEUE_ITEMS
+  };
 }

@@ -3562,5 +3562,653 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     storage.close();
   });
+
+  it("Google AI Mode Regression: collectGoogleAiSidebarThreads ignores top nav /webhp/source=lnms tabs, inert & notebook buttons; adapter handles mtid & data-scope-id='turn'", () => {
+    // 1) Simulate Google AI Mode DOM where top [role="navigation"] has "全部" (/search?...source=lnms... -> /webhp)
+    //    and sidebar has inert/empty/notebook buttons plus 1 real visible thread button
+    const makeMockEl = (opts: {
+      tagName?: string;
+      href?: string;
+      textContent?: string;
+      ariaLabel?: string;
+      threadId?: string;
+      journeyId?: string;
+      rect?: { left: number; top?: number; width: number; height: number };
+      inertAncestor?: boolean;
+      ariaHidden?: string;
+    }) => ({
+      tagName: opts.tagName || "BUTTON",
+      nodeType: 1,
+      textContent: opts.textContent ?? "",
+      getAttribute: (name: string) => {
+        if (name === "href") return opts.href ?? "";
+        if (name === "aria-label") return opts.ariaLabel ?? "";
+        if (name === "data-thread-id") return opts.threadId ?? "";
+        if (name === "data-journey-id") return opts.journeyId ?? "";
+        if (name === "aria-hidden") return opts.ariaHidden ?? "";
+        return "";
+      },
+      hasAttribute: (name: string) => {
+        if (name === "data-journey-id") return Boolean(opts.journeyId);
+        if (name === "data-thread-id") return opts.threadId !== undefined;
+        return false;
+      },
+      closest: (sel: string) => {
+        if (sel.includes("[inert]") && opts.inertAncestor) return {};
+        if (sel.includes("a[href]") && (opts.tagName === "A" || opts.href)) {
+          return { getAttribute: (n: string) => (n === "href" ? opts.href || "" : "") };
+        }
+        return null;
+      },
+      querySelector: () => null,
+      getBoundingClientRect: () => opts.rect || { left: 9, top: 472, width: 237, height: 40 },
+    });
+
+    const topAllTabVisible = makeMockEl({
+      tagName: "A",
+      href: "/search?sca_esv=fa2e&aep=11&prmd=ivns&sxsrf=abc:123&source=lnms&sa=X&ved=2ahUKEw0pQJegQIChAF",
+      textContent: "全部",
+      rect: { left: 133, top: 26, width: 52, height: 48 },
+    });
+    const topAllTabCollapsed = makeMockEl({
+      tagName: "A",
+      href: "https://www.google.com/webhp?sca_esv=fa2e&aep=11&source=lnms&sa=X&ved=2ahUKEw0pQJegQIChAF",
+      textContent: "全部",
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    const bareAiModeTab = makeMockEl({
+      tagName: "A",
+      href: "/search?udm=50&aep=11",
+      textContent: "AI 模式",
+      rect: { left: 64, top: 26, width: 69, height: 48 },
+    });
+    const emptyThreadHidden = makeMockEl({
+      tagName: "BUTTON",
+      threadId: "",
+      textContent: "",
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+    });
+    const inertThread = makeMockEl({
+      tagName: "BUTTON",
+      threadId: "inert-thread-999",
+      textContent: "Collapsed Inert Thread",
+      rect: { left: 0, top: 0, width: 0, height: 0 },
+      inertAncestor: true,
+    });
+    const notebookBtn = makeMockEl({
+      tagName: "BUTTON",
+      journeyId: "nb-123",
+      textContent: "Untitled notebook",
+      rect: { left: 9, top: 340, width: 242, height: 40 },
+    });
+    const closeSidebarBtn = makeMockEl({
+      tagName: "BUTTON",
+      ariaLabel: "關閉側欄",
+      textContent: "",
+      rect: { left: 209, top: 26, width: 40, height: 48 },
+    });
+    const realThreadBtn = makeMockEl({
+      tagName: "BUTTON",
+      threadId: "2LsUa7jUC924vr0P5tSx0QM",
+      ariaLabel: "細胞發炎實驗判斷標準，第 1 項 (共 290 項)",
+      textContent: "細胞發炎實驗判斷標準",
+      rect: { left: 9, top: 472, width: 237, height: 40 },
+    });
+    const legacyThreadLink = makeMockEl({
+      tagName: "A",
+      href: "/search?udm=50&q=Quantum+Computing&mtid=legacy-thread-1",
+      textContent: "Quantum Computing",
+      rect: { left: 12, top: 520, width: 210, height: 36 },
+    });
+
+    // Case A: Closed sidebar with only top nav tabs -> MUST return [] (never click "全部" / webhp!)
+    const closedDoc = {
+      querySelectorAll: () => [
+        topAllTabVisible,
+        topAllTabCollapsed,
+        bareAiModeTab,
+        emptyThreadHidden,
+        inertThread,
+        notebookBtn,
+        closeSidebarBtn,
+      ],
+    };
+    assert.deepEqual(contentCore.collectGoogleAiSidebarThreads(closedDoc), []);
+
+    // Case B: Open sidebar -> returns ONLY real threads, ignoring top nav, hidden 0x0, inert, notebooks, and UI controls
+    const openDoc = {
+      querySelectorAll: () => [
+        topAllTabVisible,
+        topAllTabCollapsed,
+        bareAiModeTab,
+        emptyThreadHidden,
+        inertThread,
+        notebookBtn,
+        closeSidebarBtn,
+        realThreadBtn,
+        legacyThreadLink,
+      ],
+    };
+    const collected = contentCore.collectGoogleAiSidebarThreads(openDoc);
+    assert.equal(collected.length, 2);
+    assert.equal(collected[0].threadId, "2LsUa7jUC924vr0P5tSx0QM");
+    assert.equal(collected[0].label, "細胞發炎實驗判斷標準");
+    assert.equal(collected[1].label, "Quantum Computing");
+
+    // 2) resolveStableGoogleAiId: supports mtid=, aria-current="true", and does NOT steal sidebar thread #1 on landing page
+    assert.equal(
+      registry.resolveStableGoogleAiId(
+        "https://www.google.com/search?udm=50&atvm=2&mtid=2LsUa7jUC924vr0P5tSx0QM&q=ignored",
+        [],
+        null
+      ),
+      "gai_t_2LsUa7jUC924vr0P5tSx0QM"
+    );
+
+    const landingDocWithHiddenSidebar = {
+      querySelector: () => null,
+      querySelectorAll: () => [
+        {
+          getAttribute: (a: string) => (a === "data-thread-id" ? "2LsUa7jUC924vr0P5tSx0QM" : ""),
+          closest: (sel: string) => (sel.includes("threads-list-root") ? {} : null),
+        },
+      ],
+    };
+    const landingId = registry.resolveStableGoogleAiId(
+      "https://www.google.com/search?udm=50&aep=11",
+      [],
+      landingDocWithHiddenSidebar
+    );
+    assert.notEqual(landingId, "gai_t_2LsUa7jUC924vr0P5tSx0QM", "Landing page must NOT steal sidebar thread #1 ID");
+
+    // 3) inspectSidebarState skips [inert] drawers
+    const gaiAdapter = registry.getAdapterForUrl("https://www.google.com/search?udm=50&aep=11");
+    assert.ok(gaiAdapter);
+    const inertSidebarDoc = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("threads-list-root")
+          ? [
+              {
+                getAttribute: () => "",
+                hasAttribute: (a: string) => a === "inert",
+                closest: () => ({}),
+                getBoundingClientRect: () => ({ width: 260, height: 500 }),
+              },
+            ]
+          : [],
+    };
+    const snap = registry.extractSidebarSnapshot(gaiAdapter, inertSidebarDoc);
+    assert.equal(snap.is_collapsed, true);
+    assert.equal(snap.sidebar_complete, false);
+
+    // 4) google_ai.extractMessages splits [data-scope-id='turn'] into user + assistant and skips blank udm=50&aep=11 home
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    const prevLocation = (globalThis as Record<string, unknown>).location;
+    try {
+      (globalThis as Record<string, unknown>).location = { href: "https://www.google.com/search?udm=50&aep=11" };
+      (globalThis as Record<string, unknown>).document = {
+        title: "Google 搜尋",
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const blankMsgs = gaiAdapter.extractMessages((el: { textContent?: string }) => ({
+        markdown: el?.textContent || "明修，你好！想討論什麼？",
+        images: [],
+        files: [],
+      }));
+      assert.deepEqual(blankMsgs, [], "Blank Google AI Mode landing page must not be archived as a chat");
+
+      const userChild = { textContent: "Explain LPS baseline", getAttribute: () => "", querySelector: () => null, closest: () => null };
+      const aimcChild = { textContent: "LPS induces inflammatory cytokines.", getAttribute: () => "", querySelector: () => null, closest: () => null };
+      const turnContainer = {
+        getAttribute: () => "",
+        hasAttribute: () => false,
+        children: [userChild, aimcChild],
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => {
+          if (sel === "[data-subtree='aimc']") return [aimcChild];
+          if (sel.includes("[data-rfsp]")) return [userChild];
+          return [];
+        },
+      };
+
+      (globalThis as Record<string, unknown>).location = {
+        href: "https://www.google.com/search?udm=50&mtid=2LsUa7jUC924vr0P5tSx0QM&q=Explain+LPS+baseline",
+      };
+      (globalThis as Record<string, unknown>).document = {
+        title: "細胞發炎實驗判斷標準 - Google Search",
+        querySelector: () => null,
+        querySelectorAll: (sel: string) => (sel.includes("data-scope-id='turn'") ? [turnContainer] : []),
+      };
+      const splitMsgs = gaiAdapter.extractMessages((el: { textContent?: string }) => ({
+        markdown: el?.textContent || "",
+        images: [],
+        files: [],
+      }));
+      assert.equal(splitMsgs.length, 2);
+      assert.equal(splitMsgs[0].role, "user");
+      assert.equal(splitMsgs[0].content, "Explain LPS baseline");
+      assert.equal(splitMsgs[1].role, "assistant");
+      assert.equal(splitMsgs[1].content, "LPS induces inflammatory cytokines.");
+    } finally {
+      if (prevDocument === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDocument;
+      if (prevLocation === undefined) delete (globalThis as Record<string, unknown>).location;
+      else (globalThis as Record<string, unknown>).location = prevLocation;
+    }
+  });
 });
+
+describe("ChatGPT Official Export ZIP (.dat assets, sharded JSONs, thoughts, metadata.attachments, library_files)", () => {
+  it("resolves .dat attachments via conversation_asset_file_names + magic bytes, merges thoughts, recovers library_files, and survives DB rebuild", async () => {
+    const pngBytes = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    const jpgBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from("FAKEJPGDATA")]);
+    const pdfBytes = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n", "latin1");
+    const wavBytes = Buffer.concat([
+      Buffer.from("RIFF"),
+      Buffer.from([0x24, 0x00, 0x00, 0x00]),
+      Buffer.from("WAVEfmt "),
+      Buffer.from([0x10, 0x00, 0x00, 0x00]),
+    ]);
+    const docxZip = new AdmZip();
+    docxZip.addFile("[Content_Types].xml", Buffer.from("<Types></Types>", "utf8"));
+    docxZip.addFile("word/document.xml", Buffer.from("<w:document></w:document>", "utf8"));
+    const docxBytes = docxZip.toBuffer();
+
+    const convShard0 = [
+      {
+        id: "cgpt-shard-conv-1",
+        conversation_id: "cgpt-shard-conv-1",
+        title: "ChatGPT Multimodal + Thoughts + Docs",
+        create_time: 1794725000,
+        update_time: 1794726400,
+        default_model_slug: "gpt-6",
+        current_node: "a_img_empty",
+        mapping: {
+          root: { id: "root", parent: null, children: ["u1"], message: null },
+          u1: {
+            id: "u1",
+            parent: "root",
+            children: ["t1"],
+            message: {
+              id: "u1",
+              author: { role: "user" },
+              create_time: 1794725100,
+              metadata: {
+                attachments: [
+                  {
+                    id: "file-img-1",
+                    name: "photo.png",
+                    mime_type: "image/png",
+                  },
+                  {
+                    id: "file_doc_docx",
+                    name: "會議紀錄.docx",
+                    mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                  },
+                  {
+                    id: "file_doc_pdf",
+                    name: "論文草稿.pdf",
+                    mime_type: "application/pdf",
+                  },
+                ],
+              },
+              content: {
+                content_type: "multimodal_text",
+                parts: [
+                  { content_type: "image_asset_pointer", asset_pointer: "file-service://file-img-1" },
+                  { content_type: "image_asset_pointer", asset_pointer: "file-service://file-noext-jpg" },
+                  {
+                    content_type: "real_time_user_audio_video_asset_pointer",
+                    audio_asset_pointer: {
+                      content_type: "audio_asset_pointer",
+                      asset_pointer: "sediment://file_voice_wav",
+                      format: "wav",
+                    },
+                  },
+                  { content_type: "audio_transcription", direction: "in", text: "請幫我分析這幾份檔案" },
+                ],
+              },
+            },
+          },
+          t1: {
+            id: "t1",
+            parent: "u1",
+            children: ["r1"],
+            message: {
+              id: "t1",
+              author: { role: "assistant" },
+              create_time: 1794725110,
+              metadata: { model_slug: "gpt-6" },
+              content: {
+                content_type: "thoughts",
+                thoughts: [{ summary: "檢查圖片與附件", content: "先檢視圖片與文件結構。", finished: true }],
+              },
+            },
+          },
+          r1: {
+            id: "r1",
+            parent: "t1",
+            children: ["a1"],
+            message: {
+              id: "r1",
+              author: { role: "assistant" },
+              create_time: 1794725120,
+              metadata: { model_slug: "gpt-6" },
+              content: { content_type: "reasoning_recap", content: "已思考 10 秒鐘" },
+            },
+          },
+          a1: {
+            id: "a1",
+            parent: "r1",
+            children: ["u2"],
+            message: {
+              id: "a1",
+              author: { role: "assistant" },
+              create_time: 1794725121,
+              metadata: { model_slug: "gpt-6" },
+              content: { content_type: "text", parts: ["已完成分析並產生說明。"] },
+            },
+          },
+          u2: {
+            id: "u2",
+            parent: "a1",
+            children: ["a_img_empty"],
+            message: {
+              id: "u2",
+              author: { role: "user" },
+              create_time: 1794726350,
+              content: { content_type: "text", parts: ["請生成一張示意圖"] },
+            },
+          },
+          a_img_empty: {
+            id: "a_img_empty",
+            parent: "u2",
+            children: [],
+            message: {
+              id: "a_img_empty",
+              author: { role: "assistant" },
+              create_time: 1794726387,
+              metadata: { model_slug: "gpt-6" },
+              content: { content_type: "text", parts: [""] },
+            },
+          },
+        },
+      },
+    ];
+
+    const convShard1 = [
+      {
+        id: "cgpt-shard-conv-2",
+        conversation_id: "cgpt-shard-conv-2",
+        title: "Second Shard Conversation",
+        create_time: 1794727000,
+        update_time: 1794727050,
+        current_node: "s2_u1",
+        mapping: {
+          s2_u1: {
+            id: "s2_u1",
+            parent: null,
+            children: [],
+            message: {
+              id: "s2_u1",
+              author: { role: "user" },
+              create_time: 1794727001,
+              content: { content_type: "text", parts: ["Second shard hello"] },
+            },
+          },
+        },
+      },
+    ];
+
+    const assetFileNames = {
+      "file-img-1.dat": "f8b07f65-photo.png",
+      "file-noext-jpg.dat": "6ec7c94a-extensionless-id",
+      "file_doc_docx.dat": "會議紀錄.docx",
+      "file_doc_pdf.dat": "論文草稿.pdf",
+      "file_voice_wav.dat": "cgpt-shard-conv-1/audio/voice_note.wav",
+    };
+
+    const libraryFiles = [
+      {
+        file_id: "file_gen_orphan_png",
+        file_name: "生成示意圖.png",
+        mime_type: "image/png",
+        origination_thread_id: "cgpt-shard-conv-1",
+        origination_message_id: null,
+        created_at: new Date(1794726390 * 1000).toISOString(),
+      },
+      {
+        file_id: "file_deleted_thread",
+        file_name: "deleted_chat_asset.png",
+        mime_type: "image/png",
+        origination_thread_id: null,
+        origination_message_id: null,
+        created_at: new Date(1794720000 * 1000).toISOString(),
+      },
+    ];
+
+    const exportZip = new AdmZip();
+    exportZip.addFile("conversations-000.json", Buffer.from(JSON.stringify(convShard0), "utf8"));
+    exportZip.addFile("conversations-001.json", Buffer.from(JSON.stringify(convShard1), "utf8"));
+    exportZip.addFile("conversation_asset_file_names.json", Buffer.from(JSON.stringify(assetFileNames), "utf8"));
+    exportZip.addFile("library_files.json", Buffer.from(JSON.stringify(libraryFiles), "utf8"));
+    exportZip.addFile("message_feedback.json", Buffer.from(JSON.stringify([{ id: "fb1" }]), "utf8"));
+    exportZip.addFile("file-img-1.dat", pngBytes);
+    exportZip.addFile("file-noext-jpg.dat", jpgBytes);
+    exportZip.addFile("file_doc_docx.dat", docxBytes);
+    exportZip.addFile("file_doc_pdf.dat", pdfBytes);
+    exportZip.addFile("file_voice_wav.dat", wavBytes);
+    exportZip.addFile("file_gen_orphan_png.dat", pngBytes);
+    exportZip.addFile("file_deleted_thread.dat", jpgBytes);
+
+    const dir = makeTempDir("ai-archive-cgpt-dat-");
+    const storage = new ArchiveStorage({ archive_dir: dir, keep_original_images: true, convert_images_to_webp: true });
+
+    // Test explicit platformHint="chatgpt" too: metadata arrays must NOT inflate skipped count
+    const imp = await importArchiveBytes(storage, "chatgpt_export.zip", exportZip.toBuffer(), "chatgpt", "wumingxiu");
+    assert.equal(imp.created, 2);
+    assert.equal(imp.skipped, 0);
+    assert.deepEqual(imp.platforms_detected, ["chatgpt"]);
+
+    const listed = storage.listConversations({ platform: "chatgpt", accountId: "wumingxiu" });
+    assert.equal(listed.total, 2);
+    const c1Meta = listed.items.find((it) => it.external_id === "cgpt-shard-conv-1")!;
+    const c1 = storage.getConversation(c1Meta.id)!;
+
+    // 4 logical messages: u1 (with 5 unique attachments), a1 (with merged Thinking), u2, a_img_empty (with recovered generated image!)
+    assert.equal(c1.messages.length, 4);
+
+    // u1 attachments: deduplicated file-img-1 + noext jpg + wav + docx + pdf
+    const u1Atts = c1.messages[0].attachments;
+    assert.equal(u1Atts.length, 5, `Expected 5 attachments on u1, got ${JSON.stringify(u1Atts)}`);
+    assert.ok(u1Atts.every((a) => !a.relpath.endsWith(".dat")), "No stored asset may retain .dat extension");
+    const mimes = u1Atts.map((a) => a.mime).sort();
+    assert.deepEqual(mimes, [
+      "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "audio/wav",
+      "image/jpeg",
+      "image/png",
+    ]);
+    assert.ok(u1Atts.some((a) => a.relpath.endsWith(".png") && a.alt === "f8b07f65-photo.png"));
+    assert.ok(u1Atts.some((a) => a.relpath.endsWith(".jpg")));
+    assert.ok(u1Atts.some((a) => a.relpath.endsWith(".docx") && a.alt === "會議紀錄.docx"));
+    assert.ok(u1Atts.some((a) => a.relpath.endsWith(".pdf") && a.alt === "論文草稿.pdf"));
+    assert.ok(u1Atts.some((a) => a.relpath.endsWith(".wav") && a.alt === "voice_note.wav"));
+    assert.ok(c1.messages[0].content_md.includes("請幫我分析這幾份檔案"));
+
+    // a1 contains merged thoughts + reasoning_recap
+    assert.ok(c1.messages[1].content_md.includes("<details><summary>Thinking (已思考 10 秒鐘)</summary>"));
+    assert.ok(c1.messages[1].content_md.includes("先檢視圖片與文件結構。"));
+    assert.ok(c1.messages[1].content_md.includes("已完成分析並產生說明。"));
+
+    // a_img_empty recovered generated PNG from library_files.json!
+    assert.equal(c1.messages[3].role, "assistant");
+    assert.equal(c1.messages[3].attachments.length, 1);
+    assert.equal(c1.messages[3].attachments[0].alt, "生成示意圖.png");
+    assert.ok(c1.messages[3].attachments[0].relpath.endsWith(".png"));
+
+    // Rebuild verification succeeds cleanly
+    const verifyRes = await verifyArchiveRebuild(storage);
+    assert.equal(verifyRes.ok, true, `Rebuild verification failed: ${verifyRes.mismatches.join("; ")}`);
+
+    storage.close();
+  });
+});
+
+describe("Windows Autostart Scripts & Extension POST Auth Bootstrap", () => {
+  it("supports POST /api/auth/token for Chrome MV3 extension origin pinning and preserves auth failures in background.js", async () => {
+    const rootDir = makeTempDir("ai-archive-post-auth-");
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = path.join(rootDir, "archive");
+    cfg.require_api_token = true;
+    cfg.desktop_watch_enabled = false;
+    cfg.allowed_extension_ids = [];
+    cfg.auto_pin_first_extension = true;
+    const cfgPath = path.join(rootDir, "config.json");
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: cfg.archive_dir });
+    const watcherMgr = new DesktopWatcherManager(cfg, storage);
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      watcherMgr,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+      // 1) POST /api/auth/token without Origin -> 403
+      const noOrigin = await fetch(`${base}/api/auth/token`, { method: "POST" });
+      assert.equal(noOrigin.status, 403);
+
+      // 2) POST /api/auth/token from extension origin -> 200 & pins extension ID
+      const extPost = await fetch(`${base}/api/auth/token`, {
+        method: "POST",
+        headers: { Origin: "chrome-extension://jipigemooapbapmlenmmcnagodhfjpog" },
+      });
+      assert.equal(extPost.status, 200);
+      const extPostJson = (await extPost.json()) as { api_token: string; pinned_extension_id: string };
+      assert.equal(extPostJson.api_token, cfg.api_token);
+      assert.equal(extPostJson.pinned_extension_id, "jipigemooapbapmlenmmcnagodhfjpog");
+
+      // 3) Second extension ID blocked on POST /api/auth/token
+      const otherExt = await fetch(`${base}/api/auth/token`, {
+        method: "POST",
+        headers: { Origin: "chrome-extension://otherext22222222" },
+      });
+      assert.equal(otherExt.status, 403);
+
+      // 4) background.js uses POST /api/auth/token, preserves 403 over unreachable fallback, and flushes queue
+      const memStorage: Record<string, unknown> = {
+        apiBase: base,
+        apiToken: "",
+        cachedTokens: {},
+        offlineQueue: [
+          {
+            platform: "google_ai",
+            external_id: "queued-1",
+            title: "Queued Recovery Test",
+            messages: [{ role: "user", content: "Recovered offline message" }],
+          },
+        ],
+      };
+
+      const prevChrome = (globalThis as Record<string, unknown>).chrome;
+      const prevFetch = globalThis.fetch;
+      const seenAuthMethods: string[] = [];
+      try {
+        (globalThis as Record<string, unknown>).chrome = {
+          storage: {
+            local: {
+              get: async (defaults: Record<string, unknown>) => {
+                const out: Record<string, unknown> = {};
+                for (const [k, v] of Object.entries(defaults || {})) {
+                  out[k] = k in memStorage ? memStorage[k] : v;
+                }
+                return out;
+              },
+              set: async (patch: Record<string, unknown>) => {
+                Object.assign(memStorage, patch);
+              },
+            },
+          },
+          action: { setBadgeText: () => {}, setBadgeBackgroundColor: () => {} },
+        };
+
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const urlStr = String(input);
+          if (urlStr.endsWith("/api/auth/token")) {
+            seenAuthMethods.push((init?.method || "GET").toUpperCase());
+            return prevFetch(urlStr, {
+              ...init,
+              headers: {
+                ...(init?.headers as Record<string, string> | undefined),
+                Origin: "chrome-extension://jipigemooapbapmlenmmcnagodhfjpog",
+              },
+            });
+          }
+          return prevFetch(input, init);
+        }) as typeof fetch;
+
+        const flushRes = await bgQueue.flushOfflineQueue();
+        assert.deepEqual(seenAuthMethods, ["POST"]);
+        assert.equal(flushRes.flushed, 1);
+        assert.equal(flushRes.remaining, 0);
+        assert.equal(storage.listConversations({ platform: "google_ai" }).total, 1);
+
+        // Unauthorized extension error (403 on primary base) must NOT be overwritten by unreachable fallback (3000)
+        memStorage.apiBase = "";
+        memStorage.cachedTokens = {};
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const urlStr = String(input);
+          if (urlStr.startsWith("http://127.0.0.1:18765/api/auth/token")) {
+            return new Response(JSON.stringify({ detail: "Blocked extension" }), {
+              status: 403,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          throw new Error("ECONNREFUSED");
+        }) as typeof fetch;
+
+        await assert.rejects(
+          () => bgQueue.postJsonToDaemon("/api/ingest", { platform: "google_ai", messages: [] }),
+          (err: Error & { httpStatus?: number; authFailed?: boolean }) =>
+            err.httpStatus === 403 && err.authFailed === true
+        );
+      } finally {
+        globalThis.fetch = prevFetch;
+        if (prevChrome === undefined) delete (globalThis as Record<string, unknown>).chrome;
+        else (globalThis as Record<string, unknown>).chrome = prevChrome;
+      }
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+
+    // 5) Autostart batch & tray script safety checks
+    const bat = fs.readFileSync(path.join(PROJECT_ROOT, "install_autostart.bat"), "utf8");
+    assert.equal(bat.includes("schtasks /Create"), false, "Must not use schtasks /Create (Access is denied without admin)");
+    assert.equal(bat.includes("Register-ScheduledTask"), true);
+    assert.equal(bat.includes("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run"), true);
+    assert.equal(bat.includes("ExecutionTimeLimit ([TimeSpan]::Zero)"), true);
+
+    const trayPs1 = fs.readFileSync(path.join(PROJECT_ROOT, "tray_daemon.ps1"), "utf8");
+    assert.equal(trayPs1.includes("Test-ArchiveHealth"), true);
+    assert.equal(trayPs1.includes("param([string]$ProjectDir"), true);
+  });
+});
+
+
 
