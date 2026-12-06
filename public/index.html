@@ -114,7 +114,7 @@
       font-size: 13px;
     }
     .search-box input { flex: 1; }
-    .chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 130px; overflow-y: auto; padding-bottom: 2px; }
+    .chips { display: flex; flex-wrap: wrap; gap: 5px; max-height: 185px; overflow-y: auto; padding: 0 2px 2px 0; }
     .chip {
       font-size: 11px; padding: 3px 8px; border-radius: 999px;
       background: var(--panel); border: 1px solid var(--border); color: var(--muted);
@@ -533,7 +533,7 @@
           <option value="deepseek">DeepSeek v2 / v3 (JSON / ZIP)</option>
           <option value="grok">Grok (JSON / ZIP)</option>
           <option value="qwen">Qwen (JSON / ZIP)</option>
-          <option value="gemini">Google Takeout - Gemini / AI Mode (JSON / HTML / ZIP)</option>
+          <option value="gemini">Google Takeout 完整封存包（Gemini Apps / AI Mode / Workspace / NotebookLM / YouTube / Chrome / 我的活動）</option>
           <option value="meta">Meta — IG / FB / Messenger (JSON / ZIP)</option>
           <option value="discord">Discord (官方資料包 ZIP / Exporter JSON)</option>
           <option value="line">LINE 官方匯出 (.txt / ZIP)</option>
@@ -712,11 +712,15 @@
   <script>
     const PLATFORMS = [
       ["", "全部"], ["chatgpt", "ChatGPT"], ["claude", "Claude"], ["gemini", "Gemini"],
-      ["google_ai", "Google AI"], ["aistudio", "AI Studio"], ["grok", "Grok"], ["deepseek", "DeepSeek"],
-      ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
+      ["google_ai", "Google AI"], ["aistudio", "AI Studio"], ["notebooklm", "NotebookLM"],
+      ["grok", "Grok"], ["deepseek", "DeepSeek"], ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
       ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"],
       ["instagram", "IG"], ["messenger", "Messenger"], ["facebook", "FB"],
-      ["discord", "Discord"], ["line", "LINE"], ["notes", "個人筆記"], ["youtube", "YouTube"], ["chrome", "Chrome"]
+      ["discord", "Discord"], ["line", "LINE"], ["notes", "個人筆記"],
+      ["youtube", "YouTube"], ["chrome", "Chrome"],
+      ["google_search", "Google Search"], ["google_lens", "Google Lens"],
+      ["google_maps", "Maps"], ["google_play", "Play Store"],
+      ["google_assistant", "Assistant"], ["google_activity", "Google 活動"]
     ];
     const API_TOKEN = (document.querySelector('meta[name="ai-archive-token"]') || {}).content || "";
     function authHeaders(extra) {

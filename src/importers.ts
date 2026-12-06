@@ -16,7 +16,19 @@ import {
 import type { AttachmentInput, CitationItem, ConversationBranch, MessageInput } from "./storage.ts";
 import { sanitizeCitations } from "./detectors.ts";
 import type { BranchMessage } from "./detectors.ts";
+import {
+  decodeHtmlEntities,
+  decodeYouTubeCommentText,
+  htmlFragmentToMarkdown,
+  importGeminiWorkspaceTxt,
+  importGoogleTakeoutZip,
+  importSingleTakeoutHtml,
+  parseTakeoutTs,
+  tryParseGeminiWorkspaceTxt,
+} from "./takeout.ts";
 import { todayTaipei, toTaipeiDate } from "./time.ts";
+
+export { decodeYouTubeCommentText, htmlFragmentToMarkdown, parseTakeoutTs };
 
 const LINE_DATE_RE =
   /^(?:(?<y>\d{4})[./-](?<m>\d{1,2})[./-](?<d>\d{1,2})\s*(?:[\(（][^\)）]+[\)）]|Sun|Mon|Tue|Wed|Thu|Fri|Sat)?|(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat),\s*(?<m2>\d{1,2})\/(?<d2>\d{1,2})\/(?<y2>\d{4}))\s*$/;
@@ -226,31 +238,7 @@ function parseCsvRows(text: string): Array<Record<string, string>> {
   });
 }
 
-function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)));
-}
-
-function htmlFragmentToMarkdown(frag: string): string {
-  let s = frag || "";
-  s = s.replace(/<br\s*\/?>/gi, "\n");
-  s = s.replace(/<\/(p|div|li|tr|h[1-6])>/gi, "\n");
-  s = s.replace(/<li[^>]*>/gi, "- ");
-  s = s.replace(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_, href, text) => {
-    const cleanText = decodeHtmlEntities(text.replace(/<[^>]+>/g, "")).trim();
-    return cleanText ? `[${cleanText}](${href})` : href;
-  });
-  s = s.replace(/<[^>]+>/g, "");
-  s = decodeHtmlEntities(s);
-  return s.replace(/\n{3,}/g, "\n\n").trim();
-}
+// decodeHtmlEntities & htmlFragmentToMarkdown are imported from ./takeout.ts
 
 function detectAiFormat(data: unknown): string {
   if (typeof data === "object" && data !== null && !Array.isArray(data)) {
@@ -1682,61 +1670,7 @@ async function importTakeoutHtml(
   accountId: string,
   summary: ImportSummary
 ): Promise<string | null> {
-  const lowPath = sourcePath.toLowerCase();
-  let platform = "gemini";
-  if (lowPath.includes("ai mode") || lowPath.includes("ai 模式") || lowPath.includes("ai_mode")) {
-    platform = "google_ai";
-  } else if (lowPath.includes("youtube")) {
-    platform = "youtube";
-  } else if (!lowPath.includes("gemini")) {
-    platform = "google_activity";
-  }
-
-  const cells = htmlText.split(/<div class="outer-cell[^"]*">/i).slice(1);
-  if (cells.length === 0) return null;
-
-  let importedAny = false;
-  for (let idx = 0; idx < cells.length; idx++) {
-    const cell = cells[idx];
-    const contentMatches = Array.from(
-      cell.matchAll(/<div class="content-cell[^"]*">([\s\S]*?)<\/div>/gi)
-    );
-    if (contentMatches.length === 0) continue;
-
-    const mainMd = htmlFragmentToMarkdown(contentMatches[0][1]);
-    if (!mainMd) continue;
-
-    const lines = mainMd.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length === 0) continue;
-
-    const prompt = lines[0]
-      .replace(/^(Prompted|已輸入提示詞|Searched for|已搜尋)\s*/i, "")
-      .trim();
-    const rest = lines.slice(1).join("\n\n").trim();
-
-    if (!prompt && !rest) continue;
-
-    const messages: MessageInput[] = [];
-    if (prompt) {
-      messages.push({ role: "user", content: prompt, created_at: "" });
-    }
-    if (rest && (platform === "gemini" || platform === "google_ai")) {
-      messages.push({ role: "assistant", content: rest, created_at: "" });
-    }
-
-    const res = await storage.upsertConversation({
-      platform,
-      account_id: accountId,
-      external_id: `takeout_html_${path.posix.basename(sourcePath)}_${idx}`,
-      title: (prompt || rest).slice(0, 60),
-      messages,
-      source_type: "import",
-    });
-    bumpSummary(summary, res.status);
-    importedAny = true;
-  }
-
-  return importedAny ? platform : null;
+  return await importSingleTakeoutHtml(storage, htmlText, sourcePath, accountId, summary);
 }
 
 async function importChromeHistoryJson(
@@ -1752,6 +1686,9 @@ async function importChromeHistoryJson(
   }
 
   const byDay = new Map<string, MessageInput[]>();
+  const seenTsUrl = new Set<string>();
+  const seenRedirectSec = new Set<string>();
+
   for (const item of entries) {
     if (!item || typeof item !== "object") continue;
     const title = String(item.title || "").trim();
@@ -1759,10 +1696,19 @@ async function importChromeHistoryJson(
     if (!title && !url) continue;
     const usec = Number(item.time_usec || 0);
     const ts = usec > 0 ? tsIso(Math.floor(usec / 1000)) : "";
+    const transition = String(item.page_transition || "").toUpperCase();
+
+    // Deduplicate identical (timestamp, url) and collapse same-second CLIENT_REDIRECT hops
+    const dedupKey = `${ts}|${url}`;
+    if (seenTsUrl.has(dedupKey)) continue;
+    seenTsUrl.add(dedupKey);
+    if (transition === "CLIENT_REDIRECT" && ts && seenRedirectSec.has(ts)) continue;
+    if (ts) seenRedirectSec.add(ts);
+
     const day = ts ? toTaipeiDate(ts) || ts.slice(0, 10) : "undated";
     const list = byDay.get(day) || [];
     list.push({
-      role: "assistant",
+      role: "activity",
       speaker: "Chrome",
       content: title ? `[${title}](${url})` : url,
       created_at: ts,
@@ -1771,6 +1717,7 @@ async function importChromeHistoryJson(
   }
 
   for (const [day, messages] of byDay.entries()) {
+    messages.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
     const res = await storage.upsertConversation({
       platform: "chrome",
       account_id: accountId,
@@ -1951,96 +1898,136 @@ export async function importArchiveFile(
       const entryMap = zip.entryMap;
       const zipFilesByBase = zip.byBaseName;
 
-      const isDiscordPkg =
-        platformHint === "discord" ||
-        entries.some(
-          (e) =>
-            e.entryName.toLowerCase().endsWith("messages/index.json") ||
-            e.entryName.toLowerCase().includes("/messages.csv")
+      // 2.8: Fast-path for Google Takeout archives (avoids re-reading huge Chrome JSON & unrelated files)
+      const isGoogleTakeoutZip = entries.some((e) => /^takeout\//i.test(e.entryName));
+      if (isGoogleTakeoutZip) {
+        await importGoogleTakeoutZip(
+          storage,
+          entries,
+          entryMap,
+          acct,
+          summary,
+          detectedSet,
+          {
+            importChromeHistoryJson: async (s, d, a, sum) =>
+              importChromeHistoryJson(s, d, a, sum as ImportSummary),
+            importGeminiTakeoutJson: async (s, items, a, sum) =>
+              importGeminiTakeout(s, items, a, sum as ImportSummary),
+          }
         );
-      if (isDiscordPkg) {
-        const before = summary.created + summary.updated + summary.unchanged;
-        await importDiscordPackageZip(storage, entries, acct, summary);
-        if (summary.created + summary.updated + summary.unchanged > before) {
-          detectedSet.add("discord");
-        }
-      }
-
-      for (const entry of entries) {
-        const base = path.posix.basename(entry.entryName);
-        const low = entry.entryName.toLowerCase();
-        if (!low.endsWith(".json") || base.startsWith(".")) continue;
-        if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
-
-        let data: unknown;
-        try {
-          data = JSON.parse(await entry.readText());
-        } catch {
-          continue;
-        }
-
-        if (isMetaJson(data)) {
-          const plat = await importMetaJson(
-            storage,
-            data,
-            entry.entryName,
-            acct,
-            selfNames,
-            summary,
-            entryMap
+      } else {
+        const isDiscordPkg =
+          platformHint === "discord" ||
+          entries.some(
+            (e) =>
+              e.entryName.toLowerCase().endsWith("messages/index.json") ||
+              e.entryName.toLowerCase().includes("/messages.csv")
           );
-          if (plat) detectedSet.add(plat);
-        } else if (isDiscordExporterJson(data)) {
-          await importDiscordExporterJson(storage, data, acct, selfNames, summary);
-          detectedSet.add("discord");
-        } else if (isChromeHistoryJson(data)) {
-          await importChromeHistoryJson(storage, data, acct, summary);
-          detectedSet.add("chrome");
-        } else {
-          const det = detectAiFormat(data);
-          if (
-            det !== "unknown" ||
-            ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
-              platformHint
-            )
-          ) {
-            const used = await dispatchAiJson(
+        if (isDiscordPkg) {
+          const before = summary.created + summary.updated + summary.unchanged;
+          await importDiscordPackageZip(storage, entries, acct, summary);
+          if (summary.created + summary.updated + summary.unchanged > before) {
+            detectedSet.add("discord");
+          }
+        }
+
+        for (const entry of entries) {
+          const base = path.posix.basename(entry.entryName);
+          const low = entry.entryName.toLowerCase();
+          if (!low.endsWith(".json") || base.startsWith(".")) continue;
+          if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
+
+          let data: unknown;
+          try {
+            data = JSON.parse(await entry.readText());
+          } catch {
+            continue;
+          }
+
+          if (isMetaJson(data)) {
+            const plat = await importMetaJson(
               storage,
               data,
-              platformHint,
+              entry.entryName,
               acct,
+              selfNames,
               summary,
-              zipFilesByBase,
               entryMap
             );
-            if (used) detectedSet.add(used);
+            if (plat) detectedSet.add(plat);
+          } else if (isDiscordExporterJson(data)) {
+            await importDiscordExporterJson(storage, data, acct, selfNames, summary);
+            detectedSet.add("discord");
+          } else if (isChromeHistoryJson(data)) {
+            await importChromeHistoryJson(storage, data, acct, summary);
+            detectedSet.add("chrome");
+          } else {
+            const det = detectAiFormat(data);
+            if (
+              det !== "unknown" ||
+              ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
+                platformHint
+              )
+            ) {
+              const used = await dispatchAiJson(
+                storage,
+                data,
+                platformHint,
+                acct,
+                summary,
+                zipFilesByBase,
+                entryMap
+              );
+              if (used) detectedSet.add(used);
+            }
           }
         }
-      }
 
-      for (const entry of entries) {
-        const base = path.posix.basename(entry.entryName);
-        const low = entry.entryName.toLowerCase();
-        if (base.startsWith(".")) continue;
+        for (const entry of entries) {
+          const base = path.posix.basename(entry.entryName);
+          const low = entry.entryName.toLowerCase();
+          if (base.startsWith(".")) continue;
 
-        if (low.endsWith(".txt")) {
-          const text = await entry.readText();
-          if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
-            await importLineText(storage, text, base, acct, selfNames, summary);
-            detectedSet.add("line");
-          }
-        } else if (low.endsWith(".html") || low.endsWith(".htm")) {
-          const htmlText = await entry.readText();
-          if (htmlText.includes("outer-cell")) {
-            const plat = await importTakeoutHtml(storage, htmlText, entry.entryName, acct, summary);
-            if (plat) detectedSet.add(plat);
+          if (low.endsWith(".txt")) {
+            const text = await entry.readText();
+            const wsParsed = tryParseGeminiWorkspaceTxt(text);
+            if (wsParsed) {
+              const ok = await importGeminiWorkspaceTxt(
+                storage,
+                wsParsed,
+                entry.entryName,
+                acct,
+                summary,
+                entryMap
+              );
+              if (ok) detectedSet.add("gemini");
+            } else if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
+              await importLineText(storage, text, base, acct, selfNames, summary);
+              detectedSet.add("line");
+            }
+          } else if (low.endsWith(".html") || low.endsWith(".htm")) {
+            const htmlText = await entry.readText();
+            if (
+              htmlText.includes("outer-cell") ||
+              /<!DOCTYPE NETSCAPE-Bookmark-file-1>/i.test(htmlText.slice(0, 500))
+            ) {
+              const plat = await importSingleTakeoutHtml(
+                storage,
+                htmlText,
+                entry.entryName,
+                acct,
+                summary,
+                entryMap
+              );
+              if (plat) detectedSet.add(plat);
+            }
           }
         }
       }
 
       if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
         throw new Error(
-          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、Meta IG/FB/Messenger、Discord、LINE、Chrome）。"
+          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、NotebookLM、Meta IG/FB/Messenger、Discord、LINE、YouTube、Chrome）。"
         );
       }
     } finally {
@@ -2050,16 +2037,23 @@ export async function importArchiveFile(
     const htmlText = await fsp.readFile(filePath, "utf8");
     const plat = await importTakeoutHtml(storage, htmlText, filename, acct, summary);
     if (!plat) {
-      throw new Error("無法辨識的 HTML 格式。目前 HTML 支援 Google Takeout (Gemini / AI Mode / 我的活動) 匯出檔。");
+      throw new Error("無法辨識的 HTML 格式。目前 HTML 支援 Google Takeout (Gemini / AI Mode / 我的活動 / Chrome 書籤) 匯出檔。");
     }
     detectedSet.add(plat);
   } else if (nameLower.endsWith(".txt")) {
     const text = await fsp.readFile(filePath, "utf8");
-    if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
+    const wsParsed = tryParseGeminiWorkspaceTxt(text);
+    if (wsParsed) {
+      const ok = await importGeminiWorkspaceTxt(storage, wsParsed, filename, acct, summary);
+      if (!ok) {
+        throw new Error("Gemini in Workspace 檔案未包含有效對話輪次。");
+      }
+      detectedSet.add("gemini");
+    } else if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
       await importLineText(storage, text, filename, acct, selfNames, summary);
       detectedSet.add("line");
     } else {
-      throw new Error("無法辨識的 TXT 格式。目前 TXT 僅支援 LINE 官方匯出聊天紀錄。");
+      throw new Error("無法辨識的 TXT 格式。目前 TXT 支援 LINE 官方匯出聊天紀錄與 Gemini in Workspace 對話紀錄。");
     }
   } else {
     let data: unknown;

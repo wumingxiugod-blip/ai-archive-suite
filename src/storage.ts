@@ -46,6 +46,11 @@ export const PLATFORM_LABELS: Record<string, string> = {
   line: "LINE",
   youtube: "YouTube",
   chrome: "Chrome",
+  google_search: "Google Search",
+  google_lens: "Google Lens",
+  google_maps: "Google Maps",
+  google_play: "Google Play",
+  google_assistant: "Google Assistant",
   google_activity: "Google Activity",
   notes: "個人筆記／草稿",
 };
@@ -53,7 +58,16 @@ export const PLATFORM_LABELS: Record<string, string> = {
 const MAX_PREVIOUS_VERSIONS = 20;
 
 const SOCIAL_PLATFORMS = new Set(["instagram", "facebook", "messenger", "discord", "line"]);
-const ACTIVITY_PLATFORMS = new Set(["youtube", "chrome", "google_activity"]);
+const ACTIVITY_PLATFORMS = new Set([
+  "youtube",
+  "chrome",
+  "google_activity",
+  "google_search",
+  "google_lens",
+  "google_maps",
+  "google_play",
+  "google_assistant",
+]);
 const NOTES_PLATFORMS = new Set(["notes"]);
 
 export type ChannelType = "ai" | "social" | "activity" | "notes";
@@ -86,12 +100,37 @@ export function sniffMimeFromBytes(rawBytes: Buffer): { mime: string; ext: strin
   if (rawBytes.subarray(0, 4).toString("ascii") === "GIF8") {
     return { mime: "image/gif", ext: ".gif" };
   }
+  if (rawBytes[0] === 0x42 && rawBytes[1] === 0x4d) {
+    return { mime: "image/bmp", ext: ".bmp" };
+  }
   if (
     rawBytes.length >= 12 &&
     rawBytes.subarray(0, 4).toString("ascii") === "RIFF" &&
     rawBytes.subarray(8, 12).toString("ascii") === "WEBP"
   ) {
     return { mime: "image/webp", ext: ".webp" };
+  }
+  if (
+    rawBytes.length >= 12 &&
+    rawBytes.subarray(0, 4).toString("ascii") === "RIFF" &&
+    rawBytes.subarray(8, 12).toString("ascii") === "WAVE"
+  ) {
+    return { mime: "audio/wav", ext: ".wav" };
+  }
+  if (rawBytes.subarray(0, 4).toString("ascii") === "OggS") {
+    return { mime: "audio/ogg", ext: ".ogg" };
+  }
+  if (
+    rawBytes.subarray(0, 3).toString("ascii") === "ID3" ||
+    (rawBytes[0] === 0xff && (rawBytes[1] & 0xe0) === 0xe0 && (rawBytes[1] & 0x06) !== 0)
+  ) {
+    return { mime: "audio/mpeg", ext: ".mp3" };
+  }
+  if (rawBytes.length >= 12 && rawBytes.subarray(4, 8).toString("ascii") === "ftyp") {
+    const brand = rawBytes.subarray(8, 12).toString("ascii");
+    if (brand === "M4A " || brand === "M4B ") {
+      return { mime: "audio/mp4", ext: ".m4a" };
+    }
   }
   if (rawBytes[0] === 0x50 && rawBytes[1] === 0x4b && rawBytes[2] === 0x03 && rawBytes[3] === 0x04) {
     return { mime: "application/zip", ext: ".zip" };
@@ -114,6 +153,7 @@ const EXT_TO_MIME: Record<string, string> = {
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
   ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
   ".pdf": "application/pdf",
   ".txt": "text/plain",
   ".json": "application/json",
@@ -132,6 +172,7 @@ const MIME_TO_EXT: Record<string, string> = {
   "audio/wav": ".wav",
   "audio/ogg": ".ogg",
   "audio/mp4": ".m4a",
+  "audio/aac": ".aac",
   "application/pdf": ".pdf",
   "text/plain": ".txt",
   "application/json": ".json",
@@ -493,21 +534,34 @@ export function utcNowIso(): string {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+// eslint-disable-next-line no-control-regex
+const UNSAFE_FILENAME_RE = /[\x00-\x1f\x7f\\/:*?"<>|]+/g;
+
 export function sanitizeFilename(name: string, maxLen = 48): string {
-  let cleaned = (name || "untitled").trim().replace(/[\\/:*?"<>|\r\n\t]+/g, "_");
+  let cleaned = (name || "untitled").trim().replace(UNSAFE_FILENAME_RE, "_");
   cleaned = cleaned.replace(/\s+/g, "_").replace(/^[._ ]+|[._ ]+$/g, "");
+  cleaned = cleaned.slice(0, maxLen).replace(/[._ ]+$/g, "");
   if (!cleaned) cleaned = "untitled";
-  return cleaned.slice(0, maxLen);
+  if (WINDOWS_RESERVED_NAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`.slice(0, maxLen).replace(/[._ ]+$/g, "");
+  }
+  return cleaned || "untitled";
 }
 
 export function sanitizeAccountId(accountId?: string | null): string {
   const raw = (accountId || "").trim();
   if (!raw) return "default";
-  const cleaned = raw
-    .replace(/[\\/:*?"<>|\r\n\t]+/g, "_")
+  let cleaned = raw
+    .replace(UNSAFE_FILENAME_RE, "_")
     .replace(/\s+/g, "_")
     .replace(/^[._ ]+|[._ ]+$/g, "");
-  return (cleaned || "default").slice(0, 40);
+  cleaned = cleaned.slice(0, 40).replace(/[._ ]+$/g, "");
+  if (!cleaned) return "default";
+  if (WINDOWS_RESERVED_NAME_RE.test(cleaned)) {
+    cleaned = `_${cleaned}`.slice(0, 40).replace(/[._ ]+$/g, "");
+  }
+  return cleaned || "default";
 }
 
 export function shortHash(value: string, length = 8): string {
@@ -2473,6 +2527,8 @@ export class ArchiveStorage {
       assistant: PLATFORM_LABELS[conv.platform] || conv.platform,
       system: "System",
       tool: "Tool",
+      other: "Source",
+      activity: "Activity",
     };
 
     for (const m of conv.messages) {
@@ -4514,15 +4570,17 @@ export class ArchiveStorage {
       }
 
       const speakerRole =
-        channelType === "activity"
-          ? "activity"
-          : channelType === "notes"
-            ? "self"
-            : m.role === "user"
+        m.role === "other" || m.role === "system"
+          ? m.role
+          : m.role === "activity"
+            ? "activity"
+            : channelType === "notes" || m.role === "user"
               ? "self"
-              : channelType === "social"
-                ? "other"
-                : "ai";
+              : channelType === "activity"
+                ? "activity"
+                : channelType === "social"
+                  ? "other"
+                  : "ai";
       let speakerName =
         m.speaker || (speakerRole === "self" ? "Me" : PLATFORM_LABELS[platform] || platform);
       if (options.redact_privacy && speakerRole === "other") {

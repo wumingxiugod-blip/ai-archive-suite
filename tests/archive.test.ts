@@ -25,11 +25,23 @@ import {
   sanitizeCitations,
   sanitizeModelParams,
 } from "../src/detectors.ts";
-import { importArchiveBytes, importArchiveFile } from "../src/importers.ts";
+import {
+  decodeYouTubeCommentText,
+  htmlFragmentToMarkdown,
+  importArchiveBytes,
+  importArchiveFile,
+  parseTakeoutTs,
+} from "../src/importers.ts";
 import { rebuildDatabaseFromArchiveDir, verifyArchiveRebuild } from "../src/rebuild.ts";
 import { MaintenanceScheduler } from "../src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION, ensureFutureMeReadme } from "../src/schema_doc.ts";
-import { ArchiveStorage, inferChannelType, sanitizeExternalUrl } from "../src/storage.ts";
+import {
+  ArchiveStorage,
+  inferChannelType,
+  sanitizeAccountId,
+  sanitizeExternalUrl,
+  sanitizeFilename,
+} from "../src/storage.ts";
 import { toTaipeiDate } from "../src/time.ts";
 import { DesktopWatcherManager, extractDocxText, scanNotesDirectories } from "../src/watchers.ts";
 import { sanitizeZipEntryName } from "../src/zip_stream.ts";
@@ -2795,4 +2807,568 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     storage.close();
   });
+
+  // =========================================================================
+  // Google Takeout Complete Patch Specification Regression Suite (7 items)
+  // =========================================================================
+
+  it("Takeout Spec #1: Windows filename & account_id safety (control chars, reserved device names, trailing dots/spaces after truncation)", () => {
+    // Strip ASCII control characters (0x00-0x1F, 0x7F)
+    const cleanCtrl = sanitizeFilename("Bad\x00\x10Ctrl\x11\x1f\x7fChars");
+    assert.ok(!/[\x00-\x1f\x7f]/.test(cleanCtrl), `Control chars remained: ${JSON.stringify(cleanCtrl)}`);
+    assert.equal(cleanCtrl, "Bad_Ctrl_Chars");
+
+    // Reserved Windows device names get leading underscore
+    for (const reserved of ["CON", "con", "PRN", "AUX", "NUL", "COM1", "COM9", "LPT1", "LPT9", "CON.txt", "nul.md"]) {
+      const safe = sanitizeFilename(reserved);
+      assert.ok(safe.startsWith("_"), `Expected leading underscore for reserved name ${reserved}, got ${safe}`);
+    }
+
+    // Trailing dots/spaces stripped AFTER slice(0, maxLen)
+    const dotBoundary = sanitizeFilename("a".repeat(47) + ".hidden", 48);
+    assert.ok(!/[._ ]$/.test(dotBoundary), `Trailing dot/space/underscore remained: ${JSON.stringify(dotBoundary)}`);
+    assert.equal(dotBoundary, "a".repeat(47));
+
+    const onlyDots = sanitizeFilename("...   ...", 20);
+    assert.equal(onlyDots, "untitled");
+
+    // sanitizeAccountId also enforces control-char removal & Windows device name protection
+    assert.equal(sanitizeAccountId("CON"), "_CON");
+    assert.ok(!/[\x00-\x1f\x7f]/.test(sanitizeAccountId("acct\x10name\x11")));
+    assert.ok(!/[._ ]$/.test(sanitizeAccountId("a".repeat(47) + ".x")));
+  });
+
+  it("Takeout Spec #2: parseTakeoutTs handles zh-TW (晚上20:xx, 中午12:xx, 凌晨12:xx, 下午5:xx) & English formats", () => {
+    assert.equal(parseTakeoutTs("2026年12月3日 晚上20:10:00 CST"), "2026-12-03T20:10:00+08:00");
+    assert.equal(parseTakeoutTs("2026年12月3日 中午12:51:36 CST"), "2026-12-03T12:51:36+08:00");
+    assert.equal(parseTakeoutTs("2026年12月3日 凌晨12:05:00 CST"), "2026-12-03T00:05:00+08:00");
+    assert.equal(parseTakeoutTs("2026年12月3日 下午5:11:42 CST"), "2026-12-03T17:11:42+08:00");
+    assert.equal(parseTakeoutTs("2026年12月3日 晚上8:15:00 CST"), "2026-12-03T20:15:00+08:00");
+    assert.equal(parseTakeoutTs("2026年12月3日 上午9:05:01 UTC"), "2026-12-03T17:05:01+08:00");
+    assert.equal(parseTakeoutTs("Dec 3, 2026, 5:11:42 PM CST"), "2026-12-03T17:11:42+08:00");
+    assert.equal(parseTakeoutTs("3 Dec 2026, 17:11:42 UTC"), "2026-12-04T01:11:42+08:00");
+    assert.equal(parseTakeoutTs("not a timestamp"), "");
+  });
+
+  it("Takeout Spec #3: Gemini Apps HTML multi-turn grouping, chronological restore, noise filtering, attachment dedup & HTML->Markdown", async () => {
+    // Also verify htmlFragmentToMarkdown directly
+    const md = htmlFragmentToMarkdown(
+      `<style>.x { color: red; }</style><h2>Title</h2><p>Hello <strong>world</strong> and <code>x=1</code></p><pre><code class="language-ts">const a = 1 &lt; 2;</code></pre><ul><li>Item 1</li><li>Item 2</li></ul>`
+    );
+    assert.ok(!md.includes("color: red"), "Must strip <style> blocks");
+    assert.ok(md.includes("## Title"));
+    assert.ok(md.includes("**world**"));
+    assert.ok(md.includes("`x=1`"));
+    assert.ok(md.includes("```ts\nconst a = 1 < 2;\n```"));
+    assert.ok(md.includes("- Item 1"));
+
+    const rootDir = makeTempDir("ai-archive-takeout-gemini-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+
+    const pngBytes = await sharp({
+      create: { width: 8, height: 8, channels: 3, background: { r: 40, g: 120, b: 220 } },
+    })
+      .png()
+      .toBuffer();
+
+    const geminiHtml = `<!doctype html><html><head><style>body{font-family:sans-serif;}</style></head><body>
+      <div class="outer-cell mdl-cell mdl-cell--12-col">
+        <div class="content-cell mdl-cell mdl-cell--6-col">
+          Cleared previous feedback<br>2026年12月3日 晚上20:15:00 CST
+        </div>
+        <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--text-right"></div>
+      </div>
+      <div class="outer-cell mdl-cell mdl-cell--12-col">
+        <div class="content-cell mdl-cell mdl-cell--6-col">
+          Prompted Follow-up question about code<br>2026年12月3日 晚上20:10:00 CST
+          <p>Attached 2 files.</p>
+          <a href="diagram.png">diagram.png</a>
+          <a href="bundle.zip">bundle.zip</a>
+          <p><div>Second reply with <pre><code class="language-js">console.log("ok")</code></pre></div></p>
+        </div>
+        <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--text-right">
+          <img src="diagram.png" alt="dup image" />
+        </div>
+        <div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption">
+          <b>Details:</b><br>Conversation: <a href="https://gemini.google.com/app/conv_alpha_1">https://gemini.google.com/app/conv_alpha_1</a>
+        </div>
+      </div>
+      <div class="outer-cell mdl-cell mdl-cell--12-col">
+        <div class="content-cell mdl-cell mdl-cell--6-col">
+          Prompted First question<br>2026年12月3日 晚上20:05:00 CST
+          <p>First reply text</p>
+        </div>
+        <div class="content-cell mdl-cell mdl-cell--6-col mdl-typography--text-right"></div>
+        <div class="content-cell mdl-cell mdl-cell--12-col mdl-typography--caption">
+          <b>Details:</b><br><a href="https://gemini.google.com/app/conv_alpha_1">Open</a>
+        </div>
+      </div>
+    </body></html>`;
+
+    const zip = new AdmZip();
+    zip.addFile("Takeout/我的活動/Gemini Apps/我的活動.html", Buffer.from(geminiHtml, "utf8"));
+    zip.addFile("Takeout/我的活動/Gemini Apps/diagram.png", pngBytes);
+    zip.addFile("Takeout/我的活動/Gemini Apps/bundle.zip", Buffer.from("PK\x03\x04fakezipdata", "utf8"));
+
+    const zipPath = path.join(rootDir, "takeout-gemini.zip");
+    zip.writeZip(zipPath);
+
+    const report = await importArchiveFile(storage, zipPath, "takeout-gemini.zip", "auto", "default", "", { vaultRaw: false });
+    assert.equal(report.created, 1, "Should group both turns into 1 conversation and skip noise");
+
+    const convs = storage.listConversations({ platform: "gemini", limit: 10 }).items;
+    assert.equal(convs.length, 1);
+    assert.equal(convs[0].external_id, "gemini_app_conv_alpha_1");
+
+    const detail = storage.getConversation(convs[0].id)!;
+    assert.equal(detail.messages.length, 4, "2 turns => 4 chronological messages (user, assistant, user, assistant)");
+    assert.equal(detail.messages[0].role, "user");
+    assert.ok(detail.messages[0].content_md.includes("First question"));
+    assert.equal(detail.messages[0].created_at, "2026-12-03T20:05:00+08:00");
+    assert.equal(detail.messages[1].role, "assistant");
+    assert.ok(detail.messages[1].content_md.includes("First reply text"));
+
+    assert.equal(detail.messages[2].role, "user");
+    assert.ok(detail.messages[2].content_md.includes("Follow-up question about code"));
+    assert.ok(detail.messages[2].content_md.includes("[附件: bundle.zip]"), "Non-media .zip should be noted as text");
+    assert.equal(detail.messages[2].attachments.length, 1, "diagram.png referenced in left+right columns must be deduplicated to 1 attachment");
+    assert.equal(detail.messages[2].attachments[0].mime, "image/png");
+
+    // Verify bundle.zip was NOT saved into _assets/ (only the 1 unique PNG across _assets/<xx>/, ignoring _thumbs)
+    const assetsDir = path.join(archiveDir, "_assets");
+    const walkFiles = (dir: string): string[] => {
+      if (!fs.existsSync(dir)) return [];
+      const out: string[] = [];
+      for (const d of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (d.name === "_thumbs") continue;
+        const full = path.join(dir, d.name);
+        if (d.isDirectory()) out.push(...walkFiles(full));
+        else if (d.isFile()) out.push(d.name);
+      }
+      return out;
+    };
+    const assetFiles = walkFiles(assetsDir);
+    const uniqueAssetHashes = new Set(assetFiles.map((f) => path.parse(f).name));
+    assert.equal(uniqueAssetHashes.size, 1, `Only 1 unique media asset hash should exist in _assets/, found: ${JSON.stringify(assetFiles)}`);
+    assert.ok(assetFiles.some((f) => f.endsWith(".png")));
+    assert.ok(assetFiles.every((f) => !f.endsWith(".zip")));
+
+    assert.equal(detail.messages[3].role, "assistant");
+    assert.ok(detail.messages[3].content_md.includes('```js\nconsole.log("ok")\n```'));
+
+    storage.close();
+  });
+
+  it("Takeout Spec #4: AI Mode HTML (both response templates, Used AI Mode skip, Lens extensionless JPEG pairing within 300s)", async () => {
+    const rootDir = makeTempDir("ai-archive-takeout-aimode-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+
+    const jpgBytes = await sharp({
+      create: { width: 10, height: 10, channels: 3, background: { r: 220, g: 80, b: 40 } },
+    })
+      .jpeg()
+      .toBuffer();
+
+    // Reverse chronological order as Takeout exports (newest first)
+    const aiModeHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Used AI Mode<br>2026年12月3日 下午5:20:00 CST
+        </div>
+        <div class="content-cell mdl-cell--6-col mdl-typography--text-right"></div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Searched for Second query using br template<br>2026年12月3日 下午5:15:00 CST
+          <p><strong>Search's response:</strong><br>Response via BR template</p>
+        </div>
+        <div class="content-cell mdl-cell--6-col mdl-typography--text-right"></div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Searched for What plant is this?<br>2026年12月3日 下午5:11:42 CST
+          <p><strong>Search's response:</strong></p>
+          <p>This is a Monstera deliciosa.</p>
+        </div>
+        <div class="content-cell mdl-cell--6-col mdl-typography--text-right"></div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Searched with Google Lens<br>2026年12月3日 下午5:11:30 CST
+        </div>
+        <div class="content-cell mdl-cell--6-col mdl-typography--text-right">
+          <img src="Unknown name.jpg" />
+        </div>
+      </div>
+    </body></html>`;
+
+    const zip = new AdmZip();
+    zip.addFile("Takeout/我的活動/AI Mode/我的活動.html", Buffer.from(aiModeHtml, "utf8"));
+    // Extensionless JPEG in ZIP (stem matches "Unknown name.jpg")
+    zip.addFile("Takeout/我的活動/AI Mode/Unknown name", jpgBytes);
+
+    const zipPath = path.join(rootDir, "takeout-aimode.zip");
+    zip.writeZip(zipPath);
+
+    const report = await importArchiveFile(storage, zipPath, "takeout-aimode.zip", "auto", "default", "", { vaultRaw: false });
+    assert.equal(report.created, 1);
+
+    const convs = storage.listConversations({ platform: "google_ai", limit: 10 }).items;
+    assert.equal(convs.length, 1);
+    assert.equal(convs[0].external_id, "google_ai_takeout_2026-12-03");
+
+    const detail = storage.getConversation(convs[0].id)!;
+    assert.equal(detail.messages.length, 4, "2 queries => 4 messages; Lens paired onto first query; Used AI Mode skipped");
+    assert.equal(detail.messages[0].role, "user");
+    assert.ok(detail.messages[0].content_md.includes("What plant is this?"));
+    assert.equal(detail.messages[0].attachments.length, 1, "Extensionless JPEG from 12s earlier Lens event must pair onto user prompt");
+    assert.equal(detail.messages[0].attachments[0].mime, "image/jpeg");
+
+    assert.equal(detail.messages[1].role, "assistant");
+    assert.ok(detail.messages[1].content_md.includes("Monstera deliciosa"));
+
+    assert.equal(detail.messages[2].role, "user");
+    assert.ok(detail.messages[2].content_md.includes("Second query using br template"));
+    assert.equal(detail.messages[3].role, "assistant");
+    assert.ok(detail.messages[3].content_md.includes("Response via BR template"));
+
+    storage.close();
+  });
+
+  it("Takeout Spec #5: NotebookLM (leading-space metadata.json, reversed Chat History, Artifacts .md, skip <app-root>, Sources role=other excluded from self_only corpus)", async () => {
+    const rootDir = makeTempDir("ai-archive-takeout-nlm-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+
+    const chatHtml = `<!doctype html><html><body>
+      <p><strong>MODEL:</strong> Second model answer on quantum states.</p>
+      <p><strong>USER:</strong> Second user question on superposition.</p>
+      <p><strong>MODEL:</strong> First model answer on waves.</p>
+      <p><strong>USER:</strong> First user question on wave-particle duality.</p>
+    </body></html>`;
+
+    const zip = new AdmZip();
+    zip.addFile(
+      "Takeout/NotebookLM/Physics Notes/ metadata.json",
+      Buffer.from(JSON.stringify({ title: "Physics Study Notebook", emoji: "⚛️" }), "utf8")
+    );
+    zip.addFile("Takeout/NotebookLM/Physics Notes/Chat History/Chat Session - s1.html", Buffer.from(chatHtml, "utf8"));
+    zip.addFile(
+      "Takeout/NotebookLM/Physics Notes/Artifacts/Summary.md",
+      Buffer.from("# Study Guide\nKey points about quantum mechanics.", "utf8")
+    );
+    zip.addFile(
+      "Takeout/NotebookLM/Physics Notes/Artifacts/天然災害 測驗",
+      Buffer.from(`<!doctype html><html><body><app-root ng-version="18.0"></app-root></body></html>`, "utf8")
+    );
+    zip.addFile(
+      "Takeout/NotebookLM/Physics Notes/Sources/Chapter1.html",
+      Buffer.from(`<html><body><h1>Textbook Chapter 1</h1><p>EXTERNAL_SOURCE_SECRET_SENTINEL_TEXT</p></body></html>`, "utf8")
+    );
+    zip.addFile(
+      "Takeout/NotebookLM/Physics Notes/Sources/Chapter1 metadata.json",
+      Buffer.from(JSON.stringify({ title: "Chapter 1 Reference", url: "https://example.edu/ch1" }), "utf8")
+    );
+
+    const zipPath = path.join(rootDir, "takeout-nlm.zip");
+    zip.writeZip(zipPath);
+
+    const report = await importArchiveFile(storage, zipPath, "takeout-nlm.zip", "auto", "default", "", { vaultRaw: false });
+    assert.equal(report.created, 3);
+
+    const convs = storage.listConversations({ platform: "notebooklm", limit: 10 }).items;
+    assert.equal(convs.length, 3, "Should import 1 chat session + 1 markdown artifact + 1 source (skipping Angular app-root quiz)");
+
+    const chatConv = convs.find((c) => c.external_id.includes("chat"))!;
+    assert.ok(chatConv, "Chat session conversation must exist");
+    const chatDetail = storage.getConversation(chatConv.id)!;
+    assert.equal(chatDetail.messages.length, 4);
+    assert.equal(chatDetail.messages[0].role, "user");
+    assert.ok(chatDetail.messages[0].content_md.includes("First user question"));
+    assert.equal(chatDetail.messages[1].role, "assistant");
+    assert.ok(chatDetail.messages[1].content_md.includes("First model answer"));
+    assert.equal(chatDetail.messages[2].role, "user");
+    assert.ok(chatDetail.messages[2].content_md.includes("Second user question"));
+    assert.equal(chatDetail.messages[3].role, "assistant");
+
+    const artifactConv = convs.find((c) => c.external_id.includes("artifact"))!;
+    assert.ok(artifactConv, "Markdown artifact must be imported");
+    const artifactDetail = storage.getConversation(artifactConv.id)!;
+    assert.equal(artifactDetail.messages[0].role, "assistant");
+    assert.ok(artifactDetail.messages[0].content_md.includes("Key points about quantum mechanics."));
+
+    const sourceConv = convs.find((c) => c.external_id.includes("source"))!;
+    assert.ok(sourceConv, "Source HTML must be imported");
+    const sourceDetail = storage.getConversation(sourceConv.id)!;
+    assert.equal(sourceDetail.messages[0].role, "other", "NotebookLM Sources MUST have role='other'");
+
+    // Critical corpus isolation check: self_only contains USER turns, NEVER Sources!
+    const selfCorpus = storage.exportCorpusJsonl({ mode: "self_only" });
+    assert.ok(selfCorpus.content.includes("First user question on wave-particle duality."));
+    assert.ok(selfCorpus.content.includes("Second user question on superposition."));
+    assert.ok(
+      !selfCorpus.content.includes("EXTERNAL_SOURCE_SECRET_SENTINEL_TEXT"),
+      "NotebookLM Sources MUST NEVER leak into corpus_self_only.jsonl"
+    );
+
+    // And in mode=all, Source has speaker_role="other" (never "ai" or "self")
+    const allCorpus = storage.exportCorpusJsonl({ mode: "all" });
+    const allRecords = allCorpus.content
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const srcRec = allRecords.find((r) => String(r.text).includes("EXTERNAL_SOURCE_SECRET_SENTINEL_TEXT"));
+    assert.ok(srcRec, "Source should still appear in full corpus export");
+    assert.equal(srcRec.speaker_role, "other");
+
+    storage.close();
+  });
+
+  it("Takeout Spec #6: YouTube CSV/HTML dedup, Chrome history dedup & My Activity skip, Assistant Said vs activity, and corpus self_only rules", async () => {
+    // Unit-check YouTube multi-object comment JSON decoder
+    assert.equal(decodeYouTubeCommentText('{"text":"@u"},{"text":" ok"}'), "@u ok");
+    assert.equal(decodeYouTubeCommentText('{"text":"Hello\\nworld"}'), "Hello\nworld");
+
+    const rootDir = makeTempDir("ai-archive-takeout-yt-chrome-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+
+    const watchHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Watched <a href="https://www.youtube.com/watch?v=abc12345">Great Tech Video</a><br>
+          <a href="https://www.youtube.com/channel/UC1">Tech Channel</a><br>
+          2026年12月3日 晚上20:10:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
+    const myActivityYtHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Watched <a href="https://www.youtube.com/watch?v=abc12345">Great Tech Video</a><br>
+          2026年12月3日 晚上20:10:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
+    const chromeJson = {
+      "Browser History": [
+        {
+          title: "Example Docs",
+          url: "https://example.com/docs",
+          time_usec: Date.UTC(2026, 11, 3, 12, 0, 0) * 1000,
+          page_transition_qualifier: "LINK",
+        },
+        {
+          title: "Example Docs Duplicate",
+          url: "https://example.com/docs",
+          time_usec: Date.UTC(2026, 11, 3, 12, 0, 0) * 1000,
+          page_transition_qualifier: "CLIENT_REDIRECT",
+        },
+      ],
+    };
+
+    const chromeBookmarksHtml = `<!DOCTYPE NETSCAPE-Bookmark-file-1>
+      <DL><p>
+        <DT><H3>Dev Links</H3>
+        <DL><p>
+          <DT><A HREF="https://nodejs.org" ADD_DATE="1764763200">Node.js Official</A>
+        </DL><p>
+      </DL><p>`;
+
+    const myActivityChromeDupHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Visited <a href="https://should-be-skipped.example">SKIP_CHROME_MY_ACTIVITY_SENTINEL</a><br>
+          2026年12月3日 晚上20:00:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
+    const assistantHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Said set timer for 10 minutes<br>2026年12月3日 下午5:00:00 CST
+        </div>
+      </div>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Used Google Assistant<br>2026年12月3日 下午5:01:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
+    const searchHtml = `<!doctype html><html><body>
+      <div class="outer-cell">
+        <div class="content-cell mdl-cell--6-col">
+          Searched for <a href="https://www.google.com/search?q=sqlite+fts5">sqlite fts5</a><br>
+          2026年12月3日 下午4:00:00 CST
+        </div>
+      </div>
+    </body></html>`;
+
+    const zip = new AdmZip();
+    zip.addFile(
+      "Takeout/YouTube 和 YouTube Music/頻道/頻道.csv",
+      Buffer.from("頻道 ID,頻道標題\nUC_ME,MyChannelName\n", "utf8")
+    );
+    zip.addFile(
+      "Takeout/YouTube 和 YouTube Music/comments/comments.csv",
+      Buffer.from(
+        '留言 ID,頻道 ID,建立時間戳記,影片 ID,留言文字\ncmt1,UC_ME,2026-12-03T12:15:00Z,vid1,"{""text"":""@u""},{""text"":"" ok""}"\n',
+        "utf8"
+      )
+    );
+    zip.addFile("Takeout/YouTube 和 YouTube Music/觀看記錄/watch-history.html", Buffer.from(watchHtml, "utf8"));
+    zip.addFile("Takeout/我的活動/YouTube/我的活動.html", Buffer.from(myActivityYtHtml, "utf8"));
+    zip.addFile("Takeout/Chrome/歷史記錄.json", Buffer.from(JSON.stringify(chromeJson), "utf8"));
+    zip.addFile("Takeout/Chrome/書籤.html", Buffer.from(chromeBookmarksHtml, "utf8"));
+    zip.addFile("Takeout/我的活動/Chrome/我的活動.html", Buffer.from(myActivityChromeDupHtml, "utf8"));
+    zip.addFile("Takeout/我的活動/Assistant/我的活動.html", Buffer.from(assistantHtml, "utf8"));
+    zip.addFile("Takeout/我的活動/Search/我的活動.html", Buffer.from(searchHtml, "utf8"));
+
+    const zipPath = path.join(rootDir, "takeout-full.zip");
+    zip.writeZip(zipPath);
+
+    const report = await importArchiveFile(storage, zipPath, "takeout-full.zip", "auto", "default", "", { vaultRaw: false });
+    assert.ok(report.created >= 5, `Expected at least 5 created conversations, got ${report.created}`);
+
+    // 1) YouTube watch-history deduplicated between watch-history.html & 我的活動/YouTube
+    const ytConvs = storage.listConversations({ platform: "youtube", limit: 20 }).items;
+    const watchConv = ytConvs.find((c) => c.external_id === "yt_watch_2026-12-03")!;
+    assert.ok(watchConv, "YouTube daily watch conversation must exist");
+    const watchDetail = storage.getConversation(watchConv.id)!;
+    assert.equal(watchDetail.messages.length, 1, "Duplicate YouTube watch record across two files must deduplicate to 1");
+    assert.equal(watchDetail.messages[0].role, "activity");
+
+    // 2) YouTube own comments decoded & stored as role="user"
+    const commentConv = ytConvs.find((c) => c.external_id.startsWith("yt_comments"))!;
+    assert.ok(commentConv, "YouTube comments conversation must exist");
+    const commentDetail = storage.getConversation(commentConv.id)!;
+    assert.equal(commentDetail.messages.length, 1);
+    assert.equal(commentDetail.messages[0].role, "user");
+    assert.ok(commentDetail.messages[0].content_md.includes("@u ok"));
+
+    // 3) Chrome history deduplicated (2 -> 1), bookmarks imported, 我的活動/Chrome skipped!
+    const chromeConvs = storage.listConversations({ platform: "chrome", limit: 20 }).items;
+    const chromeDay = chromeConvs.find((c) => c.external_id === "chrome_history_2026-12-03")!;
+    assert.ok(chromeDay, "Chrome daily history must exist");
+    const chromeDayDetail = storage.getConversation(chromeDay.id)!;
+    assert.equal(chromeDayDetail.messages.length, 1, "Duplicate (ts, url) CLIENT_REDIRECT must be deduplicated");
+    assert.equal(chromeDayDetail.messages[0].role, "activity");
+
+    const bookmarksConv = chromeConvs.find((c) => c.external_id === "chrome_bookmarks")!;
+    assert.ok(bookmarksConv, "Chrome bookmarks must be imported");
+    const allChromeText = chromeConvs
+      .map((c) => storage.getConversation(c.id)!.messages.map((m) => m.content_md).join("\n"))
+      .join("\n");
+    assert.ok(!allChromeText.includes("SKIP_CHROME_MY_ACTIVITY_SENTINEL"), "我的活動/Chrome must be skipped when 歷史記錄.json is present");
+
+    // 4) Google Search imported under google_search platform
+    const searchConvs = storage.listConversations({ platform: "google_search", limit: 10 }).items;
+    assert.equal(searchConvs.length, 1);
+    assert.ok(storage.getConversation(searchConvs[0].id)!.messages[0].content_md.includes("sqlite fts5"));
+
+    // 5) Corpus self_only check: YouTube own comment + Assistant Said INCLUDED; watch/chrome/search/non-Said EXCLUDED
+    const selfCorpus = storage.exportCorpusJsonl({ mode: "self_only" });
+    const selfRecords = selfCorpus.content
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { self_text: string; platform: string });
+    assert.equal(selfRecords.length, 2, `Expected exactly 2 self_only records (YT comment + Assistant Said), got ${selfRecords.length}`);
+    const selfTexts = selfRecords.map((r) => r.self_text).join("\n");
+    assert.ok(selfTexts.includes("@u ok"), "YouTube own comments must appear in corpus_self_only.jsonl");
+    assert.ok(
+      selfTexts.includes("set timer for 10 minutes"),
+      "Google Assistant Said command must appear in corpus_self_only.jsonl"
+    );
+    assert.ok(!selfTexts.includes("Great Tech Video"), "YouTube watch history must NOT appear in self_only");
+    assert.ok(!selfTexts.includes("Example Docs"), "Chrome history must NOT appear in self_only");
+    assert.ok(!selfTexts.includes("Node.js Official"), "Chrome bookmarks must NOT appear in self_only");
+    assert.ok(!selfTexts.includes("sqlite fts5"), "Google Search activity must NOT appear in self_only");
+    assert.ok(!selfTexts.includes("Used Google Assistant"), "Non-Said Assistant activity must NOT appear in self_only");
+
+    storage.close();
+  });
+
+  it("Takeout Spec #7: Gemini in Workspace .txt (both single-file upload and inside Takeout ZIP with sibling image)", async () => {
+    const rootDir = makeTempDir("ai-archive-takeout-workspace-");
+    const archiveDir = path.join(rootDir, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, skip_readme_write: true });
+
+    const workspaceJson = {
+      conversation_id: "ws_conv_99",
+      title: "Docs Quarterly Draft",
+      conversation_turns: [
+        {
+          timestamp: "2026-12-03T12:05:00Z",
+          user_prompt: "Draft Q4 executive summary",
+          model_response: "Here is your Q4 executive summary.",
+          attachments: [{ filename: "chart.png" }],
+          citations: [{ title: "Q4 Metrics", url: "https://docs.google.com/document/d/abc" }],
+        },
+        {
+          timestamp: "2026-12-03T12:00:00Z",
+          user_prompt: "Analyze revenue trends",
+          model_response: "Revenue grew 18% YoY.",
+        },
+      ],
+    };
+
+    // 1) Single-file .txt upload (prioritized over LINE .txt)
+    const singleReport = await importArchiveBytes(
+      storage,
+      "workspace_chat.txt",
+      Buffer.from(JSON.stringify(workspaceJson), "utf8"),
+      "auto",
+      "default",
+      "",
+      { vaultRaw: false }
+    );
+    assert.equal(singleReport.created, 1);
+
+    let convs = storage.listConversations({ platform: "gemini", limit: 10 }).items;
+    assert.equal(convs.length, 1);
+    let detail = storage.getConversation(convs[0].id)!;
+    assert.equal(detail.messages.length, 4, "2 turns sorted chronologically => 4 messages");
+    assert.ok(detail.messages[0].content_md.includes("Analyze revenue trends"), "Earlier turn must come first");
+    assert.ok(detail.messages[2].content_md.includes("Draft Q4 executive summary"));
+    assert.ok(detail.messages[3].citations.some((c) => c.url === "https://docs.google.com/document/d/abc"));
+
+    // 2) Inside a Takeout ZIP with sibling image attachment
+    const pngBytes = await sharp({
+      create: { width: 8, height: 8, channels: 3, background: { r: 20, g: 180, b: 90 } },
+    })
+      .png()
+      .toBuffer();
+
+    const wsZipJson = { ...workspaceJson, conversation_id: "ws_conv_zip_100" };
+    const zip = new AdmZip();
+    zip.addFile(
+      "Takeout/Gemini in Workspace/Conversation History/chat1.txt",
+      Buffer.from(JSON.stringify(wsZipJson), "utf8")
+    );
+    zip.addFile("Takeout/Gemini in Workspace/Conversation History/chart.png", pngBytes);
+
+    const zipPath = path.join(rootDir, "takeout-workspace.zip");
+    zip.writeZip(zipPath);
+
+    const zipReport = await importArchiveFile(storage, zipPath, "takeout-workspace.zip", "auto", "default", "", { vaultRaw: false });
+    assert.equal(zipReport.created, 1);
+
+    convs = storage.listConversations({ platform: "gemini", limit: 10 }).items;
+    const zipConv = convs.find((c) => c.external_id === "gemini_ws_ws_conv_zip_100")!;
+    assert.ok(zipConv, "ZIP Gemini in Workspace conversation must exist");
+    detail = storage.getConversation(zipConv.id)!;
+    assert.equal(detail.messages.length, 4);
+    assert.equal(detail.messages[2].attachments.length, 1, "Sibling chart.png should attach to turn 2 user message");
+    assert.equal(detail.messages[2].attachments[0].mime, "image/png");
+
+    storage.close();
+  });
 });
+
