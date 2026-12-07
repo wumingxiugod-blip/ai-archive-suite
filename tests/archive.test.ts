@@ -43,7 +43,13 @@ import {
   sanitizeFilename,
 } from "../src/storage.ts";
 import { toTaipeiDate } from "../src/time.ts";
-import { DesktopWatcherManager, extractDocxText, scanNotesDirectories } from "../src/watchers.ts";
+import {
+  DesktopWatcherManager,
+  extractDocxText,
+  scanAntigravity,
+  scanCursor,
+  scanNotesDirectories,
+} from "../src/watchers.ts";
 import { sanitizeZipEntryName } from "../src/zip_stream.ts";
 
 const require = createRequire(import.meta.url);
@@ -4209,6 +4215,262 @@ describe("Windows Autostart Scripts & Extension POST Auth Bootstrap", () => {
     assert.equal(trayPs1.includes("param([string]$ProjectDir"), true);
   });
 });
+
+describe("Desktop Watchers (Antigravity transcript.jsonl & Cursor cursorDiskKV)", () => {
+  it("scans Antigravity brain transcripts + summaries (skipping subagents) and Cursor composerData/bubbleId", async () => {
+    const archiveDir = makeTempDir("ai-archive-desktop-scan-");
+    const agDir = makeTempDir("ai-archive-ag-src-");
+    const cursorDir = makeTempDir("ai-archive-cursor-src-");
+
+    // 1) Antigravity conversation_summaries.db + main conv + subagent conv
+    const sdb = new DatabaseSync(path.join(agDir, "conversation_summaries.db"));
+    sdb.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, parent_conversation_id TEXT);");
+    sdb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run("ag-main-1", "Antigravity Real Title", "");
+    sdb.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run("ag-sub-1", "Subagent Task", "ag-main-1");
+    sdb.close();
+
+    const mainLogDir = path.join(agDir, "brain", "ag-main-1", ".system_generated", "logs");
+    fs.mkdirSync(mainLogDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(mainLogDir, "transcript.jsonl"),
+      [
+        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 0, created_at: "2026-12-06T01:00:00Z", content: "請檢查設定" }),
+        JSON.stringify({ type: "USER_INPUT", source: "SYSTEM_TRIGGER", step_index: 1, created_at: "2026-12-06T01:00:01Z", content: "ignored internal trigger" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, created_at: "2026-12-06T01:00:05Z", truncated_fields: ["content"], content: "truncated..." }),
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(mainLogDir, "transcript_full.jsonl"),
+      JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, created_at: "2026-12-06T01:00:05Z", content: "完整規劃回覆內容" }) + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(agDir, "brain", "ag-main-1", "notes.md"), "Artifact summary", "utf8");
+
+    const subLogDir = path.join(agDir, "brain", "ag-sub-1", ".system_generated", "logs");
+    fs.mkdirSync(subLogDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(subLogDir, "transcript.jsonl"),
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 0, content: "Subagent brief must be skipped" }) + "\n",
+      "utf8"
+    );
+
+    // 2) Cursor state.vscdb with cursorDiskKV composerData:* + bubbleId:*
+    const cGlobal = path.join(cursorDir, "globalStorage");
+    fs.mkdirSync(cGlobal, { recursive: true });
+    const cdb = new DatabaseSync(path.join(cGlobal, "state.vscdb"));
+    cdb.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);");
+    cdb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+      "composerData:comp-1",
+      JSON.stringify({
+        name: "Cursor Composer Test",
+        createdAt: 1765000000000,
+        fullConversationHeadersOnly: [{ bubbleId: "b1" }, { bubbleId: "b2" }],
+      })
+    );
+    cdb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+      "bubbleId:comp-1:b1",
+      JSON.stringify({ type: 1, text: "Refactor helper", timestamp: 1765000001000 })
+    );
+    cdb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+      "bubbleId:comp-1:b2",
+      JSON.stringify({ type: 2, text: "Done:", codeBlocks: [{ languageId: "ts", content: "export const ok = true;" }] })
+    );
+    cdb.close();
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir });
+    const agRes = await scanAntigravity(storage, agDir);
+    assert.equal(agRes.status, "ok");
+    assert.equal(agRes.created, 1);
+
+    const curRes = await scanCursor(storage, cursorDir);
+    assert.equal(curRes.status, "ok");
+    assert.equal(curRes.created, 1);
+
+    const agConvs = storage.listConversations({ platform: "antigravity" });
+    assert.equal(agConvs.total, 1);
+    const agDetail = storage.getConversation(agConvs.items[0].id)!;
+    assert.equal(agDetail.title, "Antigravity Real Title");
+    assert.equal(agDetail.messages.length, 3);
+    assert.equal(agDetail.messages[1].content_md, "完整規劃回覆內容");
+    assert.ok(agDetail.messages[2].content_md.includes("Artifact summary"));
+
+    const curConvs = storage.listConversations({ platform: "cursor" });
+    assert.equal(curConvs.total, 1);
+    const curDetail = storage.getConversation(curConvs.items[0].id)!;
+    assert.equal(curDetail.title, "Cursor Composer Test");
+    assert.equal(curDetail.messages.length, 2);
+    assert.ok(curDetail.messages[1].content_md.includes("export const ok = true;"));
+
+    storage.close();
+  });
+
+  it("caches unchanged desktop sources in DesktopWatcherManager and skips Antigravity internal dirs", async () => {
+    const archiveDir = makeTempDir("ai-archive-desktop-cache-");
+    const agDir = makeTempDir("ai-archive-ag-cache-src-");
+    const cursorDir = makeTempDir("ai-archive-cursor-cache-src-");
+    const emptyCodexDir = makeTempDir("ai-archive-codex-empty-");
+    const emptyCopilotDir = makeTempDir("ai-archive-copilot-empty-");
+
+    // Put noisy JSON files inside internal Antigravity dirs that must be ignored
+    for (const internalDir of ["cache", "builtin", "mcp"]) {
+      const p = path.join(agDir, internalDir);
+      fs.mkdirSync(p, { recursive: true });
+      fs.writeFileSync(path.join(p, "ignored.json"), JSON.stringify({ messages: [{ role: "user", content: "noise" }] }), "utf8");
+    }
+
+    const logDir = path.join(agDir, "brain", "ag-cache-1", ".system_generated", "logs");
+    fs.mkdirSync(logDir, { recursive: true });
+    const transcriptFile = path.join(logDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptFile,
+      JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 0, created_at: "2026-12-06T02:00:00Z", content: "First question" }) + "\n",
+      "utf8"
+    );
+
+    const cGlobal = path.join(cursorDir, "globalStorage");
+    fs.mkdirSync(cGlobal, { recursive: true });
+    const cdb = new DatabaseSync(path.join(cGlobal, "state.vscdb"));
+    cdb.exec("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);");
+    cdb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+      "composerData:c-cache",
+      JSON.stringify({ name: "Cache Composer", fullConversationHeadersOnly: [{ bubbleId: "b1" }] })
+    );
+    cdb.prepare("INSERT INTO cursorDiskKV VALUES (?, ?)").run(
+      "bubbleId:c-cache:b1",
+      JSON.stringify({ type: 1, text: "Hello Cursor" })
+    );
+    cdb.close();
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir });
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    cfg.desktop_paths = {
+      antigravity: agDir,
+      cursor: cursorDir,
+      codex: emptyCodexDir,
+      vscode_copilot: emptyCopilotDir,
+    };
+    cfg.notes_watch_dirs = [];
+    const mgr = new DesktopWatcherManager(cfg, storage);
+
+    const first = await mgr.scanAll();
+    assert.equal(first.antigravity.created, 1);
+    assert.equal(first.cursor.created, 1);
+    assert.equal(first.antigravity.scanned_files, 1); // ignored.json under cache/builtin/mcp skipped
+
+    // Second pass with unchanged files should use cache cleanly
+    const second = await mgr.scanAll();
+    assert.equal(second.antigravity.created, 0);
+    assert.equal(second.antigravity.updated, 0);
+    assert.equal(second.antigravity.unchanged, 1);
+    assert.equal(second.cursor.created, 0);
+    assert.equal(second.cursor.updated, 0);
+    assert.equal(second.cursor.unchanged, 1);
+
+    // Modifying transcript.jsonl invalidates only that Antigravity conversation
+    const bumpedTime = new Date(Date.now() + 5000);
+    fs.writeFileSync(
+      transcriptFile,
+      [
+        JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", step_index: 0, created_at: "2026-12-06T02:00:00Z", content: "First question" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 1, created_at: "2026-12-06T02:00:02Z", content: "Updated answer" }),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    fs.utimesSync(transcriptFile, bumpedTime, bumpedTime);
+
+    const third = await mgr.scanAll();
+    assert.equal(third.antigravity.updated, 1);
+    assert.equal(third.cursor.unchanged, 1);
+    assert.equal(third.cursor.updated, 0);
+
+    mgr.stop();
+    storage.close();
+  });
+
+  it("tracks FTS5 rowids in fts_row_map and cleanly updates drifted unmapped legacy FTS rows", async () => {
+    const dir = makeTempDir("ai-archive-fts-rowmap-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+
+    const r1 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "fts-conv-1",
+      title: "AlphaBetaGamma Debug Session",
+      messages: [
+        { role: "user", content: "OldAlphaToken question 繁體中文測試一" },
+        { role: "assistant", content: "Initial reply" },
+      ],
+    });
+    assert.equal(r1.status, "created");
+
+    const r2 = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "fts-conv-2",
+      title: "Second Conversation",
+      messages: [{ role: "user", content: "Second message content" }],
+    });
+    assert.equal(r2.status, "created");
+
+    // Update r1 repeatedly; FTS tables must retain exactly 1 row per conversation without stale entries
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "fts-conv-1",
+      title: "AlphaBetaGamma Debug Session",
+      messages: [
+        { role: "user", content: "NewOmegaToken question 繁體中文測試二" },
+        { role: "assistant", content: "Updated reply" },
+      ],
+    });
+
+    assert.equal(storage.listConversations({ query: "OldAlphaToken" }).total, 0);
+    assert.equal(storage.listConversations({ query: "NewOmegaToken" }).total, 1);
+    assert.equal(storage.listConversations({ query: "繁體中文測試一" }).total, 0);
+    assert.equal(storage.listConversations({ query: "繁體中文測試二" }).total, 1);
+
+    storage.close();
+
+    // Simulate a legacy unmapped DB where fts_row_map is empty and rowid != conversation_id
+    const dbFile = path.join(dir, "archive.db");
+    const rawDb = new DatabaseSync(dbFile);
+    rawDb.exec("DELETE FROM fts_row_map;");
+    rawDb.close();
+
+    const s2 = new ArchiveStorage({ archive_dir: dir });
+    await s2.upsertConversation({
+      platform: "chatgpt",
+      external_id: "fts-conv-1",
+      title: "AlphaBetaGamma Renamed Title",
+      messages: [
+        { role: "user", content: "FinalZetaToken question 繁體中文測試三" },
+        { role: "assistant", content: "Final reply" },
+      ],
+    });
+
+    assert.equal(s2.listConversations({ query: "NewOmegaToken" }).total, 0);
+    assert.equal(s2.listConversations({ query: "FinalZetaToken" }).total, 1);
+    assert.equal(s2.listConversations({ query: "繁體中文測試二" }).total, 0);
+    assert.equal(s2.listConversations({ query: "繁體中文測試三" }).total, 1);
+
+    const rawCheck = new DatabaseSync(dbFile, { readOnly: true });
+    const ftsCnt = rawCheck
+      .prepare("SELECT COUNT(*) AS cnt FROM conversations_fts WHERE conversation_id = ?")
+      .get(r1.conversation_id!) as { cnt: number };
+    const triCnt = rawCheck
+      .prepare("SELECT COUNT(*) AS cnt FROM conversations_fts_trigram WHERE conversation_id = ?")
+      .get(r1.conversation_id!) as { cnt: number };
+    const mapRow = rawCheck
+      .prepare("SELECT fts_rowid, trigram_rowid FROM fts_row_map WHERE conversation_id = ?")
+      .get(r1.conversation_id!) as { fts_rowid: number; trigram_rowid: number } | undefined;
+    rawCheck.close();
+
+    assert.equal(ftsCnt.cnt, 1);
+    assert.equal(triCnt.cnt, 1);
+    assert.ok(mapRow && mapRow.fts_rowid > 0 && mapRow.trigram_rowid > 0);
+    s2.close();
+  });
+});
+
 
 
 

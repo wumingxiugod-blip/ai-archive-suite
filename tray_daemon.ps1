@@ -63,7 +63,7 @@ function Write-Log($msg) {
 
 function Test-ArchiveHealth {
     try {
-        $h = Invoke-RestMethod -Uri "$BaseUrl/api/health" -Method GET -TimeoutSec 2 -ErrorAction Stop
+        $h = Invoke-RestMethod -Uri "$BaseUrl/api/health" -Method GET -TimeoutSec 5 -ErrorAction Stop
         return ($h -and $h.status -eq "ok")
     } catch {
         return $false

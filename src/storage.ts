@@ -831,7 +831,7 @@ export class ArchiveStorage {
 
     this.db = new DatabaseSync(this.db_path);
     this.initDb();
-    this.lastIntegrityCheck = this.checkIntegrity();
+    this.lastIntegrityCheck = this.checkStartupIntegrity();
 
     if (!this.skip_audit_log_write) {
       this.backfillAuditLogIfNeeded();
@@ -847,6 +847,40 @@ export class ArchiveStorage {
       this.db.close();
     } catch {
       // ignore if already closed
+    }
+  }
+
+  private checkStartupIntegrity(): IntegrityCheckResult {
+    const checkedAt = utcNowIso();
+    let dbSize = 0;
+    try {
+      dbSize = fs.statSync(this.db_path).size;
+    } catch {
+      dbSize = 0;
+    }
+    const STARTUP_FULL_CHECK_MAX_BYTES = 64 * 1024 * 1024;
+    if (dbSize <= STARTUP_FULL_CHECK_MAX_BYTES) {
+      return this.checkIntegrity();
+    }
+    try {
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM sqlite_master").get();
+      const result: IntegrityCheckResult = {
+        ok: true,
+        messages: ["ok (startup quick-check; click 立即檢查完整性 for full PRAGMA integrity_check)"],
+        checked_at: checkedAt,
+        db_size_bytes: dbSize,
+      };
+      this.lastIntegrityCheck = result;
+      return result;
+    } catch (err) {
+      const result: IntegrityCheckResult = {
+        ok: false,
+        messages: [err instanceof Error ? err.message : String(err)],
+        checked_at: checkedAt,
+        db_size_bytes: dbSize,
+      };
+      this.lastIntegrityCheck = result;
+      return result;
     }
   }
 
@@ -893,6 +927,9 @@ export class ArchiveStorage {
   private initDb(): void {
     this.db.exec("PRAGMA busy_timeout=5000;");
     this.db.exec("PRAGMA journal_mode=WAL;");
+    this.db.exec("PRAGMA synchronous=NORMAL;");
+    this.db.exec("PRAGMA cache_size=-65536;");
+    this.db.exec("PRAGMA temp_store=MEMORY;");
     this.db.exec("PRAGMA foreign_keys=ON;");
 
     this.db.exec(`
@@ -1058,6 +1095,35 @@ export class ArchiveStorage {
         FOREIGN KEY(person_id) REFERENCES people(id) ON DELETE CASCADE
       );
       CREATE INDEX IF NOT EXISTS idx_person_aliases_pid ON person_aliases(person_id);
+
+      CREATE TABLE IF NOT EXISTS fts_row_map (
+        conversation_id INTEGER PRIMARY KEY,
+        fts_rowid INTEGER NOT NULL DEFAULT 0,
+        trigram_rowid INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_conv_active_updated
+        ON conversations(is_deleted, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_all_updated
+        ON conversations(updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_plat_updated
+        ON conversations(is_deleted, platform, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_plat_acct_updated
+        ON conversations(is_deleted, platform, account_id, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_sens_updated
+        ON conversations(is_deleted, has_sensitive, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_conv_stats_cover
+        ON conversations(is_deleted, has_sensitive, platform, account_id, source_type, message_count, deleted_message_count, last_seen_at, updated_at);
+      CREATE INDEX IF NOT EXISTS idx_conv_account
+        ON conversations(account_id);
+      CREATE INDEX IF NOT EXISTS idx_messages_stats
+        ON messages(is_deleted, role, conversation_id, LENGTH(content_md));
+      CREATE INDEX IF NOT EXISTS idx_messages_weekly
+        ON messages(is_deleted, COALESCE(NULLIF(first_seen_at, ''), created_at), conversation_id, created_at, first_seen_at, timestamp_source);
+      CREATE INDEX IF NOT EXISTS idx_messages_speaker_stats
+        ON messages(is_deleted, speaker, conversation_id, created_at, first_seen_at);
+      CREATE INDEX IF NOT EXISTS idx_assets_size
+        ON assets(size_bytes);
     `);
 
     this.migrateColumnsIfNeeded();
@@ -1214,16 +1280,24 @@ export class ArchiveStorage {
     );
     const insFts = needsMainRebuild
       ? this.db.prepare(
-          "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+          "INSERT INTO conversations_fts (rowid, conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?, ?)"
         )
       : null;
     const insTrigram = needsTrigramRebuild
       ? this.db.prepare(
-          "INSERT INTO conversations_fts_trigram (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
+          "INSERT INTO conversations_fts_trigram (rowid, conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?, ?)"
         )
       : null;
+    const upsertMap = this.db.prepare(
+      `INSERT INTO fts_row_map (conversation_id, fts_rowid, trigram_rowid)
+       VALUES (?, ?, ?)
+       ON CONFLICT(conversation_id) DO UPDATE SET
+         fts_rowid = CASE WHEN excluded.fts_rowid > 0 THEN excluded.fts_rowid ELSE fts_row_map.fts_rowid END,
+         trigram_rowid = CASE WHEN excluded.trigram_rowid > 0 THEN excluded.trigram_rowid ELSE fts_row_map.trigram_rowid END`
+    );
     for (const c of convs) {
-      const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
+      const convId = Number(c.id);
+      const msgs = getMsgs.all(convId) as Array<Record<string, unknown>>;
       const branches = sanitizeBranches(parseJsonSafe<ConversationBranch[]>(c.branches_json, []));
       const branchTexts = branches.flatMap((b) => b.messages.map((bm) => bm.content_md));
       const safeTitle = stripSnippetSentinels(String(c.title || ""));
@@ -1237,11 +1311,12 @@ export class ArchiveStorage {
           .join("\n\n")
       );
       if (insFts) {
-        insFts.run(Number(c.id), String(c.platform), String(c.account_id), safeTitle, fullText);
+        insFts.run(convId, convId, String(c.platform), String(c.account_id), safeTitle, fullText);
       }
       if (insTrigram) {
-        insTrigram.run(Number(c.id), String(c.platform), String(c.account_id), safeTitle, fullText);
+        insTrigram.run(convId, convId, String(c.platform), String(c.account_id), safeTitle, fullText);
       }
+      upsertMap.run(convId, needsMainRebuild ? convId : 0, needsTrigramRebuild ? convId : 0);
     }
   }
 
@@ -1777,12 +1852,19 @@ export class ArchiveStorage {
       }
 
       if (!hasPendingStrikes && !needsTsEnrichment) {
-        this.db
-          .prepare("UPDATE conversations SET last_seen_at = ?, sidebar_missing_strikes = 0 WHERE id = ?")
-          .run(now, convIdFast);
-        this.db
-          .prepare("UPDATE messages SET last_seen_at = ? WHERE conversation_id = ? AND is_deleted = 0")
-          .run(now, convIdFast);
+        this.db.exec("BEGIN IMMEDIATE;");
+        try {
+          this.db
+            .prepare("UPDATE conversations SET last_seen_at = ?, sidebar_missing_strikes = 0 WHERE id = ?")
+            .run(now, convIdFast);
+          this.db
+            .prepare("UPDATE messages SET last_seen_at = ? WHERE conversation_id = ? AND is_deleted = 0")
+            .run(now, convIdFast);
+          this.db.exec("COMMIT;");
+        } catch (err) {
+          this.db.exec("ROLLBACK;");
+          throw err;
+        }
         return {
           status: "unchanged",
           conversation_id: convIdFast,
@@ -2218,7 +2300,12 @@ export class ArchiveStorage {
           finalActiveMsgs,
           deletedMsgs,
           mergedBranches,
-          mergedSystemPrompt
+          mergedSystemPrompt,
+          {
+            isNew: false,
+            oldPlatform: String(existingRow.platform || platformKey),
+            oldTitle: String(existingRow.title || ""),
+          }
         );
         this.db.exec("COMMIT;");
       } catch (err) {
@@ -2320,7 +2407,8 @@ export class ArchiveStorage {
         normalizedMsgs,
         [],
         mergedBranches,
-        mergedSystemPrompt
+        mergedSystemPrompt,
+        { isNew: true }
       );
       this.db.exec("COMMIT;");
     } catch (err) {
@@ -2457,6 +2545,70 @@ export class ArchiveStorage {
     }
   }
 
+  private deleteFtsRow(
+    table: "conversations_fts" | "conversations_fts_trigram",
+    convId: number,
+    mappedRowId: number,
+    hint?: { platform?: string; title?: string }
+  ): void {
+    if (mappedRowId > 0) {
+      this.db.prepare(`DELETE FROM ${table} WHERE rowid = ?`).run(mappedRowId);
+      return;
+    }
+
+    // Fast path for unmapped legacy DBs where rowid == convId
+    const direct = this.db
+      .prepare(`SELECT rowid, conversation_id FROM ${table} WHERE rowid = ?`)
+      .get(convId) as { rowid?: number; conversation_id?: number } | undefined;
+    if (direct && Number(direct.conversation_id) === convId) {
+      this.db.prepare(`DELETE FROM ${table} WHERE rowid = ?`).run(convId);
+      return;
+    }
+
+    // Narrow FTS5 MATCH probe for unmapped rows whose rowid drifted after prior updates
+    const safePlat = /^[a-z0-9_]+$/.test(hint?.platform || "") ? hint!.platform! : "";
+    const cleanTitle = stripSnippetSentinels(String(hint?.title || "")).replace(/"/g, " ").trim();
+    if (safePlat && cleanTitle) {
+      let matchQuery = "";
+      if (table === "conversations_fts") {
+        const words = (cleanTitle.match(/[a-zA-Z0-9_]{2,}/g) || [])
+          .sort((a, b) => b.length - a.length)
+          .slice(0, 3);
+        if (words.length > 0) {
+          matchQuery = `platform : "${safePlat}" AND ${words.map((w) => `title : "${w}"`).join(" AND ")}`;
+        }
+      } else {
+        const compact = cleanTitle.replace(/\s+/g, " ").trim();
+        if (compact.length >= 3) {
+          const chunk = compact.slice(0, Math.min(8, compact.length)).replace(/"/g, "");
+          if (chunk.length >= 3) {
+            matchQuery = `platform : "${safePlat}" AND title : "${chunk}"`;
+          }
+        }
+      }
+      if (matchQuery) {
+        try {
+          const candidates = this.db
+            .prepare(`SELECT rowid, conversation_id FROM ${table} WHERE ${table} MATCH ?`)
+            .all(matchQuery) as Array<{ rowid?: number; conversation_id?: number }>;
+          const matchedRowIds = candidates
+            .filter((r) => Number(r.conversation_id) === convId && Number(r.rowid) > 0)
+            .map((r) => Number(r.rowid));
+          if (matchedRowIds.length > 0) {
+            const delStmt = this.db.prepare(`DELETE FROM ${table} WHERE rowid = ?`);
+            for (const rid of matchedRowIds) delStmt.run(rid);
+            return;
+          }
+        } catch {
+          // Ignore FTS query syntax errors on unusual titles and fall back safely
+        }
+      }
+    }
+
+    // Guaranteed-correct fallback if unmapped and hint did not locate the row
+    this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(convId);
+  }
+
   private updateFts(
     convId: number,
     platform: string,
@@ -2465,7 +2617,8 @@ export class ArchiveStorage {
     activeMsgs: StoredMessage[],
     deletedMsgs: DeletedMessageRecord[],
     branches: ConversationBranch[] = [],
-    systemPrompt = ""
+    systemPrompt = "",
+    options?: { isNew?: boolean; oldPlatform?: string; oldTitle?: string }
   ): void {
     const safeTitle = stripSnippetSentinels(title);
     const branchTexts = branches.flatMap((b) => b.messages.map((bm) => bm.content_md));
@@ -2479,19 +2632,39 @@ export class ArchiveStorage {
         .filter(Boolean)
         .join("\n\n")
     );
-    this.db.prepare("DELETE FROM conversations_fts WHERE conversation_id = ?").run(convId);
-    this.db
+
+    if (!options?.isNew) {
+      const mapRow = this.db
+        .prepare("SELECT fts_rowid, trigram_rowid FROM fts_row_map WHERE conversation_id = ?")
+        .get(convId) as { fts_rowid?: number; trigram_rowid?: number } | undefined;
+      const hint = {
+        platform: options?.oldPlatform || platform,
+        title: options?.oldTitle || safeTitle,
+      };
+      this.deleteFtsRow("conversations_fts", convId, Number(mapRow?.fts_rowid || 0), hint);
+      this.deleteFtsRow("conversations_fts_trigram", convId, Number(mapRow?.trigram_rowid || 0), hint);
+    }
+
+    const ftsRes = this.db
       .prepare(
         "INSERT INTO conversations_fts (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
       )
       .run(convId, platform, accountId, safeTitle, fullText);
-
-    this.db.prepare("DELETE FROM conversations_fts_trigram WHERE conversation_id = ?").run(convId);
-    this.db
+    const triRes = this.db
       .prepare(
         "INSERT INTO conversations_fts_trigram (conversation_id, platform, account_id, title, full_text) VALUES (?, ?, ?, ?, ?)"
       )
       .run(convId, platform, accountId, safeTitle, fullText);
+
+    this.db
+      .prepare(
+        `INSERT INTO fts_row_map (conversation_id, fts_rowid, trigram_rowid)
+         VALUES (?, ?, ?)
+         ON CONFLICT(conversation_id) DO UPDATE SET
+           fts_rowid = excluded.fts_rowid,
+           trigram_rowid = excluded.trigram_rowid`
+      )
+      .run(convId, Number(ftsRes.lastInsertRowid), Number(triRes.lastInsertRowid));
   }
 
   private writeFiles(conv: {
@@ -3383,22 +3556,54 @@ export class ArchiveStorage {
          FROM conversations`
       )
       .get() as Record<string, unknown>;
-    const msgCounts = this.db
+    const convRows = this.db
+      .prepare("SELECT id, is_deleted, platform FROM conversations")
+      .all() as Array<{ id: number; is_deleted: number; platform: string }>;
+    const activeConvIds = new Set<number>();
+    const selfEligibleConvIds = new Set<number>();
+    for (const c of convRows) {
+      if (Number(c.is_deleted || 0) === 0) {
+        const cid = Number(c.id);
+        activeConvIds.add(cid);
+        const plat = String(c.platform || "");
+        if (plat !== "youtube" && plat !== "chrome" && plat !== "google_activity") {
+          selfEligibleConvIds.add(cid);
+        }
+      }
+    }
+
+    const msgGroupRows = this.db
       .prepare(
-        `SELECT
-           SUM(CASE WHEN m.is_deleted = 0 AND c.is_deleted = 0 THEN 1 ELSE 0 END) AS active_msgs,
-           SUM(CASE WHEN m.is_deleted = 1 THEN 1 ELSE 0 END) AS del_msgs
-         FROM messages m JOIN conversations c ON c.id = m.conversation_id`
+        "SELECT conversation_id, COUNT(*) AS cnt FROM messages WHERE is_deleted = 0 GROUP BY conversation_id"
       )
+      .all() as Array<{ conversation_id: number; cnt: number }>;
+    let activeMsgs = 0;
+    for (const r of msgGroupRows) {
+      if (activeConvIds.has(Number(r.conversation_id))) {
+        activeMsgs += Number(r.cnt || 0);
+      }
+    }
+    const delMsgRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM messages WHERE is_deleted = 1")
       .get() as Record<string, unknown>;
-    const selfCounts = this.db
+    const delMsgs = Number(delMsgRow?.cnt || 0);
+
+    const selfGroupRows = this.db
       .prepare(
-        `SELECT COUNT(*) AS cnt, COALESCE(SUM(LENGTH(m.content_md)), 0) AS chars
-         FROM messages m JOIN conversations c ON c.id = m.conversation_id
-         WHERE m.is_deleted = 0 AND c.is_deleted = 0 AND m.role = 'user'
-           AND c.platform NOT IN ('youtube', 'chrome', 'google_activity')`
+        `SELECT conversation_id, COUNT(*) AS cnt, COALESCE(SUM(LENGTH(content_md)), 0) AS chars
+         FROM messages
+         WHERE is_deleted = 0 AND role = 'user'
+         GROUP BY conversation_id`
       )
-      .get() as Record<string, unknown>;
+      .all() as Array<{ conversation_id: number; cnt: number; chars: number }>;
+    let selfMsgCount = 0;
+    let selfCharCount = 0;
+    for (const r of selfGroupRows) {
+      if (selfEligibleConvIds.has(Number(r.conversation_id))) {
+        selfMsgCount += Number(r.cnt || 0);
+        selfCharCount += Number(r.chars || 0);
+      }
+    }
     const eventCount = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM audit_events")
       .get() as Record<string, unknown>;
@@ -3431,11 +3636,11 @@ export class ArchiveStorage {
       total_conversations: Number(convCounts?.active_cnt || 0),
       deleted_conversations: Number(convCounts?.del_cnt || 0),
       sensitive_conversations: Number(convCounts?.sens_cnt || 0),
-      total_messages: Number(msgCounts?.active_msgs || 0),
-      deleted_messages: Number(msgCounts?.del_msgs || 0),
+      total_messages: activeMsgs,
+      deleted_messages: delMsgs,
       total_events: Number(eventCount?.cnt || 0),
-      total_self_messages: Number(selfCounts?.cnt || 0),
-      total_self_chars: Number(selfCounts?.chars || 0),
+      total_self_messages: selfMsgCount,
+      total_self_chars: selfCharCount,
       total_assets: Number(assetRow?.cnt || 0),
       assets_size_bytes: Number(assetRow?.total_bytes || 0),
       db_size_bytes: dbSize,
@@ -3586,7 +3791,8 @@ export class ArchiveStorage {
         conv.messages,
         conv.deleted_messages,
         cleanBranches,
-        conv.system_prompt
+        conv.system_prompt,
+        { isNew: true }
       );
       this.db.exec("COMMIT;");
       return convId;

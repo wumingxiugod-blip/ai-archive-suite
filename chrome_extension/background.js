@@ -142,7 +142,7 @@ async function resolveWorkingApiBase() {
   for (const base of candidates) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 2000);
+      const timer = setTimeout(() => controller.abort(), 5000);
       const res = await fetch(`${base}/api/health`, { signal: controller.signal });
       clearTimeout(timer);
       if (res.ok) {

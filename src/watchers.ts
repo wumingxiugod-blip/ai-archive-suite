@@ -180,6 +180,60 @@ function tallyUpsert(target: WatcherScanResult, status: string): void {
   else target.unchanged += 1;
 }
 
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function statStamp(filePath: string): string {
+  try {
+    const st = fs.statSync(filePath);
+    return `${Math.trunc(st.mtimeMs)}:${st.size}`;
+  } catch {
+    return "";
+  }
+}
+
+const ANTIGRAVITY_INTERNAL_DIRS = new Set([
+  "brain",
+  "builtin",
+  "cache",
+  "conversations",
+  "knowledge",
+  "mcp",
+  "plugin_data",
+  "presence",
+  "scratch",
+  "sidecar_data",
+  "annotations",
+  "bin",
+  "lib",
+  "daemon",
+  "crashes",
+  "chapter_titles",
+  "node_modules",
+]);
+
+function buildAntigravityConvStamp(
+  convDir: string,
+  transcriptPath: string,
+  fullPath: string,
+  title: string
+): string {
+  const parts = [`t=${title}`, `tr=${statStamp(transcriptPath)}`, `tf=${statStamp(fullPath)}`];
+  try {
+    const entries = fs
+      .readdirSync(convDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md"))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const e of entries) {
+      parts.push(`md:${e.name}=${statStamp(path.join(convDir, e.name))}`);
+    }
+  } catch {
+    // ignore unreadable directory
+  }
+  return parts.join("|");
+}
+
 function listWorkspaceStorageDbs(appName: string, customBase?: string): { foundRoot: boolean; dbs: string[] } {
   const dbs: string[] = [];
   let foundRoot = false;
@@ -219,91 +273,348 @@ function listWorkspaceStorageDbs(appName: string, customBase?: string): { foundR
   return { foundRoot, dbs };
 }
 
-function readStateDbValues(dbPath: string, keyLike: string): Array<[string, string]> {
-  const tmpCopy = path.join(
-    os.tmpdir(),
-    `ai_arch_${shortHash(dbPath, 8)}_${Date.now()}.vscdb`
-  );
+function copySqliteAndReadRows<T>(
+  dbPath: string,
+  queryFn: (db: DatabaseSync) => T,
+  fallback: T
+): T {
+  if (!fs.existsSync(dbPath)) return fallback;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-arch-sqlite-"));
+  const tmpCopy = path.join(tmpDir, path.basename(dbPath));
   try {
     fs.copyFileSync(dbPath, tmpCopy);
-    const db = new DatabaseSync(tmpCopy, { open: true });
+    for (const sfx of ["-wal", "-shm"]) {
+      const side = `${dbPath}${sfx}`;
+      if (fs.existsSync(side)) {
+        try {
+          fs.copyFileSync(side, `${tmpCopy}${sfx}`);
+        } catch {
+          // Ignore transient WAL/SHM copy error
+        }
+      }
+    }
+    const db = new DatabaseSync(tmpCopy, { readOnly: true });
     try {
-      const rows = db
-        .prepare("SELECT key, value FROM ItemTable WHERE key LIKE ?")
-        .all(keyLike) as Array<Record<string, unknown>>;
-      return rows.map((r) => [String(r.key ?? ""), String(r.value ?? "")]);
+      return queryFn(db);
     } finally {
       db.close();
     }
   } catch {
-    return [];
+    return fallback;
   } finally {
     try {
-      if (fs.existsSync(tmpCopy)) fs.unlinkSync(tmpCopy);
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
     }
   }
 }
 
-export async function scanCursor(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+function readStateDbPairs(dbPath: string): Array<{ table: string; key: string; value: string }> {
+  return copySqliteAndReadRows(
+    dbPath,
+    (db) => {
+      const tables = new Set(
+        (
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+            .all() as Array<Record<string, unknown>>
+        ).map((r) => String(r.name || ""))
+      );
+      const out: Array<{ table: string; key: string; value: string }> = [];
+      for (const tbl of ["ItemTable", "cursorDiskKV"]) {
+        if (!tables.has(tbl)) continue;
+        const rows = db.prepare(`SELECT key, value FROM ${tbl}`).all() as Array<
+          Record<string, unknown>
+        >;
+        for (const r of rows) {
+          const rawVal = r.value;
+          const strVal = Buffer.isBuffer(rawVal)
+            ? rawVal.toString("utf8")
+            : String(rawVal ?? "");
+          out.push({ table: tbl, key: String(r.key ?? ""), value: strVal });
+        }
+      }
+      return out;
+    },
+    []
+  );
+}
+
+function extractCursorBubbleText(bubble: Record<string, unknown>): string {
+  let txt = String(bubble.text || bubble.rawText || "").trim();
+  if (!txt && typeof bubble.richText === "string" && !bubble.richText.trim().startsWith("{")) {
+    txt = bubble.richText.trim();
+  }
+  const blocks = (bubble.codeBlocks || bubble.suggestedCodeBlocks || []) as unknown[];
+  if (Array.isArray(blocks)) {
+    for (const rawCb of blocks) {
+      if (!rawCb || typeof rawCb !== "object") continue;
+      const cb = rawCb as Record<string, unknown>;
+      const code = String(cb.content || cb.code || "").trim();
+      const lang = String(cb.languageId || cb.language || "").trim();
+      if (code && !txt.includes(code)) {
+        txt = `${txt}\n\n\`\`\`${lang}\n${code}\n\`\`\``.trim();
+      }
+    }
+  }
+  return txt;
+}
+
+function normalizeIsoTs(val: unknown): string {
+  if (val === null || val === undefined || val === "") return "";
+  if (typeof val === "number") {
+    if (!Number.isFinite(val) || val <= 0) return "";
+    const ms = val > 1e12 ? val : val * 1000;
+    return new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  }
+  const s = String(val).trim();
+  if (/^\d+$/.test(s)) return normalizeIsoTs(Number(s));
+  return s;
+}
+
+export async function scanCursor(
+  storage: ArchiveStorage,
+  customPath?: string,
+  stampCache?: Map<string, string>
+): Promise<WatcherScanResult> {
   const { foundRoot, dbs } = listWorkspaceStorageDbs("Cursor", customPath || undefined);
   if (!foundRoot) return emptyResult("path_not_found");
+  const cursorStamp = stampCache
+    ? dbs.map((p) => `${p}=${statStamp(p)}|${statStamp(`${p}-wal`)}`).join(";")
+    : "";
+  const cacheKey = `cursor:${customPath || "__default__"}`;
+  if (stampCache && cursorStamp && stampCache.get(cacheKey) === cursorStamp) {
+    const cachedOut = emptyResult("ok");
+    cachedOut.scanned_files = dbs.length;
+    cachedOut.unchanged = Number(stampCache.get(`${cacheKey}:count`) || "0");
+    return cachedOut;
+  }
+  const out = await scanCursorImpl(storage, dbs);
+  if (stampCache && cursorStamp) {
+    stampCache.set(cacheKey, cursorStamp);
+    stampCache.set(`${cacheKey}:count`, String(out.created + out.updated + out.unchanged));
+  }
+  return out;
+}
+
+async function scanCursorImpl(storage: ArchiveStorage, dbs: string[]): Promise<WatcherScanResult> {
   const out = emptyResult("ok");
+  const composerTitles = new Map<string, string>();
+  const composers = new Map<string, { dbPath: string; comp: Record<string, unknown> }>();
+  const bubblesByComposer = new Map<string, Map<string, Record<string, unknown>>>();
+
   for (const dbPath of dbs) {
+    await yieldEventLoop();
     out.scanned_files += 1;
-    const pairs = [
-      ...readStateDbValues(dbPath, "%aichat%"),
-      ...readStateDbValues(dbPath, "%composer%"),
-    ];
-    for (const [, rawVal] of pairs) {
-      let data: unknown;
-      try {
-        data = JSON.parse(rawVal);
-      } catch {
-        continue;
-      }
-      if (!data || typeof data !== "object") continue;
-      const obj = data as Record<string, unknown>;
-      const tabs = (obj.tabs || obj.allComposers || []) as unknown[];
-      if (!Array.isArray(tabs)) continue;
-
-      for (const rawTab of tabs) {
-        if (!rawTab || typeof rawTab !== "object") continue;
-        const tab = rawTab as Record<string, unknown>;
-        const tabId = String(tab.tabId || tab.composerId || "");
-        const title = String(tab.chatTitle || tab.name || "Cursor Chat").trim() || "Cursor Chat";
-        const bubbles = (tab.bubbles || tab.conversation || []) as unknown[];
-        if (!Array.isArray(bubbles)) continue;
-
-        const messages: MessageInput[] = [];
-        for (const rawB of bubbles) {
-          if (!rawB || typeof rawB !== "object") continue;
-          const b = rawB as Record<string, unknown>;
-          const rawType = String(b.type || b.role || "").toLowerCase();
-          const role =
-            rawType === "user" || rawType === "human" || b.type === 1 ? "user" : "assistant";
-          const text = String(b.text || b.rawText || b.content || "").trim();
-          if (text) messages.push({ role, content: text });
+    const pairs = readStateDbPairs(dbPath);
+    for (const { key, value } of pairs) {
+      if (
+        key === "workbench.panel.aichat.view.aichat.chatdata" ||
+        key.includes("aichat") ||
+        key === "composer.composerData"
+      ) {
+        let data: unknown;
+        try {
+          data = JSON.parse(value);
+        } catch {
+          continue;
         }
+        if (!data || typeof data !== "object") continue;
+        const obj = data as Record<string, unknown>;
+        if (Array.isArray(obj.allComposers)) {
+          for (const rawItem of obj.allComposers) {
+            if (!rawItem || typeof rawItem !== "object") continue;
+            const item = rawItem as Record<string, unknown>;
+            if (item.composerId && item.name) {
+              composerTitles.set(String(item.composerId), String(item.name));
+            }
+          }
+        }
+        const tabs = (obj.tabs || obj.allComposers || []) as unknown[];
+        if (!Array.isArray(tabs)) continue;
+        for (const rawTab of tabs) {
+          if (!rawTab || typeof rawTab !== "object") continue;
+          const tab = rawTab as Record<string, unknown>;
+          const tabId = String(tab.tabId || tab.composerId || "");
+          const title = String(tab.chatTitle || tab.name || "Cursor Chat").trim() || "Cursor Chat";
+          const bubbles = (tab.bubbles || tab.conversation || []) as unknown[];
+          if (!Array.isArray(bubbles) || bubbles.length === 0) continue;
 
-        if (messages.length > 0) {
-          const res = await storage.upsertConversation({
-            platform: "cursor",
-            external_id: tabId || shortHash(`${dbPath}:${title}`, 12),
-            title,
-            messages,
-            source_type: "desktop",
-          });
-          tallyUpsert(out, res.status);
+          const messages: MessageInput[] = [];
+          for (const rawB of bubbles) {
+            if (!rawB || typeof rawB !== "object") continue;
+            const b = rawB as Record<string, unknown>;
+            const rawType = String(b.type || b.role || "").toLowerCase();
+            const role =
+              rawType === "user" || rawType === "human" || b.type === 1 ? "user" : "assistant";
+            const text = extractCursorBubbleText(b);
+            if (text) {
+              messages.push({
+                role,
+                content: text,
+                created_at: normalizeIsoTs(b.timestamp || tab.lastSendTime),
+              });
+            }
+          }
+
+          if (messages.length > 0) {
+            const res = await storage.upsertConversation({
+              platform: "cursor",
+              external_id: tabId || shortHash(`${dbPath}:${title}`, 12),
+              title,
+              messages,
+              source_type: "desktop",
+            });
+            tallyUpsert(out, res.status);
+          }
+        }
+      } else if (key.startsWith("composerData:")) {
+        const cid = key.slice("composerData:".length);
+        try {
+          const obj = JSON.parse(value);
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+            composers.set(cid, { dbPath, comp: obj as Record<string, unknown> });
+          }
+        } catch {
+          // ignore invalid JSON
+        }
+      } else if (key.startsWith("bubbleId:")) {
+        const parts = key.split(":");
+        if (parts.length >= 3) {
+          const cid = parts[1];
+          const bid = parts.slice(2).join(":");
+          try {
+            const obj = JSON.parse(value);
+            if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+              let bmap = bubblesByComposer.get(cid);
+              if (!bmap) {
+                bmap = new Map();
+                bubblesByComposer.set(cid, bmap);
+              }
+              bmap.set(bid, obj as Record<string, unknown>);
+            }
+          } catch {
+            // ignore invalid JSON
+          }
         }
       }
+    }
+  }
+
+  for (const [cid, { comp }] of composers.entries()) {
+    const headers = Array.isArray(comp.fullConversationHeadersOnly)
+      ? comp.fullConversationHeadersOnly
+      : [];
+    const orderedBubbles: Array<Record<string, unknown>> = [];
+    const bmap = bubblesByComposer.get(cid);
+    if (headers.length > 0 && bmap) {
+      for (const h of headers) {
+        if (h && typeof h === "object" && (h as Record<string, unknown>).bubbleId) {
+          const b = bmap.get(String((h as Record<string, unknown>).bubbleId));
+          if (b) orderedBubbles.push(b);
+        }
+      }
+    }
+    if (orderedBubbles.length === 0 && Array.isArray(comp.conversation)) {
+      for (const b of comp.conversation) {
+        if (b && typeof b === "object") orderedBubbles.push(b as Record<string, unknown>);
+      }
+    }
+    if (orderedBubbles.length === 0) continue;
+
+    let title = String(comp.name || composerTitles.get(cid) || "").trim();
+    if (!title) {
+      const firstUser = orderedBubbles.find(
+        (b) =>
+          (b.type === 1 || String(b.type || b.role || "").toLowerCase() === "user") &&
+          extractCursorBubbleText(b)
+      );
+      const firstTxt = firstUser ? extractCursorBubbleText(firstUser) : "";
+      title = firstTxt ? firstTxt.split(/\r?\n/)[0].slice(0, 60) : `Cursor ${cid.slice(0, 8)}`;
+    }
+
+    const compTs = normalizeIsoTs(comp.createdAt);
+    const messages: MessageInput[] = [];
+    for (const b of orderedBubbles) {
+      const txt = extractCursorBubbleText(b);
+      if (!txt) continue;
+      const rawType = String(b.type || b.role || "").toLowerCase();
+      const role = rawType === "user" || rawType === "human" || b.type === 1 ? "user" : "assistant";
+      messages.push({
+        role,
+        content: txt,
+        created_at: normalizeIsoTs(b.createdAt || b.timestamp || compTs),
+      });
+    }
+
+    if (messages.length > 0) {
+      const res = await storage.upsertConversation({
+        platform: "cursor",
+        external_id: `cursor_composer_${cid}`,
+        title,
+        messages,
+        source_type: "desktop",
+        created_at: compTs,
+      });
+      tallyUpsert(out, res.status);
     }
   }
   return out;
 }
 
-export async function scanAntigravity(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+function parseJsonlSafe(filePath: string, maxBytes = 64 * 1024 * 1024): Array<Record<string, unknown>> {
+  try {
+    const stat = fs.statSync(filePath);
+    if (stat.size === 0 || stat.size > maxBytes) return [];
+    const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+    const out: Array<Record<string, unknown>> = [];
+    for (const ln of lines) {
+      const trimmed = ln.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          out.push(parsed as Record<string, unknown>);
+        }
+      } catch {
+        // skip malformed line
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function loadAntigravitySummaries(root: string): Map<string, { title: string; parentId: string }> {
+  const sdb = path.join(root, "conversation_summaries.db");
+  return copySqliteAndReadRows(
+    sdb,
+    (db) => {
+      const map = new Map<string, { title: string; parentId: string }>();
+      const rows = db
+        .prepare("SELECT conversation_id, title, parent_conversation_id FROM conversation_summaries")
+        .all() as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const cid = String(r.conversation_id || "").trim();
+        if (!cid) continue;
+        map.set(cid, {
+          title: String(r.title || "").trim(),
+          parentId: String(r.parent_conversation_id || "").trim(),
+        });
+      }
+      return map;
+    },
+    new Map<string, { title: string; parentId: string }>()
+  );
+}
+
+export async function scanAntigravity(
+  storage: ArchiveStorage,
+  customPath?: string,
+  stampCache?: Map<string, string>
+): Promise<WatcherScanResult> {
   const home = os.homedir();
   const candidates = customPath
     ? [customPath]
@@ -315,62 +626,210 @@ export async function scanAntigravity(storage: ArchiveStorage, customPath?: stri
   if (existing.length === 0) return emptyResult("path_not_found");
 
   const out = emptyResult("ok");
-  const walkJson = async (dir: string) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        await walkJson(full);
-        continue;
-      }
-      if (!entry.name.endsWith(".json")) continue;
-      out.scanned_files += 1;
-      try {
-        const stat = fs.statSync(full);
-        if (stat.size > 15 * 1024 * 1024) continue;
-        const data = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
-        if (!data || typeof data !== "object" || Array.isArray(data)) continue;
-        const rawMsgs = data.messages || data.turns || data.history;
-        if (!Array.isArray(rawMsgs) || rawMsgs.length === 0) continue;
 
+  for (const base of existing) {
+    // 1) Scan Antigravity brain/<cid>/ (.system_generated/logs/transcript.jsonl + *.md artifacts)
+    const brainDir = path.join(base, "brain");
+    if (fs.existsSync(brainDir)) {
+      const summaries = loadAntigravitySummaries(base);
+      let convDirs: fs.Dirent[] = [];
+      try {
+        convDirs = fs.readdirSync(brainDir, { withFileTypes: true });
+      } catch {
+        convDirs = [];
+      }
+
+      for (const d of convDirs) {
+        if (!d.isDirectory()) continue;
+        const cid = d.name;
+        const meta = summaries.get(cid);
+        if (meta?.parentId) {
+          // Skip spawned subagent conversations so parent-AI briefs are not misattributed as human user messages
+          continue;
+        }
+        const convDir = path.join(brainDir, cid);
+        const transcriptPath = path.join(convDir, ".system_generated", "logs", "transcript.jsonl");
+        const fullPath = path.join(convDir, ".system_generated", "logs", "transcript_full.jsonl");
+        const convCacheKey = `ag_brain:${convDir}`;
+        const convStamp = stampCache
+          ? buildAntigravityConvStamp(convDir, transcriptPath, fullPath, meta?.title || "")
+          : "";
+        if (stampCache && convStamp && stampCache.get(convCacheKey) === convStamp) {
+          out.scanned_files += Number(stampCache.get(`${convCacheKey}:scanned`) || "0");
+          if (stampCache.get(`${convCacheKey}:msgs`) === "1") {
+            out.unchanged += 1;
+          }
+          continue;
+        }
+        await yieldEventLoop();
+        const scannedBefore = out.scanned_files;
         const messages: MessageInput[] = [];
-        for (const rawM of rawMsgs) {
-          if (!rawM || typeof rawM !== "object") continue;
-          const m = rawM as Record<string, unknown>;
-          const roleRaw = String(m.role || m.author || "assistant").toLowerCase();
-          const role = roleRaw.includes("user") || roleRaw.includes("human") ? "user" : "assistant";
-          const text = String(m.content || m.text || "").trim();
-          if (text) messages.push({ role, content: text });
+
+        if (fs.existsSync(transcriptPath)) {
+          out.scanned_files += 1;
+          const steps = parseJsonlSafe(transcriptPath);
+          const needsFull = steps.some(
+            (s) =>
+              (s.type === "USER_INPUT" || s.type === "PLANNER_RESPONSE") &&
+              Array.isArray(s.truncated_fields) &&
+              s.truncated_fields.includes("content")
+          );
+          const fullByStep = new Map<unknown, Record<string, unknown>>();
+          if (needsFull && fs.existsSync(fullPath)) {
+            for (const fsStep of parseJsonlSafe(fullPath)) {
+              if (fsStep.step_index !== undefined && fsStep.step_index !== null) {
+                fullByStep.set(fsStep.step_index, fsStep);
+              }
+            }
+          }
+
+          for (const rawStep of steps) {
+            const stype = String(rawStep.type || "");
+            if (stype !== "USER_INPUT" && stype !== "PLANNER_RESPONSE") continue;
+            const step =
+              Array.isArray(rawStep.truncated_fields) &&
+              rawStep.truncated_fields.includes("content") &&
+              rawStep.step_index !== undefined &&
+              fullByStep.has(rawStep.step_index)
+                ? fullByStep.get(rawStep.step_index)!
+                : rawStep;
+
+            if (stype === "USER_INPUT") {
+              const src = String(step.source || "");
+              if (src && src !== "USER_EXPLICIT") continue;
+            }
+            const text = typeof step.content === "string" ? step.content.trim() : "";
+            if (!text) continue;
+            messages.push({
+              role: stype === "USER_INPUT" ? "user" : "assistant",
+              content: text,
+              created_at: normalizeIsoTs(step.created_at),
+              platform_msg_id:
+                step.step_index !== undefined ? `ag_step_${step.step_index}` : undefined,
+            });
+          }
+        }
+
+        // Include generated Markdown artifacts inside brain/<cid>/*.md
+        try {
+          const mdFiles = fs
+            .readdirSync(convDir, { withFileTypes: true })
+            .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md"))
+            .sort((a, b) => a.name.localeCompare(b.name));
+          for (const mf of mdFiles) {
+            const mdPath = path.join(convDir, mf.name);
+            out.scanned_files += 1;
+            const txt = fs.readFileSync(mdPath, "utf8").trim();
+            if (!txt) continue;
+            const mtime = fs
+              .statSync(mdPath)
+              .mtime.toISOString()
+              .replace(/\.\d{3}Z$/, "Z");
+            messages.push({
+              role: "assistant",
+              content: `### \`${mf.name}\`\n\n${txt}`,
+              created_at: mtime,
+              platform_msg_id: `ag_md_${mf.name}`,
+            });
+          }
+        } catch {
+          // ignore unreadable artifact
         }
 
         if (messages.length > 0) {
           const res = await storage.upsertConversation({
             platform: "antigravity",
-            external_id: String(data.id || path.parse(full).name),
-            title: String(data.title || path.parse(full).name),
+            external_id: `ag_${cid}`,
+            title: meta?.title || `Antigravity ${cid.slice(0, 8)}`,
             messages,
             source_type: "desktop",
           });
           tallyUpsert(out, res.status);
         }
-      } catch {
-        // Ignore malformed files
+        if (stampCache && convStamp) {
+          stampCache.set(convCacheKey, convStamp);
+          stampCache.set(`${convCacheKey}:scanned`, String(out.scanned_files - scannedBefore));
+          stampCache.set(`${convCacheKey}:msgs`, messages.length > 0 ? "1" : "0");
+        }
       }
     }
-  };
 
-  for (const base of existing) {
+    // 2) Fallback: standalone JSON session files (skipping .system_generated / builtin / internal dirs)
+    const walkJson = async (dir: string) => {
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          if (ANTIGRAVITY_INTERNAL_DIRS.has(entry.name)) continue;
+          await walkJson(full);
+          continue;
+        }
+        if (!entry.name.endsWith(".json")) continue;
+        out.scanned_files += 1;
+        try {
+          const stat = fs.statSync(full);
+          if (stat.size > 15 * 1024 * 1024) continue;
+          const jsonStamp = `${Math.trunc(stat.mtimeMs)}:${stat.size}`;
+          const jsonKey = `ag_json:${full}`;
+          if (stampCache && stampCache.get(jsonKey) === jsonStamp) {
+            if (stampCache.get(`${jsonKey}:msgs`) === "1") {
+              out.unchanged += 1;
+            }
+            continue;
+          }
+          await yieldEventLoop();
+          const data = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
+          const messages: MessageInput[] = [];
+          if (data && typeof data === "object" && !Array.isArray(data)) {
+            const rawMsgs = data.messages || data.turns || data.history;
+            if (Array.isArray(rawMsgs) && rawMsgs.length > 0) {
+              for (const rawM of rawMsgs) {
+                if (!rawM || typeof rawM !== "object") continue;
+                const m = rawM as Record<string, unknown>;
+                const roleRaw = String(m.role || m.author || "assistant").toLowerCase();
+                const role = roleRaw.includes("user") || roleRaw.includes("human") ? "user" : "assistant";
+                const text = String(m.content || m.text || "").trim();
+                if (text) messages.push({ role, content: text });
+              }
+            }
+          }
+
+          if (messages.length > 0) {
+            const res = await storage.upsertConversation({
+              platform: "antigravity",
+              external_id: String(data.id || path.parse(full).name),
+              title: String(data.title || path.parse(full).name),
+              messages,
+              source_type: "desktop",
+            });
+            tallyUpsert(out, res.status);
+          }
+          if (stampCache) {
+            stampCache.set(jsonKey, jsonStamp);
+            stampCache.set(`${jsonKey}:msgs`, messages.length > 0 ? "1" : "0");
+          }
+        } catch {
+          // Ignore malformed files
+        }
+      }
+    };
+
     await walkJson(base);
   }
   return out;
 }
 
-export async function scanCodex(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+export async function scanCodex(
+  storage: ArchiveStorage,
+  customPath?: string,
+  stampCache?: Map<string, string>
+): Promise<WatcherScanResult> {
   const candidates = customPath
     ? [path.join(customPath, "sessions"), customPath]
     : [path.join(os.homedir(), ".codex", "sessions")];
@@ -394,6 +853,15 @@ export async function scanCodex(storage: ArchiveStorage, customPath?: string): P
       if (!entry.name.endsWith(".jsonl")) continue;
       out.scanned_files += 1;
       try {
+        const stamp = statStamp(full);
+        const cacheKey = `codex:${full}`;
+        if (stampCache && stamp && stampCache.get(cacheKey) === stamp) {
+          if (stampCache.get(`${cacheKey}:msgs`) === "1") {
+            out.unchanged += 1;
+          }
+          continue;
+        }
+        await yieldEventLoop();
         const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
         const messages: MessageInput[] = [];
         let firstPrompt = "";
@@ -456,6 +924,10 @@ export async function scanCodex(storage: ArchiveStorage, customPath?: string): P
           });
           tallyUpsert(out, res.status);
         }
+        if (stampCache && stamp) {
+          stampCache.set(cacheKey, stamp);
+          stampCache.set(`${cacheKey}:msgs`, messages.length > 0 ? "1" : "0");
+        }
       } catch {
         // Ignore unreadable files
       }
@@ -466,7 +938,11 @@ export async function scanCodex(storage: ArchiveStorage, customPath?: string): P
   return out;
 }
 
-export async function scanVsCodeCopilot(storage: ArchiveStorage, customPath?: string): Promise<WatcherScanResult> {
+export async function scanVsCodeCopilot(
+  storage: ArchiveStorage,
+  customPath?: string,
+  stampCache?: Map<string, string>
+): Promise<WatcherScanResult> {
   const roots = customPath
     ? [
         path.join(customPath, "workspaceStorage"),
@@ -507,34 +983,44 @@ export async function scanVsCodeCopilot(storage: ArchiveStorage, customPath?: st
         seenFiles.add(full);
         out.scanned_files += 1;
         try {
+          const stamp = statStamp(full);
+          const cacheKey = `copilot:${full}`;
+          if (stampCache && stamp && stampCache.get(cacheKey) === stamp) {
+            if (stampCache.get(`${cacheKey}:msgs`) === "1") {
+              out.unchanged += 1;
+            }
+            continue;
+          }
+          await yieldEventLoop();
           const data = JSON.parse(fs.readFileSync(full, "utf8")) as Record<string, unknown>;
           const requests = Array.isArray(data.requests) ? data.requests : [];
-          if (requests.length === 0) continue;
 
           const messages: MessageInput[] = [];
           let title = String(data.customTitle || "").trim();
-          for (const rawReq of requests) {
-            if (!rawReq || typeof rawReq !== "object") continue;
-            const req = rawReq as Record<string, unknown>;
-            const msgObj = (req.message as Record<string, unknown>) || {};
-            const userText = String(msgObj.text || "").trim();
-            if (userText) {
-              if (!title) title = userText.split(/\r?\n/)[0].slice(0, 60);
-              messages.push({ role: "user", content: userText });
-            }
+          if (requests.length > 0) {
+            for (const rawReq of requests) {
+              if (!rawReq || typeof rawReq !== "object") continue;
+              const req = rawReq as Record<string, unknown>;
+              const msgObj = (req.message as Record<string, unknown>) || {};
+              const userText = String(msgObj.text || "").trim();
+              if (userText) {
+                if (!title) title = userText.split(/\r?\n/)[0].slice(0, 60);
+                messages.push({ role: "user", content: userText });
+              }
 
-            const respParts = Array.isArray(req.response) ? req.response : [];
-            const botChunks: string[] = [];
-            for (const part of respParts) {
-              if (part && typeof part === "object") {
-                const p = part as Record<string, unknown>;
-                if (typeof p.value === "string" && p.value.trim()) {
-                  botChunks.push(p.value.trim());
+              const respParts = Array.isArray(req.response) ? req.response : [];
+              const botChunks: string[] = [];
+              for (const part of respParts) {
+                if (part && typeof part === "object") {
+                  const p = part as Record<string, unknown>;
+                  if (typeof p.value === "string" && p.value.trim()) {
+                    botChunks.push(p.value.trim());
+                  }
                 }
               }
-            }
-            if (botChunks.length > 0) {
-              messages.push({ role: "assistant", content: botChunks.join("\n\n") });
+              if (botChunks.length > 0) {
+                messages.push({ role: "assistant", content: botChunks.join("\n\n") });
+              }
             }
           }
 
@@ -549,6 +1035,10 @@ export async function scanVsCodeCopilot(storage: ArchiveStorage, customPath?: st
             });
             tallyUpsert(out, res.status);
           }
+          if (stampCache && stamp) {
+            stampCache.set(cacheKey, stamp);
+            stampCache.set(`${cacheKey}:msgs`, messages.length > 0 ? "1" : "0");
+          }
         } catch {
           // Ignore unreadable session files
         }
@@ -562,7 +1052,9 @@ export class DesktopWatcherManager {
   private config: import("./config.ts").AppConfig;
   private storage: ArchiveStorage;
   private timer: NodeJS.Timeout | null = null;
-  private running = false;
+  private started = false;
+  private activeScan: Promise<Record<string, WatcherScanResult>> | null = null;
+  private stampCache = new Map<string, string>();
 
   constructor(config: import("./config.ts").AppConfig, storage: ArchiveStorage) {
     this.config = config;
@@ -570,14 +1062,22 @@ export class DesktopWatcherManager {
   }
 
   async scanAll(): Promise<Record<string, WatcherScanResult>> {
+    if (this.activeScan) return this.activeScan;
+    this.activeScan = this.runScanAll().finally(() => {
+      this.activeScan = null;
+    });
+    return this.activeScan;
+  }
+
+  private async runScanAll(): Promise<Record<string, WatcherScanResult>> {
     const dp = this.config.desktop_paths || { cursor: "", antigravity: "", codex: "", vscode_copilot: "" };
     const notesDirs = this.config.notes_watch_dirs || [];
     const notesCount = notesDirs.length > 0 ? await scanNotesDirectories(this.storage, notesDirs) : 0;
     const results: Record<string, WatcherScanResult> = {
-      cursor: await scanCursor(this.storage, dp.cursor || undefined),
-      antigravity: await scanAntigravity(this.storage, dp.antigravity || undefined),
-      codex: await scanCodex(this.storage, dp.codex || undefined),
-      copilot: await scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined),
+      cursor: await scanCursor(this.storage, dp.cursor || undefined, this.stampCache),
+      antigravity: await scanAntigravity(this.storage, dp.antigravity || undefined, this.stampCache),
+      codex: await scanCodex(this.storage, dp.codex || undefined, this.stampCache),
+      copilot: await scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined, this.stampCache),
       notes: {
         status: notesDirs.length > 0 ? "ok" : "skipped",
         created: notesCount,
@@ -594,27 +1094,35 @@ export class DesktopWatcherManager {
   }
 
   start(): void {
-    if (this.timer) return;
+    if (this.started) return;
+    this.started = true;
     const intervalSec = Math.max(30, this.config.desktop_scan_interval_sec || 120);
+    const scheduleNext = (delayMs: number) => {
+      if (!this.started) return;
+      this.timer = setTimeout(() => {
+        void tick();
+      }, delayMs);
+      this.timer.unref();
+    };
     const tick = async () => {
-      if (this.running) return;
-      this.running = true;
+      if (!this.started) return;
       try {
         await this.scanAll();
       } catch (err) {
         console.error("[AI Archive] 桌面監控掃描錯誤：", err);
       } finally {
-        this.running = false;
+        if (this.started) {
+          scheduleNext(intervalSec * 1000);
+        }
       }
     };
-    setTimeout(tick, 3000).unref();
-    this.timer = setInterval(tick, intervalSec * 1000);
-    this.timer.unref();
+    scheduleNext(3000);
   }
 
   stop(): void {
+    this.started = false;
     if (this.timer) {
-      clearInterval(this.timer);
+      clearTimeout(this.timer);
       this.timer = null;
     }
   }
