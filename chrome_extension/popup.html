@@ -68,6 +68,7 @@
       <span>帳號標籤</span>
       <input type="text" id="accountIdInput" placeholder="自動偵測 / default" />
     </div>
+    <div id="accountSourceHint" style="font-size:10.5px;color:#94a3b8;text-align:right;margin-top:-2px;margin-bottom:4px;"></div>
     <div class="row"><span>離線待傳佇列</span><strong id="queueCount">0 筆</strong></div>
     <div class="queue-warn" id="queueWarning"></div>
     <div class="row">
@@ -92,7 +93,14 @@
 
   <button class="primary" id="btnSyncNow">立即備份目前對話</button>
   <button id="btnFlushQueue" style="display:none;">立即同步離線佇列</button>
-  <button class="batch" id="btnBatchGoogleAi">批次備份 Google AI 左側歷史</button>
+  <div id="batchSection" style="display:none;margin-top:6px;padding:8px 10px;background:#1e293b;border:1px solid #334155;border-radius:10px;">
+    <div class="row" style="margin:0 0 6px 0;font-size:12px;">
+      <span>僅補抓尚未存檔的討論串</span>
+      <input type="checkbox" id="chkBatchIncremental" checked />
+    </div>
+    <button class="batch" id="btnBatchGoogleAi" style="display:block;margin-top:0;">批次備份左側歷史</button>
+    <button id="btnAbortBatch" style="display:none;background:#b91c1c;border-color:#dc2626;color:#fff;font-weight:600;">中止批次備份</button>
+  </div>
   <button id="btnOpenDashboard">開啟本機搜尋介面 (Dashboard)</button>
   <div class="status" id="statusMsg"></div>
   <div class="batch-log" id="batchLog"></div>

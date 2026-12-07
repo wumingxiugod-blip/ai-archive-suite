@@ -225,6 +225,12 @@
       background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
       padding: 20px; width: 540px; max-width: 94vw; max-height: 88vh; overflow-y: auto;
     }
+    .modal-sticky-actions {
+      position: sticky; bottom: -20px; background: var(--panel);
+      margin: 14px -20px -20px -20px; padding: 12px 20px;
+      border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px;
+      z-index: 2;
+    }
     .modal h3 { margin: 0 0 12px 0; }
     .field { margin-bottom: 11px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; gap: 10px; }
     .field input[type="number"], .field input[type="text"], .field input[type="date"], .field select, .field textarea {
@@ -301,6 +307,75 @@
     .branch-box { max-width: 920px; width: 100%; margin: 0 auto; padding: 10px 14px; border-radius: 10px; background: rgba(15, 23, 42, 0.65); border: 1px solid rgba(20, 184, 166, 0.35); font-size: 13px; }
     .branch-box summary { cursor: pointer; color: #5eead4; font-weight: 600; }
     .branch-msg { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); }
+    .warn-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 8px 16px; background: rgba(245, 158, 11, 0.14); border-bottom: 1px solid rgba(245, 158, 11, 0.4);
+      color: #fde68a; font-size: 12.5px; flex-shrink: 0;
+    }
+    .warn-banner.show { display: flex; }
+    .channel-tabs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .ch-tab {
+      font-size: 11px; padding: 3px 9px; border-radius: 6px; background: var(--bg);
+      border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+    }
+    .ch-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+    .filter-drawer { font-size: 12px; color: var(--muted); }
+    .filter-drawer summary { cursor: pointer; user-select: none; }
+    .filter-drawer-grid { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+    .load-more-wrap { padding: 8px; text-align: center; }
+    .load-more-wrap button { width: 100%; }
+    .in-conv-bar {
+      display: flex; align-items: center; gap: 6px; padding: 8px 20px;
+      background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap;
+    }
+    .in-conv-bar input {
+      width: 220px; padding: 5px 8px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 12px;
+    }
+    .prompt-outline {
+      max-width: 920px; width: 100%; margin: 0 auto; padding: 9px 14px; border-radius: 10px;
+      background: var(--panel-2); border: 1px solid var(--border); font-size: 12px;
+    }
+    .prompt-outline summary { cursor: pointer; color: #93c5fd; font-weight: 600; }
+    .prompt-outline-list { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow-y: auto; }
+    .prompt-outline-item {
+      text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+      padding: 5px 8px; font-size: 12px; color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .prompt-outline-item:hover { border-color: var(--accent); }
+    mark.in-conv-hit { background: #eab308; color: #0f172a; padding: 0 2px; border-radius: 2px; }
+    mark.in-conv-hit.current { background: #f97316; color: #fff; outline: 2px solid #fdba74; }
+    .msg-body blockquote {
+      margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--accent);
+      background: rgba(15, 23, 42, 0.5); color: #cbd5e1; border-radius: 0 6px 6px 0;
+    }
+    .msg-body ul, .msg-body ol { margin: 6px 0 10px 0; padding-left: 22px; }
+    .msg-body li { margin: 3px 0; }
+    .msg-body table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 13px; }
+    .msg-body th, .msg-body td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; }
+    .msg-body th { background: rgba(15, 23, 42, 0.65); }
+    .msg-body a { color: #60a5fa; text-decoration: underline; }
+    .progress-wrap {
+      display: none; margin-top: 10px; background: var(--bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 12px;
+    }
+    .progress-wrap.show { display: block; }
+    .progress-track { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px; }
+    .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.15s; }
+    .heatmap-grid {
+      display: flex; flex-wrap: wrap; gap: 3px; margin-top: 8px;
+    }
+    .heat-cell {
+      width: 11px; height: 11px; border-radius: 2px; background: #162033; border: 1px solid rgba(51,65,85,0.45);
+    }
+    .heat-l1 { background: #1e3a8a; }
+    .heat-l2 { background: #2563eb; }
+    .heat-l3 { background: #3b82f6; }
+    .heat-l4 { background: #60a5fa; }
+    .bar-row { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 4px 0; }
+    .bar-track { flex: 1; height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--accent); }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -327,6 +402,14 @@
     </div>
   </header>
 
+  <div class="warn-banner" id="noBackupBanner" role="status">
+    <span>⚠ 尚未設定任何異地備份資料夾（目前封存僅存於本機單份）。建議加入外接硬碟或雲端同步資料夾以防硬碟損毀。</span>
+    <div style="display:flex;gap:6px;flex-shrink:0;">
+      <button type="button" class="primary" id="btnBannerOpenSettings" style="padding:4px 10px;font-size:12px;">前往設定備份路徑</button>
+      <button type="button" id="btnDismissNoBackup" style="padding:4px 8px;font-size:12px;">本次略過</button>
+    </div>
+  </div>
+
   <!-- VIEW 1: Conversations (Default) -->
   <div class="view-container active" id="view-conversations">
     <div class="layout">
@@ -338,7 +421,33 @@
               <option value="">全部帳號</option>
             </select>
           </div>
+          <div class="channel-tabs" id="channelTabs">
+            <button type="button" class="ch-tab active" data-channel="">全部</button>
+            <button type="button" class="ch-tab" data-channel="ai">AI 對話</button>
+            <button type="button" class="ch-tab" data-channel="social">社群通訊</button>
+            <button type="button" class="ch-tab" data-channel="activity">活動紀錄</button>
+            <button type="button" class="ch-tab" data-channel="notes">個人筆記</button>
+          </div>
           <div class="chips" id="platformChips"></div>
+          <details class="filter-drawer" id="convFilterDrawer">
+            <summary>進階篩選（日期範圍／人生階段／語意搜尋）</summary>
+            <div class="filter-drawer-grid">
+              <div class="search-row">
+                <input type="date" id="convStartDate" title="開始日期" />
+                <input type="date" id="convEndDate" title="結束日期" />
+              </div>
+              <div class="search-row">
+                <select id="convLifeStage" style="flex:1;">
+                  <option value="">全部人生階段</option>
+                </select>
+                <button type="button" id="btnClearConvFilters" style="padding:4px 8px;font-size:11px;">清除</button>
+              </div>
+              <label class="filter-toggle" title="啟用本機向量語意混合搜尋（需先在設定開啟本機 Embedding 服務）">
+                <input type="checkbox" id="semanticSearchToggle" />
+                <span>語意混合搜尋 (Hybrid)</span>
+              </label>
+            </div>
+          </details>
         </div>
         <div class="stats-bar">
           <span id="statsText">載入中...</span>
@@ -354,6 +463,9 @@
           </div>
         </div>
         <div class="conv-list" id="convList"></div>
+        <div class="load-more-wrap" id="convLoadMoreWrap" style="display:none;">
+          <button type="button" id="btnLoadMoreConvs">載入更多對話</button>
+        </div>
       </aside>
 
       <main class="reader">
@@ -364,15 +476,21 @@
           </div>
           <div class="reader-actions">
             <button id="btnConvTimeline">對話異動紀錄</button>
-            <button id="btnCopyMd">複製 Markdown</button>
+            <button id="btnCopyMd">複製完整 Markdown</button>
             <button class="danger" id="btnDeleteConv">刪除對話</button>
             <button class="ok" id="btnRestoreConv" style="display:none;">還原對話</button>
           </div>
         </div>
+        <div class="in-conv-bar" id="inConvSearchBar" style="display:none;">
+          <input type="text" id="inConvSearchInput" placeholder="在目前對話中搜尋並跳轉..." />
+          <button type="button" id="btnInConvPrev" style="padding:4px 8px;font-size:11px;">上一個</button>
+          <button type="button" id="btnInConvNext" style="padding:4px 8px;font-size:11px;">下一個</button>
+          <span id="inConvSearchCount" style="color:var(--muted);"></span>
+        </div>
         <div class="messages" id="readerBody">
           <div class="empty-state">
             <h3>選擇左側對話開始檢視</h3>
-            <p>支援 AI 平台、Meta (IG/FB/Messenger)、Discord、LINE 官方備份匯入與個人筆記資料夾監控；切日一律使用台灣時間（Asia/Taipei）。</p>
+            <p>支援 AI 平台、Meta (IG/FB/Messenger)、Discord、LINE、Google 日曆 (.ics) 官方備份匯入與個人筆記資料夾監控；切日一律使用台灣時間（Asia/Taipei）。</p>
           </div>
         </div>
       </main>
@@ -400,6 +518,9 @@
           <span id="tlDaysSummary">載入有紀錄的日期...</span>
         </div>
         <div class="conv-list" id="tlDaysList"></div>
+        <div class="load-more-wrap" id="tlDaysLoadMoreWrap" style="display:none;">
+          <button type="button" id="btnLoadMoreTlDays">載入更早日期</button>
+        </div>
       </aside>
       <main class="reader">
         <div class="reader-header" id="tlHeader">
@@ -414,6 +535,9 @@
             <h3>依日期回顧那一天發生的事</h3>
             <p>點選左側任一日期，即可跨平台依時間順序檢視你當天的對話與筆記；標示「自動紀錄」者代表當時無來源精確時間。</p>
           </div>
+        </div>
+        <div class="load-more-wrap" id="tlMsgsLoadMoreWrap" style="display:none;border-top:1px solid var(--border);background:var(--panel-2);">
+          <button type="button" id="btnLoadMoreTlMsgs" style="width:auto;min-width:180px;">載入更多訊息</button>
         </div>
       </main>
     </div>
@@ -436,6 +560,7 @@
             <input type="color" id="stageColor" value="#3b82f6" style="height:34px;width:44px;background:transparent;border:1px solid var(--border);border-radius:6px;" />
             <input class="inline-input" type="text" id="stageNote" placeholder="備註（選填）" style="flex:1;min-width:160px;" />
             <button class="primary" id="btnAddStage">新增階段</button>
+            <button type="button" id="btnCancelEditStage" style="display:none;">取消編輯</button>
           </div>
           <div id="stagesList"></div>
         </div>
@@ -444,16 +569,21 @@
           <div class="card">
             <h3>
               <span>人物對照表（C3）</span>
-              <span style="font-size:12px;font-weight:400;color:var(--muted);">合併多平台帳號與身分備註</span>
+              <span style="font-size:12px;font-weight:400;color:var(--muted);">合併多平台帳號、標記本人與身分備註</span>
             </h3>
             <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
-              <div style="display:flex;gap:8px;">
-                <input class="inline-input" type="text" id="personDisplayName" placeholder="統一顯示名稱（例：王小明）" style="flex:1;" />
-                <input class="inline-input" type="text" id="personNote" placeholder="關係備註（例：國中同學）" style="flex:1;" />
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input class="inline-input" type="text" id="personDisplayName" placeholder="統一顯示名稱（例：王小明）" style="flex:1;min-width:140px;" />
+                <input class="inline-input" type="text" id="personNote" placeholder="關係備註（例：國中同學）" style="flex:1;min-width:140px;" />
+                <label class="filter-toggle" title="標記為本人（語料去識別化不遮蔽，並可一鍵將該別名的歷史訊息重分類為本人發言）">
+                  <input type="checkbox" id="personIsSelf" />
+                  <span>這是本人</span>
+                </label>
               </div>
               <div style="display:flex;gap:8px;">
                 <input class="inline-input" type="text" id="personAliases" placeholder="平台別名（格式 platform:名稱，逗號分隔，例 line:小明, instagram:ming_123）" style="flex:1;" />
                 <button class="primary" id="btnAddPerson">新增人物</button>
+                <button type="button" id="btnCancelEditPerson" style="display:none;">取消編輯</button>
               </div>
             </div>
             <div id="peopleList"></div>
@@ -482,11 +612,31 @@
               <button class="primary" id="btnRunMirrorBackup">立即備份到異地</button>
               <button id="btnVerifyReplicas">校驗所有副本 SHA-256</button>
               <button id="btnVerifyRebuild">驗證從資料夾重建 DB</button>
+              <button id="btnBuildOfflineViewer" title="產生零伺服器依賴的 AI_Archive/offline_viewer.html">產生離線瀏覽器</button>
+              <button id="btnOpenDecryptDrill" title="演練解密異地敏感備份檔">加密備份解密演練</button>
+              <button id="btnRunOcrScan" title="擷取 .txt/.md/.docx 附件文字與選用 Windows 圖片 OCR">掃描附件文字／OCR</button>
+              <button id="btnReindexEmbeddings" title="透過本機 Embedding 服務建立語意搜尋索引">重建語意索引</button>
               <button id="btnMarkMigrated" title="完成硬碟或儲存媒體轉移後點擊以重設 5 年提醒">標記已完成媒體遷移</button>
             </div>
           </h3>
           <div id="maintAlertsBox"></div>
           <div class="grid-3" id="maintSummaryCards" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span>活動統計與活躍熱圖（Asia/Taipei）</span>
+            <button type="button" id="btnRefreshAnalytics" style="padding:4px 9px;font-size:11.5px;">更新統計</button>
+          </h3>
+          <div id="analyticsBox" style="font-size:12.5px;color:var(--muted);">載入統計中...</div>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span>跨平台疑似重複／相似對話整理</span>
+            <button type="button" id="btnRefreshDuplicates" style="padding:4px 9px;font-size:11.5px;">重新偵測</button>
+          </h3>
+          <div id="duplicatesBox" style="font-size:12.5px;color:var(--muted);">載入中...</div>
         </div>
 
         <div class="grid-2">
@@ -507,7 +657,7 @@
         </div>
 
         <div class="card">
-          <h3><span>近期自動維護與原始匯入保險庫紀錄（A3 / A4）</span></h3>
+          <h3><span>近期自動維護與原始匯入保險庫紀錄（A3 / A4 / P0-7）</span></h3>
           <div class="grid-2">
             <div id="maintRunsList"></div>
             <div id="rawImportsList"></div>
@@ -533,7 +683,9 @@
           <option value="deepseek">DeepSeek v2 / v3 (JSON / ZIP)</option>
           <option value="grok">Grok (JSON / ZIP)</option>
           <option value="qwen">Qwen (JSON / ZIP)</option>
-          <option value="gemini">Google Takeout 完整封存包（Gemini Apps / AI Mode / Workspace / NotebookLM / YouTube / Chrome / 我的活動）</option>
+          <option value="kimi">Kimi (JSON / ZIP)</option>
+          <option value="gemini">Google Takeout 完整封存包（Gemini Apps / AI Mode / 日曆 .ics / Workspace / NotebookLM / YouTube / Chrome / 我的活動）</option>
+          <option value="calendar">Google 日曆 (.ics)</option>
           <option value="meta">Meta — IG / FB / Messenger (JSON / ZIP)</option>
           <option value="discord">Discord (官方資料包 ZIP / Exporter JSON)</option>
           <option value="line">LINE 官方匯出 (.txt / ZIP)</option>
@@ -550,12 +702,39 @@
       </div>
       <div class="field">
         <label>選擇檔案</label>
-        <input type="file" id="importFile" accept=".json,.zip,.txt,.html,.htm" />
+        <input type="file" id="importFile" accept=".json,.zip,.txt,.html,.htm,.ics" />
+      </div>
+      <div class="progress-wrap" id="importProgressWrap">
+        <div style="display:flex;justify-content:space-between;"><span id="importProgressText">準備上傳...</span><span id="importProgressPct">0%</span></div>
+        <div class="progress-track"><div class="progress-bar" id="importProgressBar"></div></div>
       </div>
       <div class="import-result" id="importResultBox"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button type="button" data-close-modal="1">關閉</button>
         <button class="primary" id="btnDoImport">開始匯入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Decrypt Drill Modal (P3-6) -->
+  <div class="modal-backdrop" id="decryptDrillModal">
+    <div class="modal">
+      <h3>加密敏感備份解密演練</h3>
+      <p style="font-size:12px;color:var(--muted);margin-top:0;">
+        定期驗證你的備份解密密碼是否正確、檔案是否可還原。密碼僅用於記憶體即時解密，絕不寫入日誌或設定檔。
+      </p>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="drillDestPath">備份目錄或 sensitive_encrypted.enc.json 路徑</label>
+        <input type="text" id="drillDestPath" placeholder="例：D:\Backups\AI_Archive_Replica" style="width:100%;" />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="drillPassphrase">解密密碼</label>
+        <input type="password" id="drillPassphrase" placeholder="輸入加密備份時使用的密碼" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);padding:6px 8px;border-radius:6px;" />
+      </div>
+      <div class="import-result" id="drillResultBox"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button type="button" data-close-modal="1">關閉</button>
+        <button class="primary" id="btnDoDecryptDrill">執行解密演練</button>
       </div>
     </div>
   </div>
@@ -591,6 +770,33 @@
           <input type="number" id="setExportReminderDays" min="7" max="730" value="120" style="width:78px;" title="官方匯出提醒天數" />
         </div>
       </div>
+      <div class="field">
+        <label for="setMirrorDbPolicy">異地鏡像 SQLite 快照策略（省雲端流量）</label>
+        <select id="setMirrorDbPolicy" style="width:190px;">
+          <option value="weekly">每週更新一次（推薦）</option>
+          <option value="always">每次備份都更新</option>
+          <option value="skip">略過 archive.db（僅備份文字與附件）</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="setMirrorPruneOrphans">異地備份自動隔離舊孤兒檔至 _archived_removed/</label>
+        <input type="checkbox" id="setMirrorPruneOrphans" />
+      </div>
+      <div class="field">
+        <label for="setEnableAssetOcr">啟用本機附件圖片 OCR（Windows 內建，預設關閉）</label>
+        <input type="checkbox" id="setEnableAssetOcr" />
+      </div>
+      <div class="field">
+        <label for="setSemanticEnabled">啟用本機語意混合搜尋（僅連本機 Embedding 服務）</label>
+        <input type="checkbox" id="setSemanticEnabled" />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="setEmbeddingEndpoint">本機 Embedding API 端點（僅允許 127.0.0.1 / localhost）與模型名稱</label>
+        <div style="display:flex;gap:6px;">
+          <input type="text" id="setEmbeddingEndpoint" placeholder="http://127.0.0.1:11434/api/embeddings" style="flex:1;width:auto;" />
+          <input type="text" id="setEmbeddingModel" placeholder="nomic-embed-text" style="width:165px;" />
+        </div>
+      </div>
       <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
         <label for="setBackupDestinations">異地備份目標資料夾（每行一個路徑，例：外接硬碟或雲端同步資料夾，A4）</label>
         <textarea id="setBackupDestinations" placeholder="例：&#10;D:\Backups\AI_Archive_Replica&#10;C:\Users\Me\GoogleDrive\AI_Archive_Replica"></textarea>
@@ -617,7 +823,7 @@
           <button type="button" id="btnCheckIntegrity" style="padding:5px 10px;white-space:nowrap;">立即檢查完整性</button>
         </div>
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+      <div class="modal-sticky-actions">
         <button type="button" data-close-modal="1">取消</button>
         <button class="primary" id="btnSaveSettings">儲存設定</button>
       </div>
@@ -716,7 +922,7 @@
       ["grok", "Grok"], ["deepseek", "DeepSeek"], ["qwen", "Qwen"], ["kimi", "Kimi"], ["copilot", "Copilot"],
       ["cursor", "Cursor"], ["antigravity", "Antigravity"], ["codex", "Codex"],
       ["instagram", "IG"], ["messenger", "Messenger"], ["facebook", "FB"],
-      ["discord", "Discord"], ["line", "LINE"], ["notes", "個人筆記"],
+      ["discord", "Discord"], ["line", "LINE"], ["notes", "個人筆記"], ["calendar", "行事曆"],
       ["youtube", "YouTube"], ["chrome", "Chrome"],
       ["google_search", "Google Search"], ["google_lens", "Google Lens"],
       ["google_maps", "Maps"], ["google_play", "Play Store"],
@@ -729,15 +935,38 @@
       return h;
     }
 
+    let currentChannel = "";
     let currentPlatform = "";
     let currentAccount = "";
     let currentQuery = "";
+    let currentConvStartDate = "";
+    let currentConvEndDate = "";
+    let currentConvLifeStageId = "";
+    let useSemanticSearch = false;
     let includeDeleted = false;
     let sensitiveOnly = false;
     let currentConv = null;
     let searchTimer = null;
     let cachedStages = [];
+
+    const CONV_PAGE_SIZE = 60;
+    let convOffset = 0;
+    let convTotal = 0;
+
+    const TL_DAYS_PAGE_SIZE = 90;
+    let tlDaysOffset = 0;
+    let tlDaysTotal = 0;
     let selectedTlDate = "";
+
+    const TL_MSGS_PAGE_SIZE = 150;
+    let tlMsgsOffset = 0;
+    let tlMsgsTotal = 0;
+    let lastTlMsgQuery = null;
+
+    let editingStageId = null;
+    let editingPersonId = null;
+    let inConvMatches = [];
+    let inConvMatchIdx = -1;
 
     const SENSITIVE_LABELS = {
       openai_key: "OpenAI 金鑰", anthropic_key: "Anthropic 金鑰", google_api_key: "Google API 金鑰",
@@ -753,8 +982,24 @@
       message_deleted: ["刪除訊息", "del"],
       timestamp_enriched: ["補齊官方時間", "ok"],
       conversation_deleted: ["刪除對話", "del"],
-      conversation_restored: ["還原對話", "ok"]
+      conversation_restored: ["還原對話", "ok"],
+      conversation_merged: ["合併對話", "ok"]
     };
+
+    function setBtnBusy(btn, busy, busyLabel) {
+      if (!btn) return;
+      if (busy) {
+        if (!btn.dataset.origText) btn.dataset.origText = btn.textContent;
+        btn.disabled = true;
+        if (busyLabel) btn.textContent = busyLabel;
+      } else {
+        btn.disabled = false;
+        if (btn.dataset.origText) {
+          btn.textContent = btn.dataset.origText;
+          delete btn.dataset.origText;
+        }
+      }
+    }
 
     function formatSensitiveTags(tags) {
       if (!Array.isArray(tags) || !tags.length) return "";
@@ -838,6 +1083,8 @@
 
     function hydrateAuthenticatedAssets(container) {
       container.querySelectorAll("img[data-asset-path], audio[data-asset-path]").forEach(async (mediaEl) => {
+        if (mediaEl.dataset.hydrated === "1") return;
+        mediaEl.dataset.hydrated = "1";
         const assetPath = mediaEl.getAttribute("data-asset-path");
         if (!assetPath) return;
         try {
@@ -850,6 +1097,8 @@
         } catch (_) {}
       });
       container.querySelectorAll("button[data-asset-download]").forEach((btn) => {
+        if (btn.dataset.bound === "1") return;
+        btn.dataset.bound = "1";
         btn.addEventListener("click", () => {
           const assetPath = btn.getAttribute("data-asset-download") || "";
           const fname = btn.getAttribute("data-asset-name") || "attachment";
@@ -858,13 +1107,48 @@
       });
     }
 
+    // P2-2: Shared message attachment renderer for both Conversation Detail & Timeline
+    function renderMessageAttachmentsHtml(m) {
+      let attHtml = "";
+      (m.attachments || []).forEach(a => {
+        if (a && a.relpath && !(m.content_md || "").includes(a.relpath)) {
+          if (String(a.mime || "").startsWith("image/")) {
+            attHtml += `<img data-asset-path="${escapeHtml(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
+          } else if (String(a.mime || "").startsWith("audio/")) {
+            attHtml += `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"><audio controls preload="metadata" data-asset-path="${escapeHtml(a.relpath)}" style="max-width:100%;"></audio><div><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'audio')}" style="font-size:12px;">🎵 下載 ${escapeHtml(a.alt || a.relpath)}</button></div></div>`;
+          } else {
+            attHtml += `<div style="margin-top:6px;"><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'attachment')}" style="font-size:12px;">📎 下載 ${escapeHtml(a.alt || a.relpath)}</button></div>`;
+          }
+        }
+      });
+      return attHtml ? `<div class="att-grid">${attHtml}</div>` : "";
+    }
+
+    // P2-3: Safe post-escape Markdown renderer (links http(s) only, tables, lists, blockquotes, code, details)
+    function formatInlineMarkdown(rawLine) {
+      let s = escapeHtml(rawLine);
+      s = s.replace(/!\[([^\]]*)\]\((?:(?:\.\.\/)+)?(_assets\/[^)]+)\)/g, (_, alt, p) => {
+        return `<img data-asset-path="${p}" alt="${alt}" loading="lazy" />`;
+      });
+      s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+      s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawHref) => {
+        const decoded = decodeBasicEntities(rawHref);
+        if (isSafeHttpUrl(decoded)) {
+          return `<a href="${escapeHtml(decoded)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        }
+        return `${label} (${rawHref})`;
+      });
+      return s;
+    }
+
     function renderMarkdown(md, depth = 0) {
-      let text = String(md || "");
+      let text = String(md || "").replace(/\r\n?/g, "\n");
       const codeBlocks = [];
       text = text.replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
         const idx = codeBlocks.length;
         codeBlocks.push(`<pre><code class="lang-${escapeHtml(lang)}">${escapeHtml(code)}</code></pre>`);
-        return `@@CODEBLOCK_${idx}@@`;
+        return `\n@@CODEBLOCK_${idx}@@\n`;
       });
       const detailBlocks = [];
       if (depth < 2) {
@@ -873,22 +1157,87 @@
           const cleanSummary = escapeHtml(String(summaryTxt || "").trim());
           const renderedBody = renderMarkdown(String(bodyTxt || "").trim(), depth + 1);
           detailBlocks.push(`<details class="sys-prompt-box" style="margin:6px 0;"><summary>${cleanSummary}</summary><div style="margin-top:8px;">${renderedBody}</div></details>`);
-          return `@@DETAILS_${idx}@@`;
+          return `\n@@DETAILS_${idx}@@\n`;
         });
       }
-      text = escapeHtml(text);
-      text = text.replace(/!\[([^\]]*)\]\((?:(?:\.\.\/)+)?(_assets\/[^)]+)\)/g, (_, alt, p) => {
-        return `<img data-asset-path="${p}" alt="${alt}" loading="lazy" />`;
-      });
-      text = text.replace(/`([^`]+)`/g, "<code>$1</code>");
-      text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-      text = text.replace(/^### (.+)$/gm, "<h4>$1</h4>");
-      text = text.replace(/^## (.+)$/gm, "<h3>$1</h3>");
-      text = text.replace(/^# (.+)$/gm, "<h2>$1</h2>");
-      text = text.split(/\n{2,}/).map(p => `<p>${p.replace(/\n/g, "<br>")}</p>`).join("");
-      detailBlocks.forEach((html, idx) => { text = text.replace(`@@DETAILS_${idx}@@`, html); });
-      codeBlocks.forEach((html, idx) => { text = text.replace(`@@CODEBLOCK_${idx}@@`, html); });
-      return text;
+
+      const lines = text.split("\n");
+      const out = [];
+      let i = 0;
+      while (i < lines.length) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (!trimmed) { i++; continue; }
+
+        const cbMatch = /^@@CODEBLOCK_(\d+)@@$/.exec(trimmed);
+        if (cbMatch) { out.push(codeBlocks[Number(cbMatch[1])]); i++; continue; }
+        const dtMatch = /^@@DETAILS_(\d+)@@$/.exec(trimmed);
+        if (dtMatch) { out.push(detailBlocks[Number(dtMatch[1])]); i++; continue; }
+
+        if (/^### (.+)$/.test(line)) { out.push(`<h4>${formatInlineMarkdown(line.slice(4))}</h4>`); i++; continue; }
+        if (/^## (.+)$/.test(line)) { out.push(`<h3>${formatInlineMarkdown(line.slice(3))}</h3>`); i++; continue; }
+        if (/^# (.+)$/.test(line)) { out.push(`<h2>${formatInlineMarkdown(line.slice(2))}</h2>`); i++; continue; }
+
+        if (/^>\s?/.test(line)) {
+          const qLines = [];
+          while (i < lines.length && /^>\s?/.test(lines[i])) {
+            qLines.push(formatInlineMarkdown(lines[i].replace(/^>\s?/, "")));
+            i++;
+          }
+          out.push(`<blockquote>${qLines.join("<br>")}</blockquote>`);
+          continue;
+        }
+
+        if (/^\s*[-*]\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+            items.push(`<li>${formatInlineMarkdown(lines[i].replace(/^\s*[-*]\s+/, ""))}</li>`);
+            i++;
+          }
+          out.push(`<ul>${items.join("")}</ul>`);
+          continue;
+        }
+
+        if (/^\s*\d+\.\s+/.test(line)) {
+          const items = [];
+          while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+            items.push(`<li>${formatInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ""))}</li>`);
+            i++;
+          }
+          out.push(`<ol>${items.join("")}</ol>`);
+          continue;
+        }
+
+        if (trimmed.startsWith("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]+$/.test(lines[i + 1])) {
+          const headCells = trimmed.replace(/^\||\|$/g, "").split("|").map(c => `<th>${formatInlineMarkdown(c.trim())}</th>`).join("");
+          i += 2;
+          const bodyRows = [];
+          while (i < lines.length && lines[i].trim().startsWith("|")) {
+            const cells = lines[i].trim().replace(/^\||\|$/g, "").split("|").map(c => `<td>${formatInlineMarkdown(c.trim())}</td>`).join("");
+            bodyRows.push(`<tr>${cells}</tr>`);
+            i++;
+          }
+          out.push(`<table><thead><tr>${headCells}</tr></thead><tbody>${bodyRows.join("")}</tbody></table>`);
+          continue;
+        }
+
+        const paraLines = [];
+        while (
+          i < lines.length &&
+          lines[i].trim() &&
+          !/^@@(?:CODEBLOCK|DETAILS)_\d+@@$/.test(lines[i].trim()) &&
+          !/^(#{1,3}\s+|>\s?|\s*[-*]\s+|\s*\d+\.\s+)/.test(lines[i])
+        ) {
+          paraLines.push(formatInlineMarkdown(lines[i]));
+          i++;
+        }
+        out.push(`<p>${paraLines.join("<br>")}</p>`);
+      }
+
+      let html = out.join("");
+      detailBlocks.forEach((h, idx) => { html = html.replace(`@@DETAILS_${idx}@@`, h); });
+      codeBlocks.forEach((h, idx) => { html = html.replace(`@@CODEBLOCK_${idx}@@`, h); });
+      return html;
     }
 
     // ==================== Navigation Tabs ====================
@@ -900,18 +1249,37 @@
         v.classList.toggle("active", v.id === `view-${viewName}`);
       });
       if (viewName === "timeline") {
-        loadStages().then(() => loadTimelineDays());
+        loadStages().then(() => loadTimelineDays(false));
       } else if (viewName === "life") {
         loadStages();
         loadPeopleAndSuggestions();
       } else if (viewName === "maintenance") {
         loadMaintenanceCenter();
+        loadAnalytics();
+        loadDuplicates();
       }
     }
     document.querySelectorAll(".nav-tab").forEach(btn => {
       btn.addEventListener("click", () => switchView(btn.getAttribute("data-view")));
     });
     document.getElementById("maintenanceBadge").addEventListener("click", () => switchView("maintenance"));
+
+    // P0-1: Dismissible no-backup warning banner
+    function updateNoBackupBanner(dests) {
+      const banner = document.getElementById("noBackupBanner");
+      if (!banner) return;
+      const dismissed = sessionStorage.getItem("ai_archive_dismiss_no_backup") === "1";
+      const hasDest = Array.isArray(dests) && dests.length > 0;
+      banner.classList.toggle("show", !hasDest && !dismissed);
+    }
+    document.getElementById("btnDismissNoBackup").addEventListener("click", () => {
+      sessionStorage.setItem("ai_archive_dismiss_no_backup", "1");
+      document.getElementById("noBackupBanner").classList.remove("show");
+    });
+    document.getElementById("btnBannerOpenSettings").addEventListener("click", () => {
+      document.getElementById("setApiTokenDisplay").value = API_TOKEN || "(未啟用)";
+      document.getElementById("settingsModal").classList.add("open");
+    });
 
     // ==================== Conversations View ====================
     function renderChips() {
@@ -921,10 +1289,30 @@
         const div = document.createElement("div");
         div.className = "chip" + (currentPlatform === key ? " active" : "");
         div.textContent = label;
-        div.addEventListener("click", () => { currentPlatform = key; renderChips(); loadConversations(); });
+        div.addEventListener("click", () => { currentPlatform = key; renderChips(); loadConversations(false); });
         container.appendChild(div);
       });
     }
+
+    document.getElementById("channelTabs").addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-channel]");
+      if (!btn) return;
+      currentChannel = btn.getAttribute("data-channel") || "";
+      document.querySelectorAll("#channelTabs .ch-tab").forEach(b => b.classList.toggle("active", b === btn));
+      loadConversations(false);
+    });
+
+    document.getElementById("convStartDate").addEventListener("change", (e) => { currentConvStartDate = e.target.value; loadConversations(false); });
+    document.getElementById("convEndDate").addEventListener("change", (e) => { currentConvEndDate = e.target.value; loadConversations(false); });
+    document.getElementById("convLifeStage").addEventListener("change", (e) => { currentConvLifeStageId = e.target.value; loadConversations(false); });
+    document.getElementById("semanticSearchToggle").addEventListener("change", (e) => { useSemanticSearch = e.target.checked; loadConversations(false); });
+    document.getElementById("btnClearConvFilters").addEventListener("click", () => {
+      currentConvStartDate = ""; currentConvEndDate = ""; currentConvLifeStageId = "";
+      document.getElementById("convStartDate").value = "";
+      document.getElementById("convEndDate").value = "";
+      document.getElementById("convLifeStage").value = "";
+      loadConversations(false);
+    });
 
     function renderIntegrityStatus(integrity, dbSizeBytes) {
       const badge = document.getElementById("integrityBadge");
@@ -969,6 +1357,7 @@
       sel.value = prev;
 
       if (data.settings) {
+        updateNoBackupBanner(data.settings.backup_destinations || []);
         document.getElementById("setKeepOriginalImages").checked = data.settings.keep_original_images !== false;
         document.getElementById("setWebp").checked = !!data.settings.convert_images_to_webp;
         document.getElementById("setWebpQuality").value = data.settings.webp_quality || 88;
@@ -976,6 +1365,12 @@
         document.getElementById("setPollSec").value = data.settings.desktop_poll_interval_sec || 120;
         document.getElementById("setStaleDays").value = data.settings.platform_stale_days || 14;
         document.getElementById("setExportReminderDays").value = data.settings.export_reminder_days || 120;
+        document.getElementById("setMirrorDbPolicy").value = data.settings.mirror_db_policy || "weekly";
+        document.getElementById("setMirrorPruneOrphans").checked = !!data.settings.mirror_prune_orphans;
+        document.getElementById("setEnableAssetOcr").checked = !!data.settings.enable_asset_ocr;
+        document.getElementById("setSemanticEnabled").checked = !!data.settings.semantic_search_enabled;
+        document.getElementById("setEmbeddingEndpoint").value = data.settings.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings";
+        document.getElementById("setEmbeddingModel").value = data.settings.embedding_model || "";
         document.getElementById("setBackupDestinations").value = (data.settings.backup_destinations || []).join("\n");
         document.getElementById("setNotesWatchDirs").value = (data.settings.notes_watch_dirs || []).join("\n");
         const extInput = document.getElementById("setAllowedExtIds");
@@ -988,6 +1383,7 @@
         const res = await fetch("/api/maintenance/status", { headers: authHeaders() });
         if (!res.ok) return;
         const data = await res.json();
+        updateNoBackupBanner(data.backup_destinations || []);
         const alerts = data.alerts || [];
         const badge = document.getElementById("maintenanceBadge");
         const crit = alerts.filter(a => a.severity === "critical").length;
@@ -1006,25 +1402,11 @@
       } catch (_) {}
     }
 
-    async function loadConversations() {
-      const params = new URLSearchParams({ limit: "100" });
-      if (currentPlatform) params.set("platform", currentPlatform);
-      if (currentAccount) params.set("account_id", currentAccount);
-      if (currentQuery) params.set("q", currentQuery);
-      if (includeDeleted) params.set("include_deleted", "true");
-      if (sensitiveOnly) params.set("sensitive_only", "1");
-      const res = await fetch("/api/conversations?" + params.toString(), { headers: authHeaders() });
-      if (!res.ok) return;
-      const data = await res.json();
-      const list = document.getElementById("convList");
-      list.innerHTML = "";
-      if (!data.items.length) {
-        list.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無符合條件的對話</div>`;
-        return;
-      }
-      data.items.forEach(item => {
+    function appendConversationItems(list, items) {
+      items.forEach(item => {
+        const id = item.id ?? item.conversation_id;
         const div = document.createElement("div");
-        div.className = "conv-item" + (currentConv && currentConv.id === item.id ? " active" : "");
+        div.className = "conv-item" + (currentConv && currentConv.id === id ? " active" : "");
         const acctBadge = `<span class="acct-pill">${escapeHtml(item.account_id || "default")}</span>`;
         const delBadge = item.is_deleted
           ? `<span class="del-pill">已刪除</span>`
@@ -1034,18 +1416,73 @@
         const branchBadge = item.branch_count > 0
           ? `<span class="branch-pill">分支 ×${item.branch_count}</span>` : "";
         const modelBadge = item.model_name ? `<span class="model-pill">${escapeHtml(item.model_name)}</span>` : "";
+        const semBadge = typeof item.semantic_similarity === "number"
+          ? `<span class="branch-pill">語意 ${(item.semantic_similarity * 100).toFixed(0)}%</span>` : "";
         div.innerHTML = `
-          <div class="conv-title">${escapeHtml(item.title)}${sensBadge}${branchBadge}${delBadge}</div>
+          <div class="conv-title">${escapeHtml(item.title)}${sensBadge}${branchBadge}${semBadge}${delBadge}</div>
           <div class="conv-meta">
-            <span>${escapeHtml(item.platform)}${acctBadge}${modelBadge} · ${item.message_count} 則</span>
+            <span>${escapeHtml(item.platform)}${acctBadge}${modelBadge} · ${item.message_count ?? 0} 則</span>
             <span>${escapeHtml((item.updated_at || "").slice(0, 16).replace("T", " "))}</span>
           </div>
         `;
         if (item.snippet) div.appendChild(buildSafeSnippetElement(item.snippet));
-        div.addEventListener("click", () => openConversation(item.id));
+        div.addEventListener("click", () => openConversation(id));
         list.appendChild(div);
       });
     }
+
+    async function loadConversations(append = false) {
+      const list = document.getElementById("convList");
+      const moreWrap = document.getElementById("convLoadMoreWrap");
+      if (!append) convOffset = 0;
+
+      if (useSemanticSearch && currentQuery) {
+        const params = new URLSearchParams({ q: currentQuery, semantic: "1", limit: String(CONV_PAGE_SIZE) });
+        if (currentPlatform) params.set("platform", currentPlatform);
+        const res = await fetch("/api/search?" + params.toString(), { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        list.innerHTML = "";
+        const items = data.hits || [];
+        if (!items.length) {
+          list.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無符合條件的對話</div>`;
+        } else {
+          appendConversationItems(list, items);
+        }
+        moreWrap.style.display = "none";
+        return;
+      }
+
+      const params = new URLSearchParams({ limit: String(CONV_PAGE_SIZE), offset: String(convOffset) });
+      if (currentChannel) params.set("channel_type", currentChannel);
+      if (currentPlatform) params.set("platform", currentPlatform);
+      if (currentAccount) params.set("account_id", currentAccount);
+      if (currentQuery) params.set("q", currentQuery);
+      if (currentConvStartDate) params.set("start_date", currentConvStartDate);
+      if (currentConvEndDate) params.set("end_date", currentConvEndDate);
+      if (currentConvLifeStageId) params.set("life_stage_id", currentConvLifeStageId);
+      if (includeDeleted) params.set("include_deleted", "true");
+      if (sensitiveOnly) params.set("sensitive_only", "1");
+
+      const res = await fetch("/api/conversations?" + params.toString(), { headers: authHeaders() });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!append) list.innerHTML = "";
+      const items = data.items || [];
+      convTotal = data.total ?? items.length;
+      if (!items.length && !append) {
+        list.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無符合條件的對話</div>`;
+        moreWrap.style.display = "none";
+        return;
+      }
+      appendConversationItems(list, items);
+      convOffset += items.length;
+      moreWrap.style.display = convOffset < convTotal ? "block" : "none";
+      const btn = document.getElementById("btnLoadMoreConvs");
+      if (btn) btn.textContent = `載入更多對話（已顯示 ${convOffset} / ${convTotal}）`;
+    }
+
+    document.getElementById("btnLoadMoreConvs").addEventListener("click", () => loadConversations(true));
 
     function buildCitationsHtml(citations) {
       if (!Array.isArray(citations) || !citations.length) return "";
@@ -1059,6 +1496,79 @@
       return `<div class="citations-box"><span class="citations-label">引用來源 (${valid.length})：</span>${links}</div>`;
     }
 
+    // P2-5: Safe in-conversation text highlight & jump
+    function clearInConvHighlights() {
+      const body = document.getElementById("readerBody");
+      body.querySelectorAll("mark.in-conv-hit").forEach(mark => {
+        const parent = mark.parentNode;
+        if (parent) {
+          parent.replaceChild(document.createTextNode(mark.textContent || ""), mark);
+          parent.normalize();
+        }
+      });
+      inConvMatches = [];
+      inConvMatchIdx = -1;
+      document.getElementById("inConvSearchCount").textContent = "";
+    }
+
+    function runInConvSearch(term) {
+      clearInConvHighlights();
+      const q = String(term || "").trim();
+      if (!q) return;
+      const lowerQ = q.toLowerCase();
+      const body = document.getElementById("readerBody");
+      const msgBodies = body.querySelectorAll(".msg-body");
+      msgBodies.forEach(mb => {
+        const walker = document.createTreeWalker(mb, NodeFilter.SHOW_TEXT);
+        const textNodes = [];
+        let n;
+        while ((n = walker.nextNode())) {
+          if (n.nodeValue && n.nodeValue.toLowerCase().includes(lowerQ)) {
+            textNodes.push(n);
+          }
+        }
+        textNodes.forEach(tn => {
+          const val = tn.nodeValue || "";
+          const low = val.toLowerCase();
+          const frag = document.createDocumentFragment();
+          let pos = 0;
+          let idx;
+          while ((idx = low.indexOf(lowerQ, pos)) !== -1) {
+            if (idx > pos) frag.appendChild(document.createTextNode(val.slice(pos, idx)));
+            const mark = document.createElement("mark");
+            mark.className = "in-conv-hit";
+            mark.textContent = val.slice(idx, idx + q.length);
+            frag.appendChild(mark);
+            inConvMatches.push(mark);
+            pos = idx + q.length;
+          }
+          if (pos < val.length) frag.appendChild(document.createTextNode(val.slice(pos)));
+          if (tn.parentNode) tn.parentNode.replaceChild(frag, tn);
+        });
+      });
+      if (inConvMatches.length > 0) {
+        jumpInConvMatch(0);
+      } else {
+        document.getElementById("inConvSearchCount").textContent = "0 筆命中";
+      }
+    }
+
+    function jumpInConvMatch(nextIdx) {
+      if (!inConvMatches.length) return;
+      if (inConvMatchIdx >= 0 && inConvMatches[inConvMatchIdx]) {
+        inConvMatches[inConvMatchIdx].classList.remove("current");
+      }
+      inConvMatchIdx = ((nextIdx % inConvMatches.length) + inConvMatches.length) % inConvMatches.length;
+      const cur = inConvMatches[inConvMatchIdx];
+      cur.classList.add("current");
+      cur.scrollIntoView({ behavior: "smooth", block: "center" });
+      document.getElementById("inConvSearchCount").textContent = `${inConvMatchIdx + 1} / ${inConvMatches.length}`;
+    }
+
+    document.getElementById("inConvSearchInput").addEventListener("input", (e) => runInConvSearch(e.target.value));
+    document.getElementById("btnInConvPrev").addEventListener("click", () => jumpInConvMatch(inConvMatchIdx - 1));
+    document.getElementById("btnInConvNext").addEventListener("click", () => jumpInConvMatch(inConvMatchIdx + 1));
+
     async function openConversation(id) {
       const res = await fetch(`/api/conversations/${id}`, { headers: authHeaders() });
       if (!res.ok) return;
@@ -1066,6 +1576,9 @@
       currentConv = conv;
       revokeAssetObjectUrls();
       document.getElementById("readerHeader").style.display = "flex";
+      document.getElementById("inConvSearchBar").style.display = "flex";
+      document.getElementById("inConvSearchInput").value = "";
+      document.getElementById("inConvSearchCount").textContent = "";
       document.getElementById("readerTitle").textContent = conv.title;
       document.getElementById("btnDeleteConv").style.display = conv.is_deleted ? "none" : "inline-block";
       document.getElementById("btnRestoreConv").style.display = conv.is_deleted ? "inline-block" : "none";
@@ -1084,35 +1597,59 @@
       body.innerHTML = "";
 
       const paramEntries = conv.model_params && typeof conv.model_params === "object" ? Object.entries(conv.model_params) : [];
-      if (conv.model_name || conv.project_name || paramEntries.length || conv.system_prompt || conv.custom_instructions) {
+      const relatedIds = Array.isArray(conv.related_conversation_ids) ? conv.related_conversation_ids : [];
+      if (conv.model_name || conv.project_name || paramEntries.length || conv.system_prompt || conv.custom_instructions || relatedIds.length) {
         const metaPanel = document.createElement("div");
         metaPanel.className = "conv-meta-panel";
         const chips = [];
         if (conv.model_name) chips.push(`<span class="meta-chip"><strong>模型</strong> ${escapeHtml(conv.model_name)}</span>`);
         if (conv.project_name) chips.push(`<span class="meta-chip"><strong>專案／GPT／Gem</strong> ${escapeHtml(conv.project_name)}</span>`);
         for (const [k, v] of paramEntries) chips.push(`<span class="meta-chip"><strong>${escapeHtml(k)}</strong> ${escapeHtml(String(v))}</span>`);
+        for (const rid of relatedIds) {
+          chips.push(`<button type="button" class="meta-chip" data-jump-related="${rid}" style="cursor:pointer;">🔗 關聯對話 #${rid}</button>`);
+        }
         let metaHtml = chips.length ? `<div class="meta-chips">${chips.join("")}</div>` : "";
         if (conv.system_prompt) metaHtml += `<details class="sys-prompt-box"><summary>系統指令 (System Prompt · ${conv.system_prompt.length} 字)</summary><pre class="sys-prompt-pre">${escapeHtml(conv.system_prompt)}</pre></details>`;
         if (conv.custom_instructions) metaHtml += `<details class="sys-prompt-box"><summary>自訂指令 (Custom Instructions · ${conv.custom_instructions.length} 字)</summary><pre class="sys-prompt-pre">${escapeHtml(conv.custom_instructions)}</pre></details>`;
         metaPanel.innerHTML = metaHtml;
+        metaPanel.querySelectorAll("button[data-jump-related]").forEach(btn => {
+          btn.addEventListener("click", () => openConversation(Number(btn.getAttribute("data-jump-related"))));
+        });
         body.appendChild(metaPanel);
       }
 
-      (conv.messages || []).forEach(m => {
-        const card = document.createElement("div");
-        card.className = `msg ${m.role === "user" ? "user" : "assistant"}`;
-        let attHtml = "";
-        (m.attachments || []).forEach(a => {
-          if (a.relpath && !(m.content_md || "").includes(a.relpath)) {
-            if (String(a.mime || "").startsWith("image/")) {
-              attHtml += `<img data-asset-path="${escapeHtml(a.relpath)}" alt="${escapeHtml(a.alt || 'image')}" loading="lazy" />`;
-            } else if (String(a.mime || "").startsWith("audio/")) {
-              attHtml += `<div style="margin-top:6px;display:flex;flex-direction:column;gap:4px;"><audio controls preload="metadata" data-asset-path="${escapeHtml(a.relpath)}" style="max-width:100%;"></audio><div><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'audio')}" style="font-size:12px;">🎵 下載 ${escapeHtml(a.alt || a.relpath)}</button></div></div>`;
-            } else {
-              attHtml += `<div style="margin-top:6px;"><button type="button" data-asset-download="${escapeHtml(a.relpath)}" data-asset-name="${escapeHtml(a.alt || 'attachment')}" style="font-size:12px;">📎 下載 ${escapeHtml(a.alt || a.relpath)}</button></div>`;
-            }
-          }
+      // P2-5: Collapsible prompt outline for long conversations (>= 6 messages)
+      const msgs = conv.messages || [];
+      const userMsgs = msgs.map((m, idx) => ({ m, idx })).filter(x => x.m.role === "user");
+      if (msgs.length >= 6 && userMsgs.length > 0) {
+        const outline = document.createElement("details");
+        outline.className = "prompt-outline";
+        const listDiv = document.createElement("div");
+        listDiv.className = "prompt-outline-list";
+        userMsgs.forEach(({ m, idx }, uIdx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "prompt-outline-item";
+          const preview = String(m.content_md || "").replace(/\s+/g, " ").trim().slice(0, 80);
+          btn.textContent = `#${uIdx + 1} (${fmtTs(m.created_at).slice(0, 16) || "訊息 #" + (idx + 1)}) ${preview || "(附件／空白)"}`;
+          btn.addEventListener("click", () => {
+            const target = document.getElementById(`conv-msg-${idx}`);
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+          listDiv.appendChild(btn);
         });
+        const sum = document.createElement("summary");
+        sum.textContent = `提問大綱導覽（共 ${userMsgs.length} 則提問 / ${msgs.length} 則訊息）`;
+        outline.appendChild(sum);
+        outline.appendChild(listDiv);
+        body.appendChild(outline);
+      }
+
+      msgs.forEach((m, idx) => {
+        const card = document.createElement("div");
+        card.id = `conv-msg-${idx}`;
+        card.className = `msg ${m.role === "user" ? "user" : "assistant"}`;
+        const attGridHtml = renderMessageAttachmentsHtml(m);
         const tsBadge = m.timestamp_source === "captured" ? `<span class="ts-tag" title="非原平台精確時間，為首次側錄時間">自動紀錄</span>` : "";
         const editBadge = m.edited_at ? `<span class="edit-pill">已修改 ${escapeHtml(fmtTs(m.edited_at))}</span>` : "";
         const pendingDelBadge = m.pending_deletion ? `<span class="pending-del-pill">待確認刪除</span>` : "";
@@ -1132,7 +1669,7 @@
             <span>${escapeHtml(m.speaker || m.role)}${msgModelBadge}${msgSensBadge}${editBadge}${pendingDelBadge}</span>
             <span>${escapeHtml(fmtTs(m.created_at || m.first_seen_at))}${tsBadge}</span>
           </div>
-          <div class="msg-body">${renderMarkdown(m.content_md)}${attHtml ? `<div class="att-grid">${attHtml}</div>` : ""}${citationsHtml}${versionsHtml}</div>
+          <div class="msg-body">${renderMarkdown(m.content_md)}${attGridHtml}${citationsHtml}${versionsHtml}</div>
         `;
         body.appendChild(card);
       });
@@ -1153,7 +1690,7 @@
               <span>${escapeHtml(dm.speaker || dm.role)} <span class="del-pill">${escapeHtml(seenWindow)}</span></span>
               <span>原傳送：${escapeHtml(fmtTs(dm.created_at || dm.first_seen_at))}</span>
             </div>
-            <div class="msg-body">${renderMarkdown(dm.content_md)}</div>
+            <div class="msg-body">${renderMarkdown(dm.content_md)}${renderMessageAttachmentsHtml(dm)}</div>
           `;
           body.appendChild(card);
         });
@@ -1183,20 +1720,24 @@
       }
 
       hydrateAuthenticatedAssets(body);
-      loadConversations();
     }
 
-    // ==================== C1: Browse by Date View ====================
-    async function loadTimelineDays() {
-      const res = await fetch("/api/timeline/days?limit=365", { headers: authHeaders() });
+    // ==================== C1 + P2-1 + P2-2: Browse by Date View ====================
+    async function loadTimelineDays(append = false) {
+      if (!append) tlDaysOffset = 0;
+      const params = new URLSearchParams({ limit: String(TL_DAYS_PAGE_SIZE), offset: String(tlDaysOffset) });
+      const res = await fetch("/api/timeline/days?" + params.toString(), { headers: authHeaders() });
       if (!res.ok) return;
       const data = await res.json();
       const items = data.items || [];
-      document.getElementById("tlDaysSummary").textContent = `共 ${items.length} 個有紀錄的日期（Asia/Taipei）`;
+      tlDaysTotal = data.total ?? (tlDaysOffset + items.length);
       const list = document.getElementById("tlDaysList");
-      list.innerHTML = "";
-      if (!items.length) {
+      const moreWrap = document.getElementById("tlDaysLoadMoreWrap");
+      if (!append) list.innerHTML = "";
+      if (!items.length && !append) {
+        document.getElementById("tlDaysSummary").textContent = "共 0 個有紀錄的日期（Asia/Taipei）";
         list.innerHTML = `<div style="padding:20px;text-align:center;color:var(--muted);font-size:13px;">尚無任何訊息日期紀錄</div>`;
+        moreWrap.style.display = "none";
         return;
       }
       items.forEach(d => {
@@ -1218,24 +1759,37 @@
           selectedTlDate = d.date;
           document.getElementById("tlStartDate").value = d.date;
           document.getElementById("tlEndDate").value = d.date;
-          loadTimelineMessages({ date: d.date });
-          loadTimelineDays();
+          list.querySelectorAll(".day-row").forEach(el => el.classList.toggle("active", el === div));
+          loadTimelineMessages({ date: d.date }, false);
         });
         list.appendChild(div);
       });
-      if (!selectedTlDate && items.length > 0) {
+      tlDaysOffset += items.length;
+      document.getElementById("tlDaysSummary").textContent = `已顯示 ${tlDaysOffset} / ${tlDaysTotal} 個有紀錄日期（Asia/Taipei）`;
+      moreWrap.style.display = tlDaysOffset < tlDaysTotal ? "block" : "none";
+      if (!selectedTlDate && !append && items.length > 0) {
         selectedTlDate = items[0].date;
         document.getElementById("tlStartDate").value = items[0].date;
         document.getElementById("tlEndDate").value = items[0].date;
-        loadTimelineMessages({ date: items[0].date });
+        const firstRow = list.querySelector(".day-row");
+        if (firstRow) firstRow.classList.add("active");
+        loadTimelineMessages({ date: items[0].date }, false);
       }
     }
 
-    async function loadTimelineMessages(opts) {
-      const params = new URLSearchParams();
-      if (opts.date) params.set("date", opts.date);
-      if (opts.start_date) params.set("start_date", opts.start_date);
-      if (opts.end_date) params.set("end_date", opts.end_date);
+    document.getElementById("btnLoadMoreTlDays").addEventListener("click", () => loadTimelineDays(true));
+
+    async function loadTimelineMessages(opts, append = false) {
+      if (!append) {
+        tlMsgsOffset = 0;
+        lastTlMsgQuery = opts;
+        revokeAssetObjectUrls();
+      }
+      const qOpts = opts || lastTlMsgQuery || {};
+      const params = new URLSearchParams({ limit: String(TL_MSGS_PAGE_SIZE), offset: String(tlMsgsOffset) });
+      if (qOpts.date) params.set("date", qOpts.date);
+      if (qOpts.start_date) params.set("start_date", qOpts.start_date);
+      if (qOpts.end_date) params.set("end_date", qOpts.end_date);
       const res = await fetch("/api/timeline/messages?" + params.toString(), { headers: authHeaders() });
       if (!res.ok) return;
       const data = await res.json();
@@ -1253,12 +1807,16 @@
       ).join("");
 
       const box = document.getElementById("tlMessages");
-      box.innerHTML = "";
-      if (!data.items || !data.items.length) {
+      const moreWrap = document.getElementById("tlMsgsLoadMoreWrap");
+      if (!append) box.innerHTML = "";
+      const items = data.items || [];
+      tlMsgsTotal = data.total ?? items.length;
+      if (!items.length && !append) {
         box.innerHTML = `<div class="empty-state"><h3>此日期區間尚無訊息</h3></div>`;
+        moreWrap.style.display = "none";
         return;
       }
-      data.items.forEach(m => {
+      items.forEach(m => {
         const card = document.createElement("div");
         card.className = `msg ${m.role === "user" ? "user" : "assistant"}`;
         const who = m.person_name
@@ -1276,7 +1834,7 @@
             </span>
             <span>${capBadge}</span>
           </div>
-          <div class="msg-body">${renderMarkdown(m.content_md)}</div>
+          <div class="msg-body">${renderMarkdown(m.content_md)}${renderMessageAttachmentsHtml(m)}</div>
         `;
         const link = card.querySelector("a[data-open-conv]");
         if (link) {
@@ -1288,14 +1846,20 @@
         }
         box.appendChild(card);
       });
+      hydrateAuthenticatedAssets(box);
+      tlMsgsOffset += items.length;
+      moreWrap.style.display = tlMsgsOffset < tlMsgsTotal ? "block" : "none";
+      const btn = document.getElementById("btnLoadMoreTlMsgs");
+      if (btn) btn.textContent = `載入更多訊息（已顯示 ${tlMsgsOffset} / ${tlMsgsTotal}）`;
     }
 
+    document.getElementById("btnLoadMoreTlMsgs").addEventListener("click", () => loadTimelineMessages(lastTlMsgQuery, true));
     document.getElementById("btnLoadTimelineRange").addEventListener("click", () => {
       const s = document.getElementById("tlStartDate").value;
       const e = document.getElementById("tlEndDate").value || s;
       if (!s) { showToast("請先選擇開始日期"); return; }
       selectedTlDate = s === e ? s : "";
-      loadTimelineMessages({ start_date: s, end_date: e });
+      loadTimelineMessages({ start_date: s, end_date: e }, false);
     });
     document.getElementById("tlStageQuick").addEventListener("change", (e) => {
       const id = Number(e.target.value);
@@ -1304,39 +1868,44 @@
       document.getElementById("tlStartDate").value = st.start_date;
       document.getElementById("tlEndDate").value = st.end_date;
       selectedTlDate = "";
-      loadTimelineMessages({ start_date: st.start_date, end_date: st.end_date });
+      loadTimelineMessages({ start_date: st.start_date, end_date: st.end_date }, false);
     });
 
-    // ==================== C2 + C3: Life Stages & People Directory ====================
+    // ==================== C2 + C3 + P2-4: Life Stages & People Directory ====================
+    function resetStageForm() {
+      editingStageId = null;
+      document.getElementById("stageName").value = "";
+      document.getElementById("stageStart").value = "";
+      document.getElementById("stageEnd").value = "";
+      document.getElementById("stageColor").value = "#3b82f6";
+      document.getElementById("stageNote").value = "";
+      document.getElementById("btnAddStage").textContent = "新增階段";
+      document.getElementById("btnCancelEditStage").style.display = "none";
+    }
+    document.getElementById("btnCancelEditStage").addEventListener("click", resetStageForm);
+
     async function loadStages() {
       const res = await fetch("/api/life-stages", { headers: authHeaders() });
       if (!res.ok) return;
       const data = await res.json();
       cachedStages = data.items || [];
 
-      // Populate dropdowns in Date Timeline & Corpus Export
-      const quickSel = document.getElementById("tlStageQuick");
-      const expSel = document.getElementById("exportLifeStage");
-      if (quickSel) {
-        quickSel.innerHTML = `<option value="">快速套用人生階段...</option>`;
+      const populateSelect = (selId, placeholder) => {
+        const el = document.getElementById(selId);
+        if (!el) return;
+        const prev = el.value;
+        el.innerHTML = `<option value="">${placeholder}</option>`;
         cachedStages.forEach(s => {
           const opt = document.createElement("option");
           opt.value = String(s.id);
           opt.textContent = `${s.name} (${s.start_date} ～ ${s.end_date})`;
-          quickSel.appendChild(opt);
+          el.appendChild(opt);
         });
-      }
-      if (expSel) {
-        const prev = expSel.value;
-        expSel.innerHTML = `<option value="">不限階段</option>`;
-        cachedStages.forEach(s => {
-          const opt = document.createElement("option");
-          opt.value = String(s.id);
-          opt.textContent = `${s.name} (${s.start_date} ～ ${s.end_date})`;
-          expSel.appendChild(opt);
-        });
-        expSel.value = prev;
-      }
+        el.value = prev;
+      };
+      populateSelect("tlStageQuick", "快速套用人生階段...");
+      populateSelect("exportLifeStage", "不限階段");
+      populateSelect("convLifeStage", "全部人生階段");
 
       const list = document.getElementById("stagesList");
       if (!list) return;
@@ -1355,11 +1924,24 @@
           <td><span class="stage-pill"><span class="stage-dot" style="background:${escapeHtml(s.color)};"></span>${escapeHtml(s.name)}</span></td>
           <td><code>${escapeHtml(s.start_date)}</code> ～ <code>${escapeHtml(s.end_date)}</code></td>
           <td style="color:var(--muted);">${escapeHtml(s.note || "")}</td>
-          <td><button class="danger" data-del-stage="${s.id}" style="padding:3px 8px;font-size:11px;">刪除</button></td>
+          <td style="display:flex;gap:6px;">
+            <button type="button" data-edit-stage="${s.id}" style="padding:3px 8px;font-size:11px;">編輯</button>
+            <button class="danger" data-del-stage="${s.id}" style="padding:3px 8px;font-size:11px;">刪除</button>
+          </td>
         `;
+        tr.querySelector("button[data-edit-stage]").addEventListener("click", () => {
+          editingStageId = s.id;
+          document.getElementById("stageName").value = s.name;
+          document.getElementById("stageStart").value = s.start_date;
+          document.getElementById("stageEnd").value = s.end_date;
+          document.getElementById("stageColor").value = s.color || "#3b82f6";
+          document.getElementById("stageNote").value = s.note || "";
+          document.getElementById("btnAddStage").textContent = "儲存變更";
+          document.getElementById("btnCancelEditStage").style.display = "inline-block";
+        });
         tr.querySelector("button[data-del-stage]").addEventListener("click", async () => {
           const delRes = await fetch(`/api/life-stages/${s.id}`, { method: "DELETE", headers: authHeaders() });
-          if (delRes.ok) { showToast("已刪除人生階段"); loadStages(); }
+          if (delRes.ok) { showToast("已刪除人生階段"); if (editingStageId === s.id) resetStageForm(); loadStages(); }
         });
         tbody.appendChild(tr);
       });
@@ -1374,18 +1956,43 @@
         color: document.getElementById("stageColor").value,
         note: document.getElementById("stageNote").value.trim()
       };
-      const res = await fetch("/api/life-stages", {
-        method: "POST",
+      const url = editingStageId ? `/api/life-stages/${editingStageId}` : "/api/life-stages";
+      const method = editingStageId ? "PUT" : "POST";
+      const res = await fetch(url, {
+        method,
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload)
       });
       const data = await res.json();
-      if (!res.ok) { showToast(data.detail || "新增失敗"); return; }
-      document.getElementById("stageName").value = "";
-      document.getElementById("stageNote").value = "";
-      showToast("已新增人生階段！");
+      if (!res.ok) { showToast(data.detail || "儲存失敗"); return; }
+      showToast(editingStageId ? "已更新人生階段！" : "已新增人生階段！");
+      resetStageForm();
       loadStages();
     });
+
+    function resetPersonForm() {
+      editingPersonId = null;
+      document.getElementById("personDisplayName").value = "";
+      document.getElementById("personNote").value = "";
+      document.getElementById("personAliases").value = "";
+      document.getElementById("personIsSelf").checked = false;
+      document.getElementById("btnAddPerson").textContent = "新增人物";
+      document.getElementById("btnCancelEditPerson").style.display = "none";
+    }
+    document.getElementById("btnCancelEditPerson").addEventListener("click", resetPersonForm);
+
+    async function reclassifySelfSpeaker(platform, speakerNames) {
+      const res = await fetch("/api/people/reclassify-self", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ platform, speaker_names: speakerNames, is_self: true })
+      });
+      const data = await res.json();
+      if (!res.ok) { showToast(data.detail || "重分類失敗"); return; }
+      showToast(`已重分類 ${data.updated_messages || 0} 則歷史訊息為本人發言！`);
+      loadStats();
+      loadPeopleAndSuggestions();
+    }
 
     async function loadPeopleAndSuggestions() {
       const [pRes, sRes] = await Promise.all([
@@ -1406,17 +2013,52 @@
           const tb = tbl.querySelector("tbody");
           items.forEach(p => {
             const tr = document.createElement("tr");
+            const selfTag = p.is_self ? `<span class="badge" style="margin-left:5px;">本人</span>` : "";
             const aliasHtml = (p.aliases || []).map(a => `<span class="acct-pill">${escapeHtml(a.platform)}:${escapeHtml(a.speaker_name)}</span>`).join(" ");
             const span = p.first_seen_at ? `${escapeHtml(p.first_seen_at.slice(0, 10))} ～ ${escapeHtml((p.last_seen_at || "").slice(0, 10))}` : "-";
             tr.innerHTML = `
-              <td><strong>${escapeHtml(p.display_name)}</strong><div style="font-size:11px;color:var(--muted);">${escapeHtml(p.note || "")}</div></td>
+              <td><strong>${escapeHtml(p.display_name)}</strong>${selfTag}<div style="font-size:11px;color:var(--muted);">${escapeHtml(p.note || "")}</div></td>
               <td>${aliasHtml || "-"}</td>
               <td><strong>${p.message_count}</strong> 則<div style="font-size:11px;color:var(--muted);">${span}</div></td>
-              <td><button class="danger" data-del-person="${p.id}" style="padding:3px 8px;font-size:11px;">刪除</button></td>
+              <td style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button type="button" data-edit-person="${p.id}" style="padding:3px 7px;font-size:11px;">編輯</button>
+                ${p.is_self && (p.aliases || []).length ? `<button type="button" class="ok" data-reclass-person="${p.id}" style="padding:3px 7px;font-size:11px;">重分類訊息</button>` : ""}
+                <button class="danger" data-del-person="${p.id}" style="padding:3px 7px;font-size:11px;">刪除</button>
+              </td>
             `;
+            tr.querySelector("button[data-edit-person]").addEventListener("click", () => {
+              editingPersonId = p.id;
+              document.getElementById("personDisplayName").value = p.display_name;
+              document.getElementById("personNote").value = p.note || "";
+              document.getElementById("personIsSelf").checked = !!p.is_self;
+              document.getElementById("personAliases").value = (p.aliases || []).map(a => `${a.platform}:${a.speaker_name}`).join(", ");
+              document.getElementById("btnAddPerson").textContent = "儲存變更";
+              document.getElementById("btnCancelEditPerson").style.display = "inline-block";
+            });
+            const reclassBtn = tr.querySelector("button[data-reclass-person]");
+            if (reclassBtn) {
+              reclassBtn.addEventListener("click", async () => {
+                const byPlat = new Map();
+                (p.aliases || []).forEach(a => {
+                  if (!byPlat.has(a.platform)) byPlat.set(a.platform, []);
+                  byPlat.get(a.platform).push(a.speaker_name);
+                });
+                let totalUpdated = 0;
+                for (const [plat, names] of byPlat.entries()) {
+                  const r = await fetch("/api/people/reclassify-self", {
+                    method: "POST",
+                    headers: authHeaders({ "Content-Type": "application/json" }),
+                    body: JSON.stringify({ platform: plat, speaker_names: names, is_self: true })
+                  });
+                  if (r.ok) { const d = await r.json(); totalUpdated += d.updated_messages || 0; }
+                }
+                showToast(`已重分類 ${totalUpdated} 則歷史訊息為本人發言！`);
+                loadStats();
+              });
+            }
             tr.querySelector("button[data-del-person]").addEventListener("click", async () => {
               const dr = await fetch(`/api/people/${p.id}`, { method: "DELETE", headers: authHeaders() });
-              if (dr.ok) { showToast("已刪除人物"); loadPeopleAndSuggestions(); }
+              if (dr.ok) { showToast("已刪除人物"); if (editingPersonId === p.id) resetPersonForm(); loadPeopleAndSuggestions(); }
             });
             tb.appendChild(tr);
           });
@@ -1433,7 +2075,7 @@
           box.innerHTML = "";
           const tbl = document.createElement("table");
           tbl.className = "data-table";
-          tbl.innerHTML = `<thead><tr><th>平台 / 名稱</th><th>訊息數</th><th>首次～最後</th><th>快速帶入</th></tr></thead><tbody></tbody>`;
+          tbl.innerHTML = `<thead><tr><th>平台 / 名稱</th><th>訊息數</th><th>首次～最後</th><th>操作</th></tr></thead><tbody></tbody>`;
           const tb = tbl.querySelector("tbody");
           items.forEach(s => {
             const tr = document.createElement("tr");
@@ -1441,7 +2083,10 @@
               <td><span class="acct-pill">${escapeHtml(s.platform)}</span> ${escapeHtml(s.speaker_name)}</td>
               <td>${s.message_count}</td>
               <td style="font-size:11px;color:var(--muted);">${escapeHtml((s.first_seen_at || "").slice(0, 10))} ～ ${escapeHtml((s.last_seen_at || "").slice(0, 10))}</td>
-              <td><button data-fill-alias="1" style="padding:3px 8px;font-size:11px;">+ 帶入</button></td>
+              <td style="display:flex;gap:5px;">
+                <button data-fill-alias="1" style="padding:3px 7px;font-size:11px;">+ 帶入</button>
+                <button class="ok" data-mark-self="1" style="padding:3px 7px;font-size:11px;" title="將此發言者過去訊息標記為本人發言">設為本人</button>
+              </td>
             `;
             tr.querySelector("button[data-fill-alias]").addEventListener("click", () => {
               const nameEl = document.getElementById("personDisplayName");
@@ -1450,6 +2095,9 @@
               const entry = `${s.platform}:${s.speaker_name}`;
               const existing = aliasEl.value.trim();
               aliasEl.value = existing ? `${existing}, ${entry}` : entry;
+            });
+            tr.querySelector("button[data-mark-self]").addEventListener("click", () => {
+              reclassifySelfSpeaker(s.platform, [s.speaker_name]);
             });
             tb.appendChild(tr);
           });
@@ -1462,27 +2110,134 @@
     document.getElementById("btnAddPerson").addEventListener("click", async () => {
       const displayName = document.getElementById("personDisplayName").value.trim();
       const note = document.getElementById("personNote").value.trim();
+      const isSelf = document.getElementById("personIsSelf").checked;
       const aliasesRaw = document.getElementById("personAliases").value.trim();
       const aliases = aliasesRaw.split(/[,，\n]+/).map(part => {
         const idx = part.indexOf(":");
         if (idx <= 0) return null;
         return { platform: part.slice(0, idx).trim(), speaker_name: part.slice(idx + 1).trim() };
       }).filter(Boolean);
-      const res = await fetch("/api/people", {
-        method: "POST",
+      const url = editingPersonId ? `/api/people/${editingPersonId}` : "/api/people";
+      const method = editingPersonId ? "PUT" : "POST";
+      const res = await fetch(url, {
+        method,
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify({ display_name: displayName, note, aliases })
+        body: JSON.stringify({ display_name: displayName, note, is_self: isSelf, aliases })
       });
       const data = await res.json();
-      if (!res.ok) { showToast(data.detail || "新增人物失敗"); return; }
-      document.getElementById("personDisplayName").value = "";
-      document.getElementById("personNote").value = "";
-      document.getElementById("personAliases").value = "";
-      showToast("已新增人物對照！");
+      if (!res.ok) { showToast(data.detail || "儲存人物失敗"); return; }
+      showToast(editingPersonId ? "已更新人物對照！" : "已新增人物對照！");
+      resetPersonForm();
       loadPeopleAndSuggestions();
     });
 
-    // ==================== A1, A3, A4, B2, B3: Maintenance Center ====================
+    // ==================== P3-6: Analytics & Heatmap ====================
+    async function loadAnalytics() {
+      const box = document.getElementById("analyticsBox");
+      if (!box) return;
+      try {
+        const res = await fetch("/api/stats/analytics", { headers: authHeaders() });
+        if (!res.ok) return;
+        const a = await res.json();
+        const daily = a.daily_heatmap || [];
+        const maxDay = Math.max(1, ...daily.map(d => d.count));
+        const heatCells = daily.slice(-180).map(d => {
+          const ratio = d.count / maxDay;
+          const lvl = d.count === 0 ? "" : ratio > 0.75 ? "heat-l4" : ratio > 0.45 ? "heat-l3" : ratio > 0.2 ? "heat-l2" : "heat-l1";
+          return `<span class="heat-cell ${lvl}" title="${escapeHtml(d.date)}：${d.count} 則訊息"></span>`;
+        }).join("");
+
+        const platMax = Math.max(1, ...(a.by_platform || []).map(p => p.messages));
+        const platBars = (a.by_platform || []).slice(0, 8).map(p => {
+          const pct = Math.max(2, Math.round((p.messages / platMax) * 100));
+          return `<div class="bar-row"><span style="width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(p.label)}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%;"></div></div><span style="width:85px;text-align:right;color:var(--muted);">${p.messages} 則</span></div>`;
+        }).join("");
+
+        box.innerHTML = `
+          <div class="grid-3" style="margin-bottom:10px;">
+            <div class="alert-card"><div style="font-size:11px;color:var(--muted);">總訊息 / 本人發言</div><div style="font-weight:700;font-size:16px;margin-top:3px;">${(a.total_messages || 0).toLocaleString()} / ${(a.total_self_messages || 0).toLocaleString()}</div></div>
+            <div class="alert-card"><div style="font-size:11px;color:var(--muted);">總字數 / 本人字數</div><div style="font-weight:700;font-size:16px;margin-top:3px;">${(a.total_chars || 0).toLocaleString()} / ${(a.total_self_chars || 0).toLocaleString()}</div></div>
+            <div class="alert-card"><div style="font-size:11px;color:var(--muted);">活躍天數（Asia/Taipei）</div><div style="font-weight:700;font-size:16px;margin-top:3px;">${daily.length} 天</div></div>
+          </div>
+          <div class="grid-2">
+            <div>
+              <div style="font-size:12px;font-weight:600;color:var(--text);">近期活躍熱圖（最多近 180 個有紀錄日）</div>
+              <div class="heatmap-grid">${heatCells || '<span style="color:var(--muted);">尚無熱圖資料</span>'}</div>
+            </div>
+            <div>
+              <div style="font-size:12px;font-weight:600;color:var(--text);">平台訊息分布（前 8 名）</div>
+              <div style="margin-top:6px;">${platBars || '<span style="color:var(--muted);">尚無平台資料</span>'}</div>
+            </div>
+          </div>
+        `;
+      } catch (_) {
+        box.textContent = "無法載入統計資料";
+      }
+    }
+    document.getElementById("btnRefreshAnalytics").addEventListener("click", loadAnalytics);
+
+    // ==================== P3-5: Cross-platform Duplicates / Similar Conversations ====================
+    async function loadDuplicates() {
+      const box = document.getElementById("duplicatesBox");
+      if (!box) return;
+      try {
+        const res = await fetch("/api/maintenance/duplicates?limit=30", { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        const items = data.items || [];
+        if (!items.length) {
+          box.innerHTML = `<span style="color:var(--muted);">目前未偵測到高度相似或重複的對話。</span>`;
+          return;
+        }
+        box.innerHTML = "";
+        items.forEach(pair => {
+          const row = document.createElement("div");
+          row.className = "alert-card";
+          const a = pair.conv_a;
+          const b = pair.conv_b;
+          row.innerHTML = `
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <div>
+                <strong>#${a.id} [${escapeHtml(a.platform)}] ${escapeHtml(a.title)}</strong> (${a.message_count} 則)
+                <span style="color:var(--muted);"> ↔ </span>
+                <strong>#${b.id} [${escapeHtml(b.platform)}] ${escapeHtml(b.title)}</strong> (${b.message_count} 則)
+                <div style="font-size:11px;color:var(--muted);margin-top:2px;">原因：${escapeHtml(pair.reason)}（相似度 ${Math.round((pair.similarity || 0) * 100)}%）</div>
+              </div>
+              <div style="display:flex;gap:6px;">
+                <button type="button" data-relate="1" style="padding:3px 8px;font-size:11px;">標記關聯</button>
+                <button type="button" class="primary" data-merge="1" style="padding:3px 8px;font-size:11px;">合併至 #${a.id}</button>
+              </div>
+            </div>
+          `;
+          row.querySelector("button[data-relate]").addEventListener("click", async () => {
+            const r = await fetch(`/api/conversations/${a.id}/relate`, {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ related_id: b.id })
+            });
+            if (r.ok) { showToast(`已將對話 #${a.id} 與 #${b.id} 標記為關聯！`); loadDuplicates(); }
+          });
+          row.querySelector("button[data-merge]").addEventListener("click", async () => {
+            const r = await fetch(`/api/conversations/${a.id}/merge`, {
+              method: "POST",
+              headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ source_id: b.id })
+            });
+            const d = await r.json();
+            if (r.ok) {
+              showToast(`合併完成！新增 ${d.added_messages || 0} 則不重複訊息至對話 #${a.id}`);
+              loadDuplicates(); loadStats(); loadConversations(false);
+            } else {
+              showToast(d.detail || "合併失敗");
+            }
+          });
+          box.appendChild(row);
+        });
+      } catch (_) {}
+    }
+    document.getElementById("btnRefreshDuplicates").addEventListener("click", loadDuplicates);
+
+    // ==================== A1, A3, A4, B2, B3, P0-7: Maintenance Center ====================
     async function loadMaintenanceCenter() {
       const [mRes, rawRes] = await Promise.all([
         fetch("/api/maintenance/status", { headers: authHeaders() }),
@@ -1510,7 +2265,7 @@
 
       document.getElementById("maintSummaryCards").innerHTML = `
         <div class="alert-card">
-          <div style="font-size:11px;color:var(--muted);">最近異地備份（已設 ${(st.backup_destinations || []).length} 個目標）</div>
+          <div style="font-size:11px;color:var(--muted);">最近異地備份（已設 ${(st.backup_destinations || []).length} 個目標 · DB 策略：${escapeHtml(st.mirror_db_policy || "weekly")}）</div>
           <div style="font-weight:700;margin-top:4px;">${lastBackup ? escapeHtml(lastBackup.summary) : "尚未執行"}</div>
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">${lastBackup ? fmtTs(lastBackup.ran_at) : "每 " + (st.backup_interval_hours || 24) + " 小時排程"}</div>
         </div>
@@ -1586,42 +2341,151 @@
       if (rawRes.ok) {
         const rData = await rawRes.json();
         const rItems = rData.items || [];
-        document.getElementById("rawImportsList").innerHTML = `
-          <div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px;">原始官方匯出檔保險庫（_imports_raw）</div>
-          ${rItems.length ? rItems.slice(0, 10).map(ri => `
-            <div class="alert-card">
-              <strong>${escapeHtml(ri.original_filename)}</strong> <span class="acct-pill">${escapeHtml(ri.platform)}</span>
-              <div style="font-size:11px;color:var(--muted);margin-top:2px;">${formatBytes(ri.size_bytes)} · SHA-256: <code>${escapeHtml(ri.sha256.slice(0, 16))}…</code> · ${escapeHtml(fmtTs(ri.imported_at))}</div>
-            </div>
-          `).join("") : `<div style="color:var(--muted);font-size:12px;">尚無原始匯出檔保存紀錄</div>`}
-        `;
+        const rawContainer = document.getElementById("rawImportsList");
+        rawContainer.innerHTML = `<div style="font-size:12px;font-weight:700;color:var(--muted);margin-bottom:6px;">原始官方匯出檔保險庫（_imports_raw）</div>`;
+        if (!rItems.length) {
+          rawContainer.innerHTML += `<div style="color:var(--muted);font-size:12px;">尚無原始匯出檔保存紀錄</div>`;
+        } else {
+          rItems.slice(0, 12).forEach(ri => {
+            const card = document.createElement("div");
+            card.className = "alert-card";
+            card.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                <div>
+                  <strong>${escapeHtml(ri.original_filename)}</strong> <span class="acct-pill">${escapeHtml(ri.platform)}</span>
+                  <div style="font-size:11px;color:var(--muted);margin-top:2px;">${formatBytes(ri.size_bytes)} · SHA-256: <code>${escapeHtml(ri.sha256.slice(0, 16))}…</code> · ${escapeHtml(fmtTs(ri.imported_at))}</div>
+                </div>
+                <button type="button" data-reparse-id="${ri.id}" style="padding:4px 8px;font-size:11px;white-space:nowrap;">用新版重解析</button>
+              </div>
+            `;
+            const repBtn = card.querySelector("button[data-reparse-id]");
+            repBtn.addEventListener("click", async () => {
+              setBtnBusy(repBtn, true, "重解析中...");
+              try {
+                const res = await fetch(`/api/imports/raw/${ri.id}/reparse`, {
+                  method: "POST",
+                  headers: authHeaders({ "Content-Type": "application/json" }),
+                  body: "{}"
+                });
+                const d = await res.json();
+                if (!res.ok) { showToast(d.detail || "重解析失敗"); return; }
+                const s = d.summary || {};
+                showToast(`重解析完成：新增 ${s.created || 0} · 更新 ${s.updated || 0} · 去重 ${s.unchanged || 0}`);
+                loadStats(); loadConversations(false); loadMaintenanceCenter();
+              } finally {
+                setBtnBusy(repBtn, false);
+              }
+            });
+            rawContainer.appendChild(card);
+          });
+        }
       }
       loadMaintenanceBadge();
     }
 
-    document.getElementById("btnRunMirrorBackup").addEventListener("click", async () => {
-      showToast("正在背景串流複製至所有異地備份目標...");
-      const res = await fetch("/api/backup/run", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
-      const data = await res.json();
-      if (!res.ok) { showToast(data.detail || "異地備份失敗"); return; }
-      showToast(data.ok ? "異地備份完成並已寫入 SHA-256 清單！" : "部分異地備份失敗，請查看詳情");
-      loadMaintenanceCenter();
+    document.getElementById("btnRunMirrorBackup").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "備份中...");
+      try {
+        showToast("正在背景串流複製至所有異地備份目標...");
+        const res = await fetch("/api/backup/run", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const data = await res.json();
+        if (!res.ok) { showToast(data.detail || "異地備份失敗"); return; }
+        showToast(data.ok ? "異地備份完成並已寫入 SHA-256 清單！" : "部分異地備份失敗，請查看詳情");
+        loadMaintenanceCenter();
+      } finally { setBtnBusy(btn, false); }
     });
 
-    document.getElementById("btnVerifyReplicas").addEventListener("click", async () => {
-      showToast("正在串流校驗所有副本檔案 SHA-256...");
-      const res = await fetch("/api/backup/verify", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
-      const data = await res.json();
-      showToast(data.ok ? "所有副本 SHA-256 校驗通過！" : "偵測到副本遺失或雜湊損毀！");
-      loadMaintenanceCenter();
+    document.getElementById("btnVerifyReplicas").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "校驗中...");
+      try {
+        showToast("正在串流校驗所有副本檔案 SHA-256...");
+        const res = await fetch("/api/backup/verify", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const data = await res.json();
+        showToast(data.ok ? "所有副本 SHA-256 校驗通過！" : "偵測到副本遺失或雜湊損毀！");
+        loadMaintenanceCenter();
+      } finally { setBtnBusy(btn, false); }
     });
 
-    document.getElementById("btnVerifyRebuild").addEventListener("click", async () => {
-      showToast("正在重建至暫存資料庫並比對一致性...");
-      const res = await fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() });
-      const data = await res.json();
-      showToast(data.ok ? `重建驗證通過（${data.rebuilt?.active_conversations || 0} 篇一致）！` : `發現 ${data.mismatches?.length || 1} 項不一致`);
-      loadMaintenanceCenter();
+    document.getElementById("btnVerifyRebuild").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "背景驗證中...");
+      try {
+        showToast("正在背景執行緒重建暫存資料庫並比對一致性...");
+        const res = await fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() });
+        const data = await res.json();
+        showToast(data.ok ? `重建驗證通過（${data.rebuilt?.active_conversations || 0} 篇一致）！` : `發現 ${data.mismatches?.length || 1} 項不一致`);
+        loadMaintenanceCenter();
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnBuildOfflineViewer").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "產生中...");
+      try {
+        const res = await fetch("/api/backup/offline-viewer", { method: "POST", headers: authHeaders() });
+        const d = await res.json();
+        if (!res.ok) { showToast(d.detail || "產生離線瀏覽器失敗"); return; }
+        showToast(`已產生 offline_viewer.html（含 ${d.entries_count} 篇索引，${formatBytes(d.bytes)}）`);
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnOpenDecryptDrill").addEventListener("click", () => {
+      const box = document.getElementById("drillResultBox");
+      box.className = "import-result"; box.textContent = "";
+      document.getElementById("drillPassphrase").value = "";
+      const firstDest = (document.getElementById("setBackupDestinations")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0] || "";
+      if (firstDest && !document.getElementById("drillDestPath").value) {
+        document.getElementById("drillDestPath").value = firstDest;
+      }
+      document.getElementById("decryptDrillModal").classList.add("open");
+    });
+
+    document.getElementById("btnDoDecryptDrill").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const dest = document.getElementById("drillDestPath").value.trim();
+      const pass = document.getElementById("drillPassphrase").value;
+      const box = document.getElementById("drillResultBox");
+      setBtnBusy(btn, true, "解密驗證中...");
+      try {
+        const res = await fetch("/api/backup/verify-decrypt", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ destination: dest, passphrase: pass })
+        });
+        const d = await res.json();
+        document.getElementById("drillPassphrase").value = "";
+        if (!res.ok || !d.ok) {
+          box.className = "import-result err";
+          box.textContent = d.error || d.detail || "解密演練失敗";
+          return;
+        }
+        box.className = "import-result ok";
+        box.textContent = `解密演練成功！\n包含敏感對話數：${d.conversation_count}\n樣本標題：${(d.sample_titles || []).join("、") || "(無)"}`;
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnRunOcrScan").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "擷取中...");
+      try {
+        const res = await fetch("/api/ocr/scan", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const d = await res.json();
+        if (!res.ok) { showToast(d.detail || "附件文字擷取失敗"); return; }
+        showToast(`附件掃描完成：掃描 ${d.scanned}、成功擷取 ${d.extracted}、略過 ${d.skipped}`);
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnReindexEmbeddings").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "索引中...");
+      try {
+        const res = await fetch("/api/embeddings/reindex", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const d = await res.json();
+        if (!res.ok || !d.ok) { showToast(d.error || d.detail || "重建語意索引失敗"); return; }
+        showToast(`語意索引完成：更新 ${d.indexed} 篇（模型 ${d.model}）`);
+      } finally { setBtnBusy(btn, false); }
     });
 
     document.getElementById("btnMarkMigrated").addEventListener("click", async () => {
@@ -1693,26 +2557,34 @@
 
     document.getElementById("searchInput").addEventListener("input", (e) => {
       clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => { currentQuery = e.target.value.trim(); loadConversations(); }, 220);
+      searchTimer = setTimeout(() => { currentQuery = e.target.value.trim(); loadConversations(false); }, 220);
     });
-    document.getElementById("accountFilter").addEventListener("change", (e) => { currentAccount = e.target.value; loadConversations(); });
-    document.getElementById("includeDeletedToggle").addEventListener("change", (e) => { includeDeleted = e.target.checked; loadConversations(); });
-    document.getElementById("sensitiveOnlyToggle").addEventListener("change", (e) => { sensitiveOnly = e.target.checked; loadConversations(); });
+    document.getElementById("accountFilter").addEventListener("change", (e) => { currentAccount = e.target.value; loadConversations(false); });
+    document.getElementById("includeDeletedToggle").addEventListener("change", (e) => { includeDeleted = e.target.checked; loadConversations(false); });
+    document.getElementById("sensitiveOnlyToggle").addEventListener("change", (e) => { sensitiveOnly = e.target.checked; loadConversations(false); });
 
-    document.getElementById("btnBackupZip").addEventListener("click", async () => {
-      showToast("正在串流打包完整封存 ZIP（含 Markdown、raw.json、原檔與 SHA-256 清單）...");
-      const stamp = new Date().toISOString().slice(0, 10);
-      const res = await downloadWithAuth("/api/backup", `ai-archive-backup-${stamp}.zip`);
-      if (res) showToast("完整備份 ZIP 串流下載完成！");
+    document.getElementById("btnBackupZip").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "串流打包中...");
+      try {
+        showToast("正在串流打包完整封存 ZIP（含 Markdown、raw.json、原檔與 SHA-256 清單）...");
+        const stamp = new Date().toISOString().slice(0, 10);
+        const res = await downloadWithAuth("/api/backup", `ai-archive-backup-${stamp}.zip`);
+        if (res) showToast("完整備份 ZIP 串流下載完成！");
+      } finally { setBtnBusy(btn, false); }
     });
 
-    document.getElementById("btnCheckIntegrity").addEventListener("click", async () => {
-      showToast("正在執行 SQLite PRAGMA integrity_check...");
-      const res = await fetch("/api/integrity", { headers: authHeaders() });
-      if (!res.ok) { showToast(`完整性檢查失敗 (HTTP ${res.status})`); return; }
-      const data = await res.json();
-      renderIntegrityStatus(data, data.db_size_bytes);
-      showToast(data.ok ? "資料庫完整性檢查通過 (ok)！" : `資料庫異常：${(data.messages || []).join("; ")}`);
+    document.getElementById("btnCheckIntegrity").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "檢查中...");
+      try {
+        showToast("正在背景執行緒執行 SQLite PRAGMA integrity_check...");
+        const res = await fetch("/api/integrity", { headers: authHeaders() });
+        if (!res.ok) { showToast(`完整性檢查失敗 (HTTP ${res.status})`); return; }
+        const data = await res.json();
+        renderIntegrityStatus(data, data.db_size_bytes);
+        showToast(data.ok ? "資料庫完整性檢查通過 (ok)！" : `資料庫異常：${(data.messages || []).join("; ")}`);
+      } finally { setBtnBusy(btn, false); }
     });
 
     document.getElementById("eventsTypeFilter").addEventListener("change", () => loadEventsModal(false));
@@ -1738,27 +2610,33 @@
     document.getElementById("btnDeleteConv").addEventListener("click", async () => {
       if (!currentConv) return;
       const res = await fetch(`/api/conversations/${currentConv.id}`, { method: "DELETE", headers: authHeaders() });
-      if (res.ok) { const d = await res.json(); currentConv = d.conversation; showToast("已軟刪除對話（可隨時還原）"); loadStats(); openConversation(currentConv.id); }
+      if (res.ok) { const d = await res.json(); currentConv = d.conversation; showToast("已軟刪除對話（可隨時還原）"); loadStats(); loadConversations(false); openConversation(currentConv.id); }
     });
     document.getElementById("btnRestoreConv").addEventListener("click", async () => {
       if (!currentConv) return;
       const res = await fetch(`/api/conversations/${currentConv.id}/restore`, { method: "POST", headers: authHeaders() });
-      if (res.ok) { const d = await res.json(); currentConv = d.conversation; showToast("已還原對話！"); loadStats(); openConversation(currentConv.id); }
+      if (res.ok) { const d = await res.json(); currentConv = d.conversation; showToast("已還原對話！"); loadStats(); loadConversations(false); openConversation(currentConv.id); }
     });
 
-    document.getElementById("btnRefresh").addEventListener("click", () => { loadStats(); loadConversations(); loadMaintenanceBadge(); showToast("已更新清單"); });
-    document.getElementById("btnScanDesktop").addEventListener("click", async () => {
-      showToast("正在掃描桌面端 AI 與個人筆記資料夾...");
-      const res = await fetch("/api/desktop/scan", { method: "POST", headers: authHeaders() });
-      const data = await res.json();
-      loadStats(); loadConversations();
-      const notesCnt = data.synced?.notes || 0;
-      showToast(notesCnt > 0 ? `掃描完成（含 ${notesCnt} 篇筆記更新）！` : "桌面與筆記掃描完成！");
+    document.getElementById("btnRefresh").addEventListener("click", () => { loadStats(); loadStages(); loadConversations(false); loadMaintenanceBadge(); showToast("已更新清單"); });
+    document.getElementById("btnScanDesktop").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "掃描中...");
+      try {
+        showToast("正在掃描桌面端 AI 與個人筆記資料夾...");
+        const res = await fetch("/api/desktop/scan", { method: "POST", headers: authHeaders() });
+        const data = await res.json();
+        loadStats(); loadConversations(false);
+        const notesRes = data.synced?.notes;
+        const notesCnt = typeof notesRes === "number" ? notesRes : ((notesRes?.created || 0) + (notesRes?.updated || 0));
+        showToast(notesCnt > 0 ? `掃描完成（含 ${notesCnt} 篇筆記更新）！` : "桌面與筆記掃描完成！");
+      } finally { setBtnBusy(btn, false); }
     });
 
     document.getElementById("btnOpenImport").addEventListener("click", () => {
       const box = document.getElementById("importResultBox");
       box.className = "import-result"; box.textContent = "";
+      document.getElementById("importProgressWrap").classList.remove("show");
       document.getElementById("importModal").classList.add("open");
     });
 
@@ -1803,31 +2681,65 @@
       if (API_TOKEN) navigator.clipboard.writeText(API_TOKEN).then(() => showToast("已複製本機 API Token"));
     });
 
-    document.getElementById("btnDoImport").addEventListener("click", async () => {
+    // P2-5: XHR upload progress bar on Import Modal
+    document.getElementById("btnDoImport").addEventListener("click", (e) => {
+      const btn = e.currentTarget;
       const fileInput = document.getElementById("importFile");
       const box = document.getElementById("importResultBox");
+      const progWrap = document.getElementById("importProgressWrap");
+      const progBar = document.getElementById("importProgressBar");
+      const progText = document.getElementById("importProgressText");
+      const progPct = document.getElementById("importProgressPct");
       if (!fileInput.files.length) {
-        box.className = "import-result err"; box.textContent = "請先選擇要匯入的 JSON、ZIP 或 LINE TXT 檔案。"; return;
+        box.className = "import-result err"; box.textContent = "請先選擇要匯入的 JSON、ZIP、ICS 或 LINE TXT 檔案。"; return;
       }
       const fd = new FormData();
       fd.append("file", fileInput.files[0]);
       fd.append("platform", document.getElementById("importPlatform").value);
       fd.append("account_id", document.getElementById("importAccountId").value.trim() || "default");
       fd.append("self_names", document.getElementById("importSelfNames").value.trim());
-      box.className = "import-result ok"; box.textContent = "正在串流上傳與解析，請稍候...";
-      try {
-        const res = await fetch("/api/import", { method: "POST", headers: authHeaders(), body: fd });
-        const data = await res.json();
-        if (!res.ok) { box.className = "import-result err"; box.textContent = "匯入失敗：" + (data.detail || `HTTP ${res.status}`); return; }
+
+      progWrap.classList.add("show");
+      progBar.style.width = "0%";
+      progPct.textContent = "0%";
+      progText.textContent = `正在上傳 ${fileInput.files[0].name} (${formatBytes(fileInput.files[0].size)})...`;
+      box.className = "import-result"; box.textContent = "";
+      setBtnBusy(btn, true, "上傳解析中...");
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/import", true);
+      if (API_TOKEN) xhr.setRequestHeader("X-Archive-Token", API_TOKEN);
+      xhr.upload.addEventListener("progress", (ev) => {
+        if (ev.lengthComputable) {
+          const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+          progBar.style.width = pct + "%";
+          progPct.textContent = pct + "%";
+          progText.textContent = pct >= 100 ? "上傳完成，正在串流解析與入庫..." : `上傳中 (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`;
+        }
+      });
+      xhr.addEventListener("load", () => {
+        setBtnBusy(btn, false);
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
+        if (xhr.status < 200 || xhr.status >= 300) {
+          box.className = "import-result err";
+          box.textContent = "匯入失敗：" + (data.detail || `HTTP ${xhr.status}`);
+          return;
+        }
+        progBar.style.width = "100%"; progPct.textContent = "100%"; progText.textContent = "匯入與封存完成";
         const s = data.summary || {};
         const vaultInfo = s.raw_vault ? `\n原檔保險庫：${s.raw_vault.relpath} (SHA-256: ${s.raw_vault.sha256.slice(0, 16)}…)` : "";
         box.className = "import-result ok";
         box.textContent = `匯入成功！\n偵測平台：${s.platform || "unknown"} | 帳號：${s.account_id || "default"}\n新增：${s.created || 0} · 更新：${s.updated || 0} · 去重：${s.unchanged || 0} · 略過：${s.skipped || 0}${vaultInfo}`;
-        loadStats(); loadConversations(); loadMaintenanceBadge();
+        loadStats(); loadConversations(false); loadMaintenanceBadge();
         showToast("官方備份匯入完成並已封存原檔！");
-      } catch (err) {
-        box.className = "import-result err"; box.textContent = "連線錯誤：" + String(err);
-      }
+      });
+      xhr.addEventListener("error", () => {
+        setBtnBusy(btn, false);
+        box.className = "import-result err";
+        box.textContent = "連線錯誤：無法完成檔案上傳。";
+      });
+      xhr.send(fd);
     });
 
     document.getElementById("btnSaveSettings").addEventListener("click", async () => {
@@ -1842,6 +2754,12 @@
         desktop_poll_interval_sec: parseInt(document.getElementById("setPollSec").value, 10) || 120,
         platform_stale_days: parseInt(document.getElementById("setStaleDays").value, 10) || 14,
         export_reminder_days: parseInt(document.getElementById("setExportReminderDays").value, 10) || 120,
+        mirror_db_policy: document.getElementById("setMirrorDbPolicy").value || "weekly",
+        mirror_prune_orphans: document.getElementById("setMirrorPruneOrphans").checked,
+        enable_asset_ocr: document.getElementById("setEnableAssetOcr").checked,
+        semantic_search_enabled: document.getElementById("setSemanticEnabled").checked,
+        embedding_endpoint: document.getElementById("setEmbeddingEndpoint").value.trim(),
+        embedding_model: document.getElementById("setEmbeddingModel").value.trim(),
         backup_destinations: backupDestinations,
         notes_watch_dirs: notesWatchDirs,
         allowed_extension_ids: rawExtIds
@@ -1851,18 +2769,50 @@
         headers: authHeaders({ "Content-Type": "application/json" }),
         body: JSON.stringify(payload)
       });
-      if (res.ok) { closeModals(); loadStats(); loadMaintenanceBadge(); showToast("終身封存設定已儲存！"); }
+      const data = await res.json();
+      if (!res.ok) { showToast(data.detail || "儲存設定失敗"); return; }
+      closeModals(); loadStats(); loadMaintenanceBadge(); showToast("終身封存設定已儲存！");
     });
 
+    // P2-3: Full Markdown export copy (includes metadata, system prompt, citations)
     document.getElementById("btnCopyMd").addEventListener("click", () => {
       if (!currentConv) return;
-      const md = (currentConv.messages || []).map(m => `## ${m.role}\n\n${m.content_md}`).join("\n\n---\n\n");
-      navigator.clipboard.writeText(md).then(() => showToast("已複製 Markdown"));
+      const lines = [
+        `# ${currentConv.title || "(無標題)"}`,
+        "",
+        `- 平台：${currentConv.platform} (${currentConv.account_id || "default"})`,
+        `- 建立：${currentConv.created_at || ""} ｜ 更新：${currentConv.updated_at || ""}`,
+      ];
+      if (currentConv.model_name) lines.push(`- 模型：${currentConv.model_name}`);
+      if (currentConv.project_name) lines.push(`- 專案／GPT／Gem：${currentConv.project_name}`);
+      if (currentConv.url) lines.push(`- 原連結：${currentConv.url}`);
+      if (currentConv.system_prompt) {
+        lines.push("", "## System Prompt", "", "```", currentConv.system_prompt, "```");
+      }
+      if (currentConv.custom_instructions) {
+        lines.push("", "## Custom Instructions", "", "```", currentConv.custom_instructions, "```");
+      }
+      lines.push("", "---", "");
+      (currentConv.messages || []).forEach(m => {
+        const who = m.speaker || m.role || "unknown";
+        const modelSuffix = m.model_name ? ` [${m.model_name}]` : "";
+        const tsSuffix = m.created_at ? ` (${fmtTs(m.created_at)})` : "";
+        lines.push(`## ${who}${modelSuffix}${tsSuffix}`, "", m.content_md || "");
+        if (Array.isArray(m.citations) && m.citations.length) {
+          lines.push("", "**引用來源：**");
+          m.citations.forEach(c => {
+            if (c && c.url) lines.push(`- [${c.title || c.domain || c.url}](${c.url})`);
+          });
+        }
+        lines.push("", "---", "");
+      });
+      navigator.clipboard.writeText(lines.join("\n")).then(() => showToast("已複製完整 Markdown（含中繼資料與引用來源）！"));
     });
 
     renderChips();
     loadStats();
-    loadConversations();
+    loadStages();
+    loadConversations(false);
     loadMaintenanceBadge();
   </script>
 </body>

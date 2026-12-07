@@ -7,18 +7,22 @@ import { fileURLToPath } from "node:url";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
-import { streamArchiveBackupZip } from "./src/backup.ts";
-import { CONFIG_PATH, loadConfig, saveConfig } from "./src/config.ts";
-import type { AppConfig } from "./src/config.ts";
+import { streamArchiveBackupZip, verifyEncryptedBackupDecrypt } from "./src/backup.ts";
+import { CONFIG_PATH, isLoopbackHttpUrl, loadConfig, saveConfig } from "./src/config.ts";
+import type { AppConfig, MirrorDbPolicy } from "./src/config.ts";
+import { hybridSearch, reindexConversationEmbeddings } from "./src/embeddings.ts";
 import { importArchiveFile } from "./src/importers.ts";
+import { scanPendingAssetsForOcr } from "./src/ocr.ts";
 import { MaintenanceScheduler } from "./src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
+import { writeOfflineViewer } from "./src/static_viewer.ts";
 import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
-import type { MessageInput, UpsertConversationParams } from "./src/storage.ts";
+import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
 import { todayTaipei } from "./src/time.ts";
 import { DesktopWatcherManager } from "./src/watchers.ts";
+import { checkIntegrityAsync } from "./src/workers/task_worker.ts";
 
-export const APP_VERSION = "3.0.0";
+export const APP_VERSION = "3.1.0";
 const MIN_NODE_MAJOR = 22;
 const MIN_NODE_MINOR = 13;
 
@@ -338,8 +342,8 @@ export function createApp(options?: {
 
   // ==================== Integrity, Backup & Maintenance (F1, F2, A1, A4, B2, B3) ====================
 
-  app.get("/api/integrity", requireApiToken, (_req, res) => {
-    const result = storage.checkIntegrity();
+  app.get("/api/integrity", requireApiToken, async (_req, res) => {
+    const result = await checkIntegrityAsync(storage);
     res.status(result.ok ? 200 : 500).json(result);
   });
 
@@ -413,20 +417,59 @@ export function createApp(options?: {
     }
   });
 
-  // A1 + A4 + B2 + B3: Unified maintenance, health & alert status
-  app.get("/api/maintenance/status", requireApiToken, (_req, res) => {
-    res.json(scheduler.getMaintenanceStatus());
+  // P3-6: Encrypted sensitive backup decrypt drill (never logs or echoes passphrase)
+  app.post("/api/backup/verify-decrypt", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as { destination?: string; passphrase?: string };
+      const dest = String(body.destination || "").trim();
+      const pass = typeof body.passphrase === "string" ? body.passphrase : "";
+      if (!dest) {
+        res.status(400).json({ detail: "請提供備份目錄或 sensitive_encrypted.enc.json 路徑。" });
+        return;
+      }
+      if (!pass) {
+        res.status(400).json({ detail: "請輸入解密密碼。" });
+        return;
+      }
+      const result = await verifyEncryptedBackupDecrypt(dest, pass);
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch {
+      res.status(500).json({ detail: "解密演練執行失敗。" });
+    }
   });
 
-  // A1: Run temp-DB rebuild verification comparing disk folders vs live archive.db
-  app.post("/api/maintenance/rebuild-verify", requireApiToken, (_req, res) => {
+  // P3-1: Generate zero-server AI_Archive/offline_viewer.html
+  app.post("/api/backup/offline-viewer", requireApiToken, (_req, res) => {
     try {
-      const result = scheduler.runRebuildVerification();
+      const result = writeOfflineViewer(storage);
       res.json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
     }
   });
+
+  // A1 + A4 + B2 + B3: Unified maintenance, health & alert status
+  app.get("/api/maintenance/status", requireApiToken, (_req, res) => {
+    res.json(scheduler.getMaintenanceStatus());
+  });
+
+  // P3-5: Cross-platform duplicate / similar conversation candidates
+  app.get("/api/maintenance/duplicates", requireApiToken, (req, res) => {
+    const limit = Number(req.query.limit ?? 50);
+    res.json({ items: storage.findDuplicateOrSimilarConversations(limit) });
+  });
+
+  // A1 + P1-2: Run worker-backed temp-DB rebuild verification comparing disk folders vs live archive.db
+  const handleRebuildVerify: express.RequestHandler = async (_req, res) => {
+    try {
+      const result = await scheduler.runRebuildVerificationAsync();
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  };
+  app.post("/api/maintenance/rebuild-verify", requireApiToken, handleRebuildVerify);
+  app.post("/api/maintenance/verify-rebuild", requireApiToken, handleRebuildVerify);
 
   // A4: Mark storage media as migrated (resets 5-year media migration reminder)
   app.post("/api/maintenance/mark-migrated", requireApiToken, (_req, res) => {
@@ -466,6 +509,54 @@ export function createApp(options?: {
     res.json({ items: storage.listRawImports(limit) });
   });
 
+  // P0-7: One-click reparse from _imports_raw/ vault using latest parser
+  app.post("/api/imports/raw/:id/reparse", requireApiToken, async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid raw import id" });
+      return;
+    }
+    const rec = storage.getRawImport(id);
+    if (!rec) {
+      res.status(404).json({ detail: "找不到對應的原始匯入檔紀錄" });
+      return;
+    }
+    const resolvedVaultRoot = path.resolve(storage.imports_raw_dir);
+    const absPath = path.resolve(storage.archive_dir, ...String(rec.vault_relpath || "").split("/"));
+    if (absPath !== resolvedVaultRoot && !absPath.startsWith(resolvedVaultRoot + path.sep)) {
+      res.status(403).json({ detail: "原始匯入檔路徑超出 _imports_raw 安全範圍" });
+      return;
+    }
+    if (!fs.existsSync(absPath)) {
+      res.status(404).json({ detail: "磁碟上找不到對應的原始匯入檔案" });
+      return;
+    }
+    try {
+      const body = (req.body || {}) as { self_names?: string; platform?: string };
+      const platformArg = typeof body.platform === "string" && body.platform.trim() ? body.platform.trim() : rec.platform || "auto";
+      const selfNames = typeof body.self_names === "string" ? body.self_names.trim() : "";
+      const summary = await importArchiveFile(
+        storage,
+        absPath,
+        rec.original_filename,
+        platformArg,
+        rec.account_id || "default",
+        selfNames,
+        { vaultRaw: false }
+      );
+      storage.updateRawImportReparsed(id, {
+        platform: summary.platform,
+        created_count: summary.created,
+        updated_count: summary.updated,
+        unchanged_count: summary.unchanged,
+        skipped_count: summary.skipped,
+      });
+      res.json({ ok: true, status: "ok", id, raw_import_id: id, summary });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // ==================== Stats & Settings ====================
 
   app.get("/api/stats", requireApiToken, (_req, res) => {
@@ -487,6 +578,12 @@ export function createApp(options?: {
         backup_interval_hours: cfg.backup_interval_hours,
         verify_interval_days: cfg.verify_interval_days,
         backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
+        mirror_db_policy: cfg.mirror_db_policy || "weekly",
+        mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+        enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
+        semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
+        embedding_endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
+        embedding_model: cfg.embedding_model || "",
         platform_stale_days: cfg.platform_stale_days,
         export_reminder_days: cfg.export_reminder_days,
         notes_watch_dirs: cfg.notes_watch_dirs,
@@ -494,11 +591,114 @@ export function createApp(options?: {
     });
   });
 
+  // P3-6: Analytics, activity heatmap & platform/hour/word-count breakdown
+  app.get("/api/stats/analytics", requireApiToken, (req, res) => {
+    res.json(
+      storage.getAnalytics({
+        start_date: String(req.query.start_date || "") || undefined,
+        end_date: String(req.query.end_date || "") || undefined,
+      })
+    );
+  });
+
+  // P3-2: Local asset text extraction & optional Windows OCR
+  app.post("/api/ocr/scan", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as { enable_image_ocr?: boolean; limit?: number };
+      const enableImageOcr =
+        typeof body.enable_image_ocr === "boolean"
+          ? body.enable_image_ocr
+          : Boolean(cfg.enable_asset_ocr);
+      const result = await scanPendingAssetsForOcr(storage, {
+        enableImageOcr,
+        limit: typeof body.limit === "number" ? body.limit : 100,
+      });
+      res.json({ status: "ok", ...result });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // P3-4: Reindex local loopback conversation embeddings
+  app.post("/api/embeddings/reindex", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as { limit?: number };
+      const result = await reindexConversationEmbeddings(
+        storage,
+        {
+          enabled: Boolean(cfg.semantic_search_enabled),
+          endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
+          model: cfg.embedding_model || "",
+        },
+        { limit: typeof body.limit === "number" ? body.limit : 100 }
+      );
+      res.status(result.ok ? 200 : 400).json(result);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // P3-4: Dedicated search endpoint supporting optional hybrid semantic search
+  app.get("/api/search", requireApiToken, async (req, res) => {
+    const q = String(req.query.q || "").trim();
+    const platform = String(req.query.platform || "") || undefined;
+    const limit = Math.max(1, Math.min(100, Number(req.query.limit ?? 30)));
+    const wantSemantic = req.query.semantic === "1" || req.query.semantic === "true";
+    if (!q) {
+      res.json({ query: "", mode: "fts_only", hits: [] });
+      return;
+    }
+    if (wantSemantic) {
+      const result = await hybridSearch(
+        storage,
+        q,
+        {
+          enabled: Boolean(cfg.semantic_search_enabled),
+          endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
+          model: cfg.embedding_model || "",
+        },
+        { platform, limit }
+      );
+      res.json(result);
+      return;
+    }
+    const ftsRes = storage.listConversations({ query: q, platform: platform || "", limit, offset: 0 });
+    res.json({ query: q, mode: "fts_only", hits: ftsRes.items });
+  });
+
   app.post("/api/settings", requireApiToken, (req, res) => {
     const body = (req.body || {}) as Partial<AppConfig> & {
       desktop_poll_interval_sec?: number;
       allowed_extension_ids?: string[];
     };
+    if (typeof body.embedding_endpoint === "string" && body.embedding_endpoint.trim()) {
+      if (!isLoopbackHttpUrl(body.embedding_endpoint.trim())) {
+        res.status(400).json({
+          detail: "本機語意向量端點僅允許 loopback 位址（127.0.0.1 / localhost / ::1）",
+        });
+        return;
+      }
+      cfg.embedding_endpoint = body.embedding_endpoint.trim();
+    }
+    if (typeof body.embedding_model === "string") {
+      cfg.embedding_model = body.embedding_model.trim().slice(0, 120);
+    }
+    if (typeof body.semantic_search_enabled === "boolean") {
+      cfg.semantic_search_enabled = body.semantic_search_enabled;
+    }
+    if (typeof body.enable_asset_ocr === "boolean") {
+      cfg.enable_asset_ocr = body.enable_asset_ocr;
+    }
+    if (
+      body.mirror_db_policy === "always" ||
+      body.mirror_db_policy === "weekly" ||
+      body.mirror_db_policy === "skip"
+    ) {
+      cfg.mirror_db_policy = body.mirror_db_policy as MirrorDbPolicy;
+    }
+    if (typeof body.mirror_prune_orphans === "boolean") {
+      cfg.mirror_prune_orphans = body.mirror_prune_orphans;
+    }
     if (typeof body.convert_images_to_webp === "boolean") {
       cfg.convert_images_to_webp = body.convert_images_to_webp;
       storage.convert_images_to_webp = cfg.convert_images_to_webp;
@@ -573,6 +773,12 @@ export function createApp(options?: {
         backup_interval_hours: cfg.backup_interval_hours,
         verify_interval_days: cfg.verify_interval_days,
         backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
+        mirror_db_policy: cfg.mirror_db_policy || "weekly",
+        mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+        enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
+        semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
+        embedding_endpoint: cfg.embedding_endpoint,
+        embedding_model: cfg.embedding_model,
         platform_stale_days: cfg.platform_stale_days,
         export_reminder_days: cfg.export_reminder_days,
         notes_watch_dirs: cfg.notes_watch_dirs,
@@ -662,9 +868,33 @@ export function createApp(options?: {
 
   // ==================== Conversations & Events ====================
 
+  // P0-3: Return archived external_ids for incremental sidebar batch backup (registered before :id)
+  app.get("/api/conversations/external-ids", requireApiToken, (req, res) => {
+    const platform = String(req.query.platform || "").trim();
+    const accountId = String(req.query.account_id || "").trim();
+    if (!platform) {
+      res.status(400).json({ detail: "Missing platform query parameter" });
+      return;
+    }
+    const ids = storage.listExternalIds(platform, accountId || undefined);
+    res.json({ platform, account_id: accountId || "all", external_ids: ids });
+  });
+
   app.get("/api/conversations", requireApiToken, (req, res) => {
     const platform = String(req.query.platform || "");
     const accountId = String(req.query.account_id || "");
+    const rawChannel = String(req.query.channel_type || "").trim();
+    const channelType: ChannelType | "" =
+      rawChannel === "ai" || rawChannel === "social" || rawChannel === "activity" || rawChannel === "notes"
+        ? rawChannel
+        : "";
+    const startDate = String(req.query.start_date || "");
+    const endDate = String(req.query.end_date || "");
+    const lifeStageIdRaw = req.query.life_stage_id ? Number(req.query.life_stage_id) : undefined;
+    const lifeStageId =
+      lifeStageIdRaw && Number.isInteger(lifeStageIdRaw) && lifeStageIdRaw > 0
+        ? lifeStageIdRaw
+        : undefined;
     const q = String(req.query.q || "");
     const includeDeleted = req.query.include_deleted === "1" || req.query.include_deleted === "true";
     const sensitiveOnly = req.query.sensitive_only === "1" || req.query.sensitive_only === "true";
@@ -674,6 +904,10 @@ export function createApp(options?: {
       storage.listConversations({
         platform,
         account_id: accountId,
+        channel_type: channelType,
+        start_date: startDate,
+        end_date: endDate,
+        life_stage_id: lifeStageId,
         query: q,
         include_deleted: includeDeleted,
         sensitive_only: sensitiveOnly,
@@ -699,6 +933,56 @@ export function createApp(options?: {
       return;
     }
     res.json(conv);
+  });
+
+  // P0-6 + P3-5: Merge two conversations cleanly while deduplicating messages
+  app.post("/api/conversations/:id/merge", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ detail: "Invalid conversation id" });
+      return;
+    }
+    const body = (req.body || {}) as { target_id?: number; source_id?: number };
+    let targetId = id;
+    let sourceId = Number(body.source_id);
+    if (body.target_id !== undefined) {
+      sourceId = id;
+      targetId = Number(body.target_id);
+    }
+    if (!Number.isInteger(sourceId) || sourceId <= 0 || !Number.isInteger(targetId) || targetId <= 0) {
+      res.status(400).json({ detail: "請提供有效的 source_id 或 target_id" });
+      return;
+    }
+    if (sourceId === targetId) {
+      res.status(400).json({ detail: "來源與目標對話不可相同" });
+      return;
+    }
+    try {
+      const merged = storage.mergeConversations(targetId, sourceId);
+      if (!merged) {
+        res.status(404).json({ detail: "找不到來源或目標對話" });
+        return;
+      }
+      res.json({ status: "merged", ...merged });
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // P3-5: Link two conversations as cross-platform related
+  app.post("/api/conversations/:id/relate", requireApiToken, (req, res) => {
+    const id = Number(req.params.id);
+    const relatedId = Number((req.body as { related_id?: number } | undefined)?.related_id);
+    if (!Number.isInteger(id) || id <= 0 || !Number.isInteger(relatedId) || relatedId <= 0 || id === relatedId) {
+      res.status(400).json({ detail: "請提供有效的 related_id" });
+      return;
+    }
+    const ok = storage.linkRelatedConversations(id, relatedId);
+    if (!ok) {
+      res.status(404).json({ detail: "找不到指定的對話" });
+      return;
+    }
+    res.json({ status: "related", conversation_id: id, related_id: relatedId });
   });
 
   app.delete("/api/conversations/:id", requireApiToken, (req, res) => {
@@ -772,14 +1056,19 @@ export function createApp(options?: {
   // ==================== C1: Date Timeline (Asia/Taipei) ====================
 
   app.get("/api/timeline/days", requireApiToken, (req, res) => {
-    const days = storage.listTimelineDays({
+    const filterOpts = {
       start_date: String(req.query.start_date || "") || undefined,
       end_date: String(req.query.end_date || "") || undefined,
       platform: String(req.query.platform || "") || undefined,
       account_id: String(req.query.account_id || "") || undefined,
+    };
+    const days = storage.listTimelineDays({
+      ...filterOpts,
       limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+      offset: req.query.offset !== undefined ? Number(req.query.offset) : undefined,
     });
-    res.json({ timezone: "Asia/Taipei", items: days });
+    const total = storage.countTimelineDays(filterOpts);
+    res.json({ timezone: "Asia/Taipei", total, items: days });
   });
 
   app.get("/api/timeline/messages", requireApiToken, (req, res) => {
@@ -866,16 +1155,40 @@ export function createApp(options?: {
     res.json({ items: storage.getPeopleSuggestions(limit) });
   });
 
+  // P0-6: Batch reclassify speaker names as Self (user) or Other (assistant)
+  app.post("/api/people/reclassify-self", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as {
+      platform?: string;
+      speaker_names?: string[];
+      is_self?: boolean;
+    };
+    const names = Array.isArray(body.speaker_names)
+      ? body.speaker_names.map((s) => String(s || "").trim()).filter(Boolean)
+      : [];
+    if (!names.length) {
+      res.status(400).json({ detail: "請提供至少一個發言者名稱 (speaker_names)" });
+      return;
+    }
+    const result = storage.reclassifySelfSpeaker({
+      platform: typeof body.platform === "string" ? body.platform.trim() : "",
+      speaker_names: names,
+      is_self: body.is_self !== false,
+    });
+    res.json({ status: "ok", ...result });
+  });
+
   app.post("/api/people", requireApiToken, (req, res) => {
     try {
       const body = (req.body || {}) as {
         display_name?: string;
         note?: string;
+        is_self?: boolean;
         aliases?: Array<{ platform: string; speaker_name: string }>;
       };
       const created = storage.createPerson({
         display_name: body.display_name || "",
         note: body.note,
+        is_self: Boolean(body.is_self),
         aliases: Array.isArray(body.aliases) ? body.aliases : [],
       });
       res.status(201).json(created);

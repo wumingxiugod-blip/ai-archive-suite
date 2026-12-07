@@ -4,6 +4,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const apiBaseInput = document.getElementById("apiBaseInput");
   const apiTokenInput = document.getElementById("apiTokenInput");
   const accountIdInput = document.getElementById("accountIdInput");
+  const accountSourceHint = document.getElementById("accountSourceHint");
   const queueCount = document.getElementById("queueCount");
   const queueWarning = document.getElementById("queueWarning");
   const btnFlushQueue = document.getElementById("btnFlushQueue");
@@ -11,7 +12,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   const exclusionControls = document.getElementById("exclusionControls");
   const toggleExcludePlatform = document.getElementById("toggleExcludePlatform");
   const toggleExcludeConversation = document.getElementById("toggleExcludeConversation");
+  const batchSection = document.getElementById("batchSection");
+  const chkBatchIncremental = document.getElementById("chkBatchIncremental");
   const btnBatchGoogleAi = document.getElementById("btnBatchGoogleAi");
+  const btnAbortBatch = document.getElementById("btnAbortBatch");
   const statusMsg = document.getElementById("statusMsg");
   const batchLog = document.getElementById("batchLog");
   const extIdDisplay = document.getElementById("extIdDisplay");
@@ -20,9 +24,25 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   let activePlatform = null;
+  let activeLabel = "";
   let activeExternalId = "";
   let activeTitle = "";
+  let autoDetectedAccountId = "default";
   let resolvedApiBase = "http://127.0.0.1:18765";
+
+  function renderAccountHint(manualVal, autoVal, source) {
+    if (!accountSourceHint) return;
+    if (manualVal) {
+      accountSourceHint.textContent = `手動覆寫（清空即切回自動偵測：${autoVal || "default"}）`;
+      accountSourceHint.style.color = "#fbbf24";
+    } else if (source === "dom" || source === "network") {
+      accountSourceHint.textContent = `自動偵測（${source === "dom" ? "頁面帳戶" : "工作階段"}）：${autoVal}`;
+      accountSourceHint.style.color = "#4ade80";
+    } else {
+      accountSourceHint.textContent = "目前使用預設標籤 default（可輸入覆寫）";
+      accountSourceHint.style.color = "#94a3b8";
+    }
+  }
 
   const stored = await chrome.storage.local.get({
     autoSync: true,
@@ -137,10 +157,17 @@ document.addEventListener("DOMContentLoaded", async () => {
     const data = await chrome.storage.local.get({ accountOverrides: {} });
     const map = data.accountOverrides || {};
     const val = accountIdInput.value.trim();
-    if (val) map[activePlatform] = val;
-    else delete map[activePlatform];
+    if (val && val !== autoDetectedAccountId) {
+      map[activePlatform] = val;
+      renderAccountHint(val, autoDetectedAccountId, "override");
+      statusMsg.textContent = `已將 ${activePlatform} 帳號手動標記為「${val}」`;
+    } else {
+      delete map[activePlatform];
+      accountIdInput.value = autoDetectedAccountId || "default";
+      renderAccountHint("", autoDetectedAccountId, autoDetectedAccountId !== "default" ? "dom" : "default");
+      statusMsg.textContent = `已切回自動偵測帳號（${autoDetectedAccountId || "default"}）`;
+    }
     await chrome.storage.local.set({ accountOverrides: map });
-    statusMsg.textContent = val ? `已將 ${activePlatform} 帳號標記為「${val}」` : "已切回自動偵測帳號";
   });
 
   if (toggleExcludePlatform) {
@@ -194,11 +221,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
       activePlatform = info.platform;
+      activeLabel = info.label || info.platform;
       activeExternalId = info.externalId || "";
       activeTitle = info.title || "";
-      pagePlatform.textContent = info.label || info.platform;
+      autoDetectedAccountId = info.autoAccountId || info.detectedAccountId || "default";
+      pagePlatform.textContent = activeLabel;
       const overrideVal = (stored.accountOverrides || {})[activePlatform] || "";
       accountIdInput.value = overrideVal || info.detectedAccountId || "default";
+      renderAccountHint(overrideVal, autoDetectedAccountId, info.accountSource || "default");
       if (exclusionControls) {
         exclusionControls.style.display = "block";
         const exclPlats = Array.isArray(stored.excludedPlatforms) ? stored.excludedPlatforms : [];
@@ -212,11 +242,27 @@ document.addEventListener("DOMContentLoaded", async () => {
           toggleExcludeConversation.disabled = !activeExternalId;
         }
       }
-      if (activePlatform === "google_ai") {
-        btnBatchGoogleAi.style.display = "block";
+      const supportsBatch =
+        info.supportsBatchSidebarBackup ||
+        activePlatform === "google_ai" ||
+        activePlatform === "qwen" ||
+        activePlatform === "kimi";
+      if (supportsBatch && batchSection) {
+        batchSection.style.display = "block";
+        btnBatchGoogleAi.textContent = `批次備份 ${activeLabel} 左側歷史`;
+        if (info.batchRunning && btnAbortBatch) {
+          btnAbortBatch.style.display = "block";
+          btnBatchGoogleAi.disabled = true;
+        }
       }
     });
   }
+
+  chrome.runtime.onMessage.addListener((msg) => {
+    if (msg && msg.type === "BATCH_BACKUP_PROGRESS") {
+      statusMsg.textContent = `進行中 [${msg.current} / ${msg.total}]（成功 ${msg.saved} / 略過 ${msg.skipped} / 失敗 ${msg.failed}）：${String(msg.label || "").slice(0, 26)}`;
+    }
+  });
 
   document.getElementById("btnSyncNow").addEventListener("click", async () => {
     statusMsg.textContent = "正在擷取對話與附件...";
@@ -246,21 +292,40 @@ document.addEventListener("DOMContentLoaded", async () => {
     );
   });
 
+  if (btnAbortBatch) {
+    btnAbortBatch.addEventListener("click", () => {
+      if (!tab || !tab.id) return;
+      chrome.tabs.sendMessage(tab.id, { type: "ABORT_BATCH_BACKUP" }, () => {
+        statusMsg.textContent = "正在中止批次備份（等待目前這篇結束）...";
+      });
+    });
+  }
+
   btnBatchGoogleAi.addEventListener("click", async () => {
     if (!tab || !tab.id) return;
-    statusMsg.textContent = "正在依序備份左側 Google AI 歷史清單（請勿關閉分頁）...";
+    const incrementalOnly = chkBatchIncremental ? chkBatchIncremental.checked : true;
+    statusMsg.textContent = `正在依序備份左側 ${activeLabel || "AI"} 歷史清單（請勿關閉分頁）...`;
     batchLog.style.display = "none";
     batchLog.textContent = "";
+    btnBatchGoogleAi.disabled = true;
+    if (btnAbortBatch) btnAbortBatch.style.display = "block";
     chrome.tabs.sendMessage(
       tab.id,
-      { type: "BATCH_BACKUP_GOOGLE_AI", accountId: accountIdInput.value.trim() },
+      {
+        type: "BATCH_BACKUP_SIDEBAR",
+        accountId: accountIdInput.value.trim(),
+        incrementalOnly
+      },
       (res) => {
+        btnBatchGoogleAi.disabled = false;
+        if (btnAbortBatch) btnAbortBatch.style.display = "none";
         if (chrome.runtime.lastError) {
-          statusMsg.textContent = "頁面未回應，請重新整理 Google AI 模式後再試。";
+          statusMsg.textContent = "頁面未回應，請重新整理目標網頁後再試。";
           return;
         }
         if (res && res.ok) {
-          statusMsg.textContent = `批次完成（帳號：${res.accountId}）：成功 ${res.saved}、略過 ${res.skippedCount || 0}、失敗 ${res.failedCount || 0}（共 ${res.total} 篇）`;
+          const prefix = res.aborted ? "批次已中止" : "批次完成";
+          statusMsg.textContent = `${prefix}（帳號：${res.accountId}）：成功 ${res.saved}、略過 ${res.skippedCount || 0}、失敗 ${res.failedCount || 0}（共 ${res.total} 篇）`;
           const lines = [];
           if (res.succeeded && res.succeeded.length) {
             lines.push(`【成功 ${res.succeeded.length} 篇】`);

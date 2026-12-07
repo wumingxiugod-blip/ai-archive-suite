@@ -14,6 +14,8 @@ export interface DesktopPathsConfig {
   vscode_copilot: string;
 }
 
+export type MirrorDbPolicy = "always" | "weekly" | "skip";
+
 export interface AppConfig {
   host: string;
   port: number;
@@ -31,6 +33,12 @@ export interface AppConfig {
   backup_interval_hours: number;
   verify_interval_days: number;
   backup_encrypt_sensitive: boolean;
+  mirror_db_policy: MirrorDbPolicy;
+  mirror_prune_orphans: boolean;
+  enable_asset_ocr: boolean;
+  semantic_search_enabled: boolean;
+  embedding_endpoint: string;
+  embedding_model: string;
   archive_created_at: string;
   last_media_migration_at: string;
   media_migration_reminder_years: number;
@@ -45,6 +53,19 @@ export interface AppConfig {
 
 export function generateApiToken(): string {
   return crypto.randomBytes(24).toString("hex");
+}
+
+export function isLoopbackHttpUrl(rawUrl: string): boolean {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -69,6 +90,12 @@ export const DEFAULT_CONFIG: AppConfig = {
   backup_interval_hours: 24,
   verify_interval_days: 90,
   backup_encrypt_sensitive: false,
+  mirror_db_policy: "weekly",
+  mirror_prune_orphans: false,
+  enable_asset_ocr: false,
+  semantic_search_enabled: false,
+  embedding_endpoint: "http://127.0.0.1:11434/api/embeddings",
+  embedding_model: "",
   archive_created_at: "",
   last_media_migration_at: "",
   media_migration_reminder_years: 5,
@@ -125,6 +152,11 @@ function parseExtensionIdList(rawIds: unknown, rawCsv: unknown): string[] {
   return out;
 }
 
+function normalizeMirrorDbPolicy(val: unknown): MirrorDbPolicy {
+  if (val === "always" || val === "weekly" || val === "skip") return val;
+  return "weekly";
+}
+
 export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
   let merged: AppConfig = {
     ...DEFAULT_CONFIG,
@@ -137,7 +169,22 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
 
   if (fs.existsSync(configPath)) {
     try {
-      const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<AppConfig>;
+      const raw = JSON.parse(fs.readFileSync(configPath, "utf8")) as Partial<AppConfig> & {
+        desktop_poll_interval_sec?: unknown;
+      };
+      const hasLegacyPollKey = Object.prototype.hasOwnProperty.call(raw, "desktop_poll_interval_sec");
+      const legacyPollSec =
+        typeof raw.desktop_poll_interval_sec === "number" && Number.isFinite(raw.desktop_poll_interval_sec)
+          ? raw.desktop_poll_interval_sec
+          : undefined;
+      const scanIntervalSec =
+        typeof raw.desktop_scan_interval_sec === "number" && Number.isFinite(raw.desktop_scan_interval_sec)
+          ? raw.desktop_scan_interval_sec
+          : legacyPollSec ?? DEFAULT_CONFIG.desktop_scan_interval_sec;
+      if (hasLegacyPollKey) {
+        needsSave = true;
+      }
+
       const desktopWatch =
         typeof raw.desktop_watch_enabled === "boolean"
           ? raw.desktop_watch_enabled
@@ -145,21 +192,34 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
             ? raw.watch_desktop_apps
             : DEFAULT_CONFIG.watch_desktop_apps;
       const extIds = parseExtensionIdList(raw.allowed_extension_ids, raw.allowed_extension_id);
+      const rawEndpoint = typeof raw.embedding_endpoint === "string" ? raw.embedding_endpoint.trim() : "";
+      const validEndpoint = isLoopbackHttpUrl(rawEndpoint) ? rawEndpoint : DEFAULT_CONFIG.embedding_endpoint;
+
+      const cleanedRaw: Record<string, unknown> = { ...raw };
+      delete cleanedRaw.desktop_poll_interval_sec;
+
       merged = {
         ...DEFAULT_CONFIG,
-        ...raw,
+        ...(cleanedRaw as Partial<AppConfig>),
         watch_desktop_apps: desktopWatch,
         desktop_watch_enabled: desktopWatch,
+        desktop_scan_interval_sec: Math.max(15, Math.min(86400, Math.floor(scanIntervalSec))),
         desktop_paths: {
           ...DEFAULT_CONFIG.desktop_paths,
           ...(raw.desktop_paths && typeof raw.desktop_paths === "object" ? raw.desktop_paths : {}),
         },
         notes_watch_dirs: sanitizeStringArray(raw.notes_watch_dirs),
         backup_destinations: sanitizeStringArray(raw.backup_destinations),
+        mirror_db_policy: normalizeMirrorDbPolicy(raw.mirror_db_policy),
+        mirror_prune_orphans: Boolean(raw.mirror_prune_orphans),
+        enable_asset_ocr: Boolean(raw.enable_asset_ocr),
+        semantic_search_enabled: Boolean(raw.semantic_search_enabled),
+        embedding_endpoint: validEndpoint,
+        embedding_model: typeof raw.embedding_model === "string" ? raw.embedding_model.trim() : "",
         allowed_extension_ids: extIds,
         allowed_extension_id: extIds.join(","),
       };
-      // Ensure new v3.0 defaults are applied cleanly when upgrading from older config.json
+      // Ensure new v3.x defaults are applied cleanly when upgrading from older config.json
       if (typeof raw.keep_original_images !== "boolean") {
         merged.keep_original_images = true;
         needsSave = true;
@@ -204,12 +264,24 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
 
 export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): void {
   const extIds = parseExtensionIdList(cfg.allowed_extension_ids, cfg.allowed_extension_id);
+  const rawObj: Record<string, unknown> = { ...cfg };
+  delete rawObj.desktop_poll_interval_sec;
+  const endpoint = isLoopbackHttpUrl(String(cfg.embedding_endpoint || ""))
+    ? String(cfg.embedding_endpoint).trim()
+    : DEFAULT_CONFIG.embedding_endpoint;
   const normalized: AppConfig = {
-    ...cfg,
+    ...(rawObj as unknown as AppConfig),
     allowed_extension_ids: extIds,
     allowed_extension_id: extIds.join(","),
     watch_desktop_apps: cfg.desktop_watch_enabled ?? cfg.watch_desktop_apps ?? true,
     desktop_watch_enabled: cfg.desktop_watch_enabled ?? cfg.watch_desktop_apps ?? true,
+    desktop_scan_interval_sec: Math.max(15, Math.min(86400, Math.floor(Number(cfg.desktop_scan_interval_sec) || 120))),
+    mirror_db_policy: normalizeMirrorDbPolicy(cfg.mirror_db_policy),
+    mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+    enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
+    semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
+    embedding_endpoint: endpoint,
+    embedding_model: typeof cfg.embedding_model === "string" ? cfg.embedding_model.trim() : "",
   };
   fs.writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, "utf8");
 }
@@ -221,5 +293,6 @@ export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): vo
 export function sanitizeConfigForBackup(cfg: Partial<AppConfig>): Record<string, unknown> {
   const clone: Record<string, unknown> = { ...cfg };
   delete clone.api_token;
+  delete clone.desktop_poll_interval_sec;
   return clone;
 }

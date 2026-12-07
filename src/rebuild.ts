@@ -655,6 +655,94 @@ export function rebuildDatabaseFromArchiveDir(
   }
 }
 
+function compareRebuildSnapshots(
+  liveStorage: ArchiveStorage,
+  rebuildSummary: RebuildResult,
+  liveSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>,
+  rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>,
+  checkedAt: string
+): RebuildVerifyResult {
+  const mismatches: string[] = [];
+  if (rebuildSummary.errors.length > 0) {
+    mismatches.push(...rebuildSummary.errors.map((e: string) => `解析錯誤: ${e}`));
+  }
+  if (liveSnap.active_conversations !== rebuiltSnap.active_conversations) {
+    mismatches.push(
+      `有效對話數不一致：live=${liveSnap.active_conversations}, rebuilt=${rebuiltSnap.active_conversations}`
+    );
+  }
+  if (liveSnap.deleted_conversations !== rebuiltSnap.deleted_conversations) {
+    mismatches.push(
+      `已軟刪除對話數不一致：live=${liveSnap.deleted_conversations}, rebuilt=${rebuiltSnap.deleted_conversations}`
+    );
+  }
+  if (liveSnap.active_messages !== rebuiltSnap.active_messages) {
+    mismatches.push(
+      `有效訊息數不一致：live=${liveSnap.active_messages}, rebuilt=${rebuiltSnap.active_messages}`
+    );
+  }
+  if (liveSnap.deleted_messages !== rebuiltSnap.deleted_messages) {
+    mismatches.push(
+      `已刪除訊息數不一致：live=${liveSnap.deleted_messages}, rebuilt=${rebuiltSnap.deleted_messages}`
+    );
+  }
+  if (liveSnap.total_events !== rebuiltSnap.total_events) {
+    mismatches.push(
+      `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
+    );
+  } else if (liveSnap.events_hash !== rebuiltSnap.events_hash) {
+    mismatches.push("事件日誌內容雜湊不一致");
+  }
+
+  for (const [key, liveHash] of Object.entries(liveSnap.conversation_hashes)) {
+    const rebuiltHash = rebuiltSnap.conversation_hashes[key];
+    if (!rebuiltHash) {
+      mismatches.push(`重建資料庫缺少對話：${key}`);
+    } else if (rebuiltHash !== liveHash) {
+      mismatches.push(`對話內容雜湊不一致：${key}`);
+    }
+  }
+  for (const key of Object.keys(rebuiltSnap.conversation_hashes)) {
+    if (!(key in liveSnap.conversation_hashes)) {
+      mismatches.push(`磁碟多出未索引對話：${key}`);
+    }
+  }
+
+  const result: RebuildVerifyResult = {
+    ok: mismatches.length === 0,
+    checked_at: checkedAt,
+    live: {
+      active_conversations: liveSnap.active_conversations,
+      deleted_conversations: liveSnap.deleted_conversations,
+      active_messages: liveSnap.active_messages,
+      deleted_messages: liveSnap.deleted_messages,
+      total_events: liveSnap.total_events,
+    },
+    rebuilt: {
+      active_conversations: rebuiltSnap.active_conversations,
+      deleted_conversations: rebuiltSnap.deleted_conversations,
+      active_messages: rebuiltSnap.active_messages,
+      deleted_messages: rebuiltSnap.deleted_messages,
+      total_events: rebuiltSnap.total_events,
+      from_raw_json: rebuildSummary.from_raw_json,
+      from_markdown_fallback: rebuildSummary.from_markdown_fallback,
+    },
+    mismatches,
+  };
+
+  liveStorage.recordMaintenanceRun({
+    task_type: "rebuild_verify",
+    status: result.ok ? "ok" : "error",
+    summary: result.ok
+      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件一致）`
+      : `重建驗證發現 ${mismatches.length} 項不一致`,
+    details: result,
+    ran_at: checkedAt,
+  });
+
+  return result;
+}
+
 /**
  * A1: Scheduled / on-demand verification that rebuilds AI_Archive/ into a temporary DB
  * and compares conversation counts, message counts, audit events, and per-conversation message hashes against live DB.
@@ -663,17 +751,12 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
   const checkedAt = utcNowIso();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-rebuild-verify-"));
   const tmpDbPath = path.join(tmpDir, "rebuilt.db");
-  const mismatches: string[] = [];
 
   try {
     const rebuildSummary = rebuildDatabaseFromArchiveDir(liveStorage.archive_dir, {
       targetDbPath: tmpDbPath,
       replaceExisting: true,
     });
-    if (rebuildSummary.errors.length > 0) {
-      mismatches.push(...rebuildSummary.errors.map((e) => `解析錯誤: ${e}`));
-    }
-
     const liveSnap = liveStorage.getRebuildComparisonSnapshot();
     const rebuiltStorage = new ArchiveStorage({
       archive_dir: liveStorage.archive_dir,
@@ -684,82 +767,7 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
 
     try {
       const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot();
-
-      if (liveSnap.active_conversations !== rebuiltSnap.active_conversations) {
-        mismatches.push(
-          `有效對話數不一致：live=${liveSnap.active_conversations}, rebuilt=${rebuiltSnap.active_conversations}`
-        );
-      }
-      if (liveSnap.deleted_conversations !== rebuiltSnap.deleted_conversations) {
-        mismatches.push(
-          `已軟刪除對話數不一致：live=${liveSnap.deleted_conversations}, rebuilt=${rebuiltSnap.deleted_conversations}`
-        );
-      }
-      if (liveSnap.active_messages !== rebuiltSnap.active_messages) {
-        mismatches.push(
-          `有效訊息數不一致：live=${liveSnap.active_messages}, rebuilt=${rebuiltSnap.active_messages}`
-        );
-      }
-      if (liveSnap.deleted_messages !== rebuiltSnap.deleted_messages) {
-        mismatches.push(
-          `已刪除訊息數不一致：live=${liveSnap.deleted_messages}, rebuilt=${rebuiltSnap.deleted_messages}`
-        );
-      }
-      if (liveSnap.total_events !== rebuiltSnap.total_events) {
-        mismatches.push(
-          `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
-        );
-      } else if (liveSnap.events_hash !== rebuiltSnap.events_hash) {
-        mismatches.push("事件日誌內容雜湊不一致");
-      }
-
-      for (const [key, liveHash] of Object.entries(liveSnap.conversation_hashes)) {
-        const rebuiltHash = rebuiltSnap.conversation_hashes[key];
-        if (!rebuiltHash) {
-          mismatches.push(`重建資料庫缺少對話：${key}`);
-        } else if (rebuiltHash !== liveHash) {
-          mismatches.push(`對話內容雜湊不一致：${key}`);
-        }
-      }
-      for (const key of Object.keys(rebuiltSnap.conversation_hashes)) {
-        if (!(key in liveSnap.conversation_hashes)) {
-          mismatches.push(`磁碟多出未索引對話：${key}`);
-        }
-      }
-
-      const result: RebuildVerifyResult = {
-        ok: mismatches.length === 0,
-        checked_at: checkedAt,
-        live: {
-          active_conversations: liveSnap.active_conversations,
-          deleted_conversations: liveSnap.deleted_conversations,
-          active_messages: liveSnap.active_messages,
-          deleted_messages: liveSnap.deleted_messages,
-          total_events: liveSnap.total_events,
-        },
-        rebuilt: {
-          active_conversations: rebuiltSnap.active_conversations,
-          deleted_conversations: rebuiltSnap.deleted_conversations,
-          active_messages: rebuiltSnap.active_messages,
-          deleted_messages: rebuiltSnap.deleted_messages,
-          total_events: rebuiltSnap.total_events,
-          from_raw_json: rebuildSummary.from_raw_json,
-          from_markdown_fallback: rebuildSummary.from_markdown_fallback,
-        },
-        mismatches,
-      };
-
-      liveStorage.recordMaintenanceRun({
-        task_type: "rebuild_verify",
-        status: result.ok ? "ok" : "error",
-        summary: result.ok
-          ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件一致）`
-          : `重建驗證發現 ${mismatches.length} 項不一致`,
-        details: result,
-        ran_at: checkedAt,
-      });
-
-      return result;
+      return compareRebuildSnapshots(liveStorage, rebuildSummary, liveSnap, rebuiltSnap, checkedAt);
     } finally {
       rebuiltStorage.close();
     }
@@ -771,3 +779,42 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
     }
   }
 }
+
+/**
+ * P1-2: Non-blocking worker_threads version of verifyArchiveRebuild so large archives
+ * do not freeze the main Express HTTP server during scheduled or manual verification.
+ */
+export async function verifyArchiveRebuildAsync(
+  liveStorage: ArchiveStorage
+): Promise<RebuildVerifyResult> {
+  const checkedAt = utcNowIso();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-rebuild-verify-"));
+  const tmpDbPath = path.join(tmpDir, "rebuilt.db");
+
+  try {
+    const { runWorkerTask } = await import("./workers/task_worker.ts");
+    const workerOut = await runWorkerTask<{
+      rebuildSummary: RebuildResult;
+      rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
+    }>({
+      task: "rebuild_to_temp",
+      archiveDir: liveStorage.archive_dir,
+      targetDbPath: tmpDbPath,
+    });
+    const liveSnap = liveStorage.getRebuildComparisonSnapshot();
+    return compareRebuildSnapshots(
+      liveStorage,
+      workerOut.rebuildSummary,
+      liveSnap,
+      workerOut.rebuiltSnap,
+      checkedAt
+    );
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+

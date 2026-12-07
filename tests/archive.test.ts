@@ -17,8 +17,15 @@ import {
   hashFileStream,
   runDirectoryMirrorBackup,
   verifyBackupReplica,
+  verifyEncryptedBackupDecrypt,
 } from "../src/backup.ts";
-import { createDefaultConfig, loadConfig, PROJECT_ROOT, saveConfig } from "../src/config.ts";
+import {
+  createDefaultConfig,
+  isLoopbackHttpUrl,
+  loadConfig,
+  PROJECT_ROOT,
+  saveConfig,
+} from "../src/config.ts";
 import {
   detectSensitivePatterns,
   redactPrivacyText,
@@ -26,15 +33,27 @@ import {
   sanitizeModelParams,
 } from "../src/detectors.ts";
 import {
+  cosineSimilarity,
+  hybridSearch,
+  reciprocalRankFusion,
+  reindexConversationEmbeddings,
+} from "../src/embeddings.ts";
+import {
   decodeYouTubeCommentText,
   htmlFragmentToMarkdown,
   importArchiveBytes,
   importArchiveFile,
   parseTakeoutTs,
 } from "../src/importers.ts";
-import { rebuildDatabaseFromArchiveDir, verifyArchiveRebuild } from "../src/rebuild.ts";
+import { extractAssetText, scanPendingAssetsForOcr } from "../src/ocr.ts";
+import {
+  rebuildDatabaseFromArchiveDir,
+  verifyArchiveRebuild,
+  verifyArchiveRebuildAsync,
+} from "../src/rebuild.ts";
 import { MaintenanceScheduler } from "../src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION, ensureFutureMeReadme } from "../src/schema_doc.ts";
+import { generateOfflineViewerHtml, writeOfflineViewer } from "../src/static_viewer.ts";
 import {
   ArchiveStorage,
   inferChannelType,
@@ -49,8 +68,11 @@ import {
   scanAntigravity,
   scanCursor,
   scanNotesDirectories,
+  scanNotesDirectoriesDetailed,
 } from "../src/watchers.ts";
+import { checkIntegrityAsync } from "../src/workers/task_worker.ts";
 import { sanitizeZipEntryName } from "../src/zip_stream.ts";
+import { handleMcpRequest } from "../scripts/mcp_server.ts";
 
 const require = createRequire(import.meta.url);
 const registry = require("../chrome_extension/adapters/registry.js");
@@ -1819,11 +1841,11 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
 
-    // B1: README_FOR_FUTURE_ME.md exists & schema_version = 3 in SQLite, Markdown, raw.json
+    // B1: README_FOR_FUTURE_ME.md exists & schema_version matches ARCHIVE_SCHEMA_VERSION in SQLite, Markdown, raw.json
     const readmePath = ensureFutureMeReadme(archiveDir);
     assert.equal(fs.existsSync(readmePath), true);
     const readmeText = fs.readFileSync(readmePath, "utf8");
-    assert.ok(readmeText.includes("schema_version") && readmeText.includes("`3`"));
+    assert.ok(readmeText.includes("schema_version") && readmeText.includes(`\`${ARCHIVE_SCHEMA_VERSION}\``));
     assert.ok(readmeText.includes("SQLite 3"));
 
     const pngBuf = await sharp({
@@ -4470,6 +4492,739 @@ describe("Desktop Watchers (Antigravity transcript.jsonl & Cursor cursorDiskKV)"
     s2.close();
   });
 });
+
+describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offline Viewer, OCR, MCP & Embeddings", () => {
+  it("P0-1 & P0-2: migrates legacy desktop_poll_interval_sec, enforces loopback embedding URLs, and keeps start_background.vbs logging to logs/daemon.log", () => {
+    const tmp = makeTempDir("ai-archive-v31-cfg-");
+    const cfgPath = path.join(tmp, "config.json");
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        desktop_poll_interval_sec: 300,
+        desktop_scan_interval_sec: 120,
+        embedding_endpoint: "https://evil.example.com/v1/embeddings",
+      }),
+      "utf8"
+    );
+
+    const cfg = loadConfig(cfgPath);
+    assert.equal(cfg.desktop_scan_interval_sec, 120);
+    assert.equal(cfg.mirror_db_policy, "weekly");
+    assert.equal(cfg.mirror_prune_orphans, false);
+    assert.equal(isLoopbackHttpUrl(cfg.embedding_endpoint), true);
+    assert.equal(isLoopbackHttpUrl("http://127.0.0.1:11434/api/embeddings"), true);
+    assert.equal(isLoopbackHttpUrl("http://localhost:8080/v1/embeddings"), true);
+    assert.equal(isLoopbackHttpUrl("http://[::1]:11434/api/embeddings"), true);
+    assert.equal(isLoopbackHttpUrl("http://169.254.169.254/latest/meta-data"), false);
+    assert.equal(isLoopbackHttpUrl("https://api.openai.com/v1/embeddings"), false);
+
+    saveConfig(cfg, cfgPath);
+    const savedRaw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as Record<string, unknown>;
+    assert.equal("desktop_poll_interval_sec" in savedRaw, false);
+
+    const vbs = fs.readFileSync(path.join(PROJECT_ROOT, "start_background.vbs"), "utf8");
+    assert.ok(vbs.includes('"logs"') && vbs.includes('"daemon.log"'));
+  });
+
+  it("P0-3: imports Kimi JSON and exposes external IDs for incremental sidebar batch backup", async () => {
+    const dir = makeTempDir("ai-archive-v31-kimi-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    const kimiPayload = {
+      items: [
+        {
+          id: "kimi-conv-101",
+          name: "Kimi 長文本測試",
+          created_at: "2026-06-01T08:00:00Z",
+          messages: [
+            { id: "km1", role: "user", content: "幫我整理這份研究筆記", created_at: "2026-06-01T08:00:00Z" },
+            { id: "km2", role: "assistant", content: "以下是重點整理與摘要。", created_at: "2026-06-01T08:00:05Z" },
+          ],
+        },
+      ],
+    };
+
+    const res = await importArchiveBytes(
+      storage,
+      "kimi_export.json",
+      Buffer.from(JSON.stringify(kimiPayload), "utf8"),
+      "kimi",
+      "work"
+    );
+    assert.equal(res.created, 1);
+    const ids = storage.listExternalIds("kimi", "work");
+    assert.deepEqual(ids, ["kimi-conv-101"]);
+
+    const list = storage.listConversations({ platform: "kimi" });
+    assert.equal(list.total, 1);
+    const detail = storage.getConversation(list.items[0].id)!;
+    assert.equal(detail.messages.length, 2);
+    assert.equal(detail.messages[1].content_md, "以下是重點整理與摘要。");
+    storage.close();
+  });
+
+  it("P0-4: splits Meta IG/FB/Messenger cleanly, preserves files/reactions/calls with merge_preserve, and parses non-DM Meta activity", async () => {
+    const dir = makeTempDir("ai-archive-v31-meta-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    const zip = new AdmZip();
+    const igMsgJson = {
+      participants: [{ name: "Alice" }, { name: "Bob" }],
+      title: "Bob",
+      thread_path: "inbox/bob_12345",
+      messages: [
+        {
+          sender_name: "Alice",
+          timestamp_ms: 1740000000000,
+          content: "Hey Bob!",
+          reactions: [{ reaction: "❤", actor: "Bob" }],
+          files: [{ uri: "your_instagram_activity/messages/inbox/bob_12345/files/spec.pdf" }],
+        },
+        {
+          sender_name: "Bob",
+          timestamp_ms: 1740000060000,
+          call_duration: 185,
+          content: "Bob started a video chat",
+        },
+      ],
+    };
+    const msgDmJson = {
+      participants: [{ name: "Alice" }, { name: "Charlie" }],
+      title: "Charlie",
+      thread_path: "inbox/charlie_999",
+      messages: [
+        {
+          sender_name: "Charlie",
+          timestamp_ms: 1740000100000,
+          content: "Messenger message here",
+        },
+      ],
+    };
+    const fbCommentsJson = {
+      comments_v2: [
+        {
+          timestamp: 1740000200,
+          title: "Alice commented on a post",
+          data: [{ comment: { comment: "Great photo!", author: "Alice" } }],
+        },
+      ],
+    };
+
+    zip.addFile(
+      "your_instagram_activity/messages/inbox/bob_12345/message_1.json",
+      Buffer.from(JSON.stringify(igMsgJson), "utf8")
+    );
+    zip.addFile(
+      "your_instagram_activity/messages/inbox/bob_12345/files/spec.pdf",
+      Buffer.from("%PDF-1.4 fake pdf", "utf8")
+    );
+    zip.addFile(
+      "your_facebook_activity/messages/inbox/charlie_999/message_1.json",
+      Buffer.from(JSON.stringify(msgDmJson), "utf8")
+    );
+    zip.addFile(
+      "your_facebook_activity/comments_and_reactions/comments.json",
+      Buffer.from(JSON.stringify(fbCommentsJson), "utf8")
+    );
+
+    const imp = await importArchiveBytes(storage, "meta_export.zip", zip.toBuffer(), "auto", "default", "Alice");
+    assert.ok(imp.created >= 3);
+
+    const igList = storage.listConversations({ platform: "instagram" });
+    const msgList = storage.listConversations({ platform: "messenger" });
+    const fbList = storage.listConversations({ platform: "facebook" });
+    assert.equal(igList.total, 1);
+    assert.equal(msgList.total, 1);
+    assert.equal(fbList.total, 1);
+
+    const igDetail = storage.getConversation(igList.items[0].id)!;
+    assert.equal(igDetail.messages.length, 2);
+    assert.equal(igDetail.messages[0].role, "user");
+    assert.ok(igDetail.messages[0].content_md.includes("❤"));
+    assert.ok((igDetail.messages[0].attachments || []).length >= 1);
+    assert.ok(igDetail.messages[1].content_md.includes("通話") || igDetail.messages[1].content_md.includes("185") || igDetail.messages[1].content_md.includes("3"));
+
+    // Second partial import with a newer message must preserve earlier messages (merge_preserve)
+    const igPart2 = {
+      participants: [{ name: "Alice" }, { name: "Bob" }],
+      title: "Bob",
+      thread_path: "inbox/bob_12345",
+      messages: [
+        { sender_name: "Bob", timestamp_ms: 1740000300000, content: "Follow-up message!" },
+      ],
+    };
+    const zip2 = new AdmZip();
+    zip2.addFile(
+      "your_instagram_activity/messages/inbox/bob_12345/message_2.json",
+      Buffer.from(JSON.stringify(igPart2), "utf8")
+    );
+    await importArchiveBytes(storage, "meta_part2.zip", zip2.toBuffer(), "auto", "default", "Alice");
+    const igMerged = storage.getConversation(igList.items[0].id)!;
+    assert.equal(igMerged.messages.length, 3);
+    assert.equal(igMerged.deleted_messages.length, 0);
+    storage.close();
+  });
+
+  it("P0-5: merges Discord official package with DiscordChatExporter cleanly without deleting other participants", async () => {
+    const dir = makeTempDir("ai-archive-v31-discord-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    // 1) Import full DiscordChatExporter JSON first (both Alice & Bob)
+    const exporterJson = {
+      channel: { id: "987654321", name: "general", category: "DevServer" },
+      guild: { id: "111", name: "DevServer" },
+      messages: [
+        {
+          id: "dmsg-2",
+          timestamp: "2026-04-01T10:05:00Z",
+          author: { name: "Bob", nickname: "Bob" },
+          content: "Bob's reply in general",
+        },
+        {
+          id: "dmsg-1",
+          timestamp: "2026-04-01T10:00:00Z",
+          author: { name: "Alice", nickname: "Alice" },
+          content: "Alice's opening question",
+        },
+      ],
+    };
+    const r1 = await importArchiveBytes(
+      storage,
+      "discord_exporter.json",
+      Buffer.from(JSON.stringify(exporterJson), "utf8"),
+      "discord",
+      "default",
+      "Alice"
+    );
+    assert.equal(r1.created, 1);
+
+    // Verify ascending sort order
+    const dList = storage.listConversations({ platform: "discord" });
+    const d1 = storage.getConversation(dList.items[0].id)!;
+    assert.equal(d1.messages[0].content_md, "Alice's opening question");
+    assert.equal(d1.messages[1].content_md, "Bob's reply in general");
+
+    // 2) Import Official Discord Package (contains ONLY Alice's own messages + a new Alice msg)
+    const offZip = new AdmZip();
+    offZip.addFile(
+      "messages/c987654321/channel.json",
+      Buffer.from(JSON.stringify({ id: "987654321", name: "general", type: 0 }), "utf8")
+    );
+    offZip.addFile(
+      "messages/c987654321/messages.json",
+      Buffer.from(
+        JSON.stringify([
+          { ID: "dmsg-1", Timestamp: "2026-04-01 10:00:00", Contents: "Alice's opening question", Attachments: "" },
+          { ID: "dmsg-3", Timestamp: "2026-04-01 10:10:00", Contents: "Alice's later follow-up", Attachments: "" },
+        ]),
+        "utf8"
+      )
+    );
+    await importArchiveBytes(storage, "discord_official.zip", offZip.toBuffer(), "discord", "default", "Alice");
+
+    const dMerged = storage.getConversation(dList.items[0].id)!;
+    assert.equal(dMerged.messages.length, 3, "Bob's message from Exporter MUST be preserved when Official package imports");
+    assert.equal(dMerged.deleted_messages.length, 0);
+    assert.ok(dMerged.messages.some((m) => m.content_md.includes("Bob's reply")));
+    assert.ok(dMerged.messages.some((m) => m.content_md.includes("Alice's later follow-up")));
+    storage.close();
+  });
+
+  it("P0-6: LINE append_window merges rolling exports, supports manual merge, and protects people.is_self from redaction & reclassifies self", async () => {
+    const dir = makeTempDir("ai-archive-v31-line-");
+    const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });
+
+    const lineTxt1 = [
+      "[LINE] 與王小明的聊天記錄",
+      "2026/05/01(五)",
+      "09:00\t我的名字\t早安！",
+      "09:05\t王小明\t早安，今天開會嗎？",
+      "09:10\t王小明\t☎ 通話時間 05:23",
+    ].join("\n");
+    const imp1 = await importArchiveBytes(
+      storage,
+      "[LINE] 與王小明的聊天記錄.txt",
+      Buffer.from(lineTxt1, "utf8"),
+      "line",
+      "default"
+    );
+    assert.equal(imp1.created, 1);
+
+    // Second rolling export only contains newer date window -> MUST append without deleting May 1
+    const lineTxt2 = [
+      "[LINE] 與王小明的聊天記錄",
+      "2026/05/03(日)",
+      "14:00\t王小明\t明天見！",
+    ].join("\n");
+    await importArchiveBytes(
+      storage,
+      "[LINE] 與王小明的聊天記錄.txt",
+      Buffer.from(lineTxt2, "utf8"),
+      "line",
+      "default"
+    );
+    const lineList = storage.listConversations({ platform: "line" });
+    assert.equal(lineList.total, 1);
+    const convA = storage.getConversation(lineList.items[0].id)!;
+    assert.equal(convA.messages.length, 4);
+    assert.equal(convA.deleted_messages.length, 0);
+
+    // Mark "我的名字" as is_self = true in people directory, and "王小明" as third-party
+    const selfPerson = storage.createPerson({
+      display_name: "我的名字",
+      relation: "本人",
+      aliases: [{ platform: "line", name: "我的名字" }],
+      is_self: true,
+    });
+    assert.equal(selfPerson.is_self, true);
+    storage.createPerson({
+      display_name: "王小明",
+      relation: "同事",
+      aliases: [{ platform: "line", name: "王小明" }],
+      is_self: false,
+    });
+
+    // Reclassify self messages across archive
+    const reclass = storage.reclassifySelfSpeaker({
+      platform: "line",
+      speaker_names: ["我的名字"],
+      is_self: true,
+    });
+    assert.ok(reclass.updated_messages >= 1);
+    const afterReclass = storage.getConversation(convA.id)!;
+    assert.equal(afterReclass.messages[0].role, "user");
+
+    // Privacy redaction MUST NOT redact is_self person's name, while redacting third-party 王小明
+    const people = storage.listPeople().filter((p) => !p.is_self);
+    const redacted = redactPrivacyText("我的名字跟王小明說 hello@example.com @alice_dev", {
+      thirdPartyNames: people.flatMap((p) => [p.display_name, ...p.aliases.map((a) => a.name)]),
+    });
+    assert.ok(redacted.includes("我的名字"), "Self name must not be redacted");
+    assert.ok(!redacted.includes("王小明"), "Third-party name must be redacted");
+    assert.ok(redacted.includes("[PERSON_1]"));
+    assert.ok(redacted.includes("[EMAIL]"));
+    assert.ok(redacted.includes("[ACCOUNT]"));
+
+    // Manual conversation merge (e.g. friend changed display name -> second LINE file)
+    const convBRes = await storage.upsertConversation({
+      platform: "line",
+      external_id: "line_renamed_friend",
+      title: "[LINE] 與小明(新名稱)的聊天記錄",
+      source_type: "import",
+      messages: [
+        { role: "other", author_name: "小明(新名稱)", content: "我換暱稱了", created_at: "2026-05-04T02:00:00Z" },
+      ],
+    });
+    const mergeRes = storage.mergeConversations(convBRes.conversation_id!, convA.id);
+    assert.equal(mergeRes.target_id, convA.id);
+    assert.equal(mergeRes.source_id, convBRes.conversation_id!);
+    assert.equal(storage.getConversation(convA.id)!.messages.length, 5);
+    assert.equal(storage.getConversation(convBRes.conversation_id!)!.is_deleted, true);
+
+    storage.close();
+  });
+
+  it("P1-1..P1-4: Schema v4 indexed timeline, worker rebuild/integrity, notes stampCache, and mirror DB policy + orphan archive", async () => {
+    const rootDir = makeTempDir("ai-archive-v31-p1-");
+    const archiveDir = path.join(rootDir, "archive");
+    const notesDir = path.join(rootDir, "notes");
+    const mirrorDir = path.join(rootDir, "mirror");
+    fs.mkdirSync(notesDir, { recursive: true });
+    fs.mkdirSync(mirrorDir, { recursive: true });
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+    assert.equal(storage.getStats().schema_version, 4);
+
+    // Seed conversations across channels & dates
+    await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "p1-ai-1",
+      title: "AI Chat",
+      source_type: "web",
+      messages: [
+        { role: "user", content: "Taipei May 10 question", created_at: "2026-05-10T01:00:00Z" },
+      ],
+    });
+    await storage.upsertConversation({
+      platform: "line",
+      external_id: "p1-chat-1",
+      title: "LINE Chat",
+      source_type: "import",
+      messages: [
+        { role: "other", content: "Taipei May 11 chat", created_at: "2026-05-11T02:00:00Z" },
+      ],
+    });
+
+    // Channel filter & indexed timeline pagination
+    assert.equal(storage.listConversations({ channel_type: "ai" }).total, 1);
+    assert.equal(storage.listConversations({ channel_type: "social" }).total, 1);
+    const daysPage1 = storage.listTimelineDays({ limit: 1, offset: 0 });
+    assert.equal(daysPage1.length, 1);
+    assert.equal(storage.countTimelineDays(), 2);
+
+    // P1-3: Notes stampCache skips unchanged files
+    const noteFile = path.join(notesDir, "journal.md");
+    fs.writeFileSync(noteFile, "# Day 1\nHello personal notes.", "utf8");
+    const cache = new Map<string, string>();
+    const scan1 = await scanNotesDirectoriesDetailed(storage, [notesDir], cache);
+    assert.equal(scan1.created, 1);
+    const scan2 = await scanNotesDirectoriesDetailed(storage, [notesDir], cache);
+    assert.equal(scan2.created, 0);
+    assert.equal(scan2.updated, 0);
+    assert.equal(scan2.unchanged, 1);
+
+    // P1-2: Worker-thread integrity check & rebuild verification
+    const intRes = await checkIntegrityAsync(storage);
+    assert.equal(intRes.ok, true);
+    const rebRes = await verifyArchiveRebuildAsync(storage);
+    assert.equal(rebRes.ok, true);
+    assert.equal(rebRes.live_conversations, rebRes.rebuilt_conversations);
+
+    // P1-4: Mirror backup DB policy ("skip" vs "always") + orphan archive (never hard-delete)
+    const orphanRel = "stale_orphan_file.txt";
+    fs.writeFileSync(path.join(mirrorDir, orphanRel), "old orphan content", "utf8");
+
+    const mSkip = await runDirectoryMirrorBackup(storage, mirrorDir, {
+      mirrorDbPolicy: "skip",
+      mirrorPruneOrphans: true,
+    });
+    assert.equal(mSkip.ok, true);
+    assert.equal(mSkip.db_snapshot_skipped, true);
+    assert.equal(mSkip.archived_orphans, 1);
+    assert.equal(fs.existsSync(path.join(mirrorDir, orphanRel)), false);
+    const archivedRoot = path.join(mirrorDir, "_archived_removed");
+    assert.equal(fs.existsSync(archivedRoot), true);
+    const dateSubdirs = fs.readdirSync(archivedRoot);
+    assert.ok(dateSubdirs.length >= 1);
+    assert.equal(
+      fs.readFileSync(path.join(archivedRoot, dateSubdirs[0], orphanRel), "utf8"),
+      "old orphan content"
+    );
+
+    const mAlways = await runDirectoryMirrorBackup(storage, mirrorDir, {
+      mirrorDbPolicy: "always",
+      mirrorPruneOrphans: false,
+    });
+    assert.equal(mAlways.ok, true);
+    assert.equal(mAlways.db_snapshot_skipped, false);
+    assert.equal(fs.existsSync(path.join(mirrorDir, "archive.db")), true);
+
+    storage.close();
+  });
+
+  it("P3-1..P3-6: Offline Viewer, OCR extraction, MCP server, Local Embeddings/Hybrid Search, Calendar .ics, Decrypt Drill & Analytics APIs", async () => {
+    const rootDir = makeTempDir("ai-archive-v31-p3-");
+    const archiveDir = path.join(rootDir, "archive");
+    const mirrorDir = path.join(rootDir, "mirror");
+    fs.mkdirSync(mirrorDir, { recursive: true });
+
+    const cfg = createDefaultConfig();
+    cfg.archive_dir = archiveDir;
+    cfg.desktop_watch_enabled = false;
+    cfg.backup_destinations = [mirrorDir];
+    const cfgPath = path.join(rootDir, "config.json");
+    saveConfig(cfg, cfgPath);
+
+    const storage = new ArchiveStorage({ archive_dir: archiveDir, save_raw_json: true });
+
+    // Seed normal + sensitive + similar conversations + text attachment for OCR
+    const txtAsset = await storage.storeAssetBytes(
+      Buffer.from("Quarterly architecture memo: QuantumBananaIndex42", "utf8"),
+      "text/plain",
+      "memo.txt",
+      "memo"
+    );
+    assert.ok(txtAsset);
+
+    const cNormal = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "p3-normal-1",
+      title: "Architecture Design Review",
+      source_type: "web",
+      messages: [
+        {
+          role: "user",
+          content: "Please review our SQLite archival architecture.",
+          created_at: "2026-07-01T02:00:00Z",
+          attachments: [
+            {
+              sha256: txtAsset!.sha256,
+              relpath: txtAsset!.relpath,
+              mime: "text/plain",
+              filename: "memo.txt",
+            },
+          ],
+        },
+        {
+          role: "assistant",
+          content: "SQLite WAL + FTS5 + raw.json dual-track is rock solid.",
+          created_at: "2026-07-01T02:01:00Z",
+        },
+      ],
+    });
+    const cSimilar = await storage.upsertConversation({
+      platform: "claude",
+      external_id: "p3-similar-1",
+      title: "Architecture Design Review",
+      source_type: "web",
+      messages: [
+        {
+          role: "user",
+          content: "Please review our SQLite archival architecture.",
+          created_at: "2026-07-01T02:05:00Z",
+        },
+      ],
+    });
+    const cSecret = await storage.upsertConversation({
+      platform: "chatgpt",
+      external_id: "p3-secret-1",
+      title: "Production Key Incident",
+      source_type: "web",
+      messages: [
+        {
+          role: "user",
+          content: "Leaked token sk-proj-9999999999abcdefghijklmnopQRSTUV in logs",
+          created_at: "2026-07-02T03:00:00Z",
+        },
+      ],
+    });
+
+    // P3-2: Local OCR / document text extraction indexes attachment into FTS5
+    const directExtract = await extractAssetText(
+      path.join(archiveDir, txtAsset!.relpath),
+      "text/plain",
+      { enableImageOcr: false }
+    );
+    assert.equal(directExtract.status, "done");
+    assert.ok(directExtract.text.includes("QuantumBananaIndex42"));
+
+    const ocrScan = await scanPendingAssetsForOcr(storage, { enableImageOcr: false, limit: 20 });
+    assert.equal(ocrScan.extracted, 1);
+    const ocrSearch = storage.listConversations({ query: "QuantumBananaIndex42" });
+    assert.equal(ocrSearch.total, 1);
+    assert.equal(ocrSearch.items[0].id, cNormal.conversation_id!);
+
+    // P3-1: Offline Viewer HTML (zero external http(s) script/link CDN tags, safe script-close escaping)
+    const viewerRes = writeOfflineViewer(storage);
+    assert.equal(fs.existsSync(viewerRes.path), true);
+    const viewerHtml = fs.readFileSync(viewerRes.path, "utf8");
+    assert.equal(/<(?:script|link)\b[^>]+https?:\/\//i.test(viewerHtml), false, "offline_viewer.html must have zero external CDN scripts/links");
+    assert.ok(viewerHtml.includes("Architecture Design Review"));
+    assert.ok(viewerRes.entries_count >= 3);
+
+    // P3-3: Read-only MCP Server JSON-RPC handler (default exclude_sensitive: true)
+    const initResp = handleMcpRequest(storage, { jsonrpc: "2.0", id: 1, method: "initialize" })!;
+    assert.ok((initResp.result as { protocolVersion: string }).protocolVersion);
+    const toolsResp = handleMcpRequest(storage, { jsonrpc: "2.0", id: 2, method: "tools/list" })!;
+    assert.equal((toolsResp.result as { tools: unknown[] }).tools.length, 4);
+
+    // Search for secret token with default exclude_sensitive -> MUST NOT return cSecret!
+    const secretMcp = handleMcpRequest(storage, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "archive_search", arguments: { query: "Leaked" } },
+    })!;
+    const secretMcpData = JSON.parse(
+      (secretMcp.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { hits: Array<{ conversation_id: number }> };
+    assert.equal(secretMcpData.hits.some((x) => x.conversation_id === cSecret.conversation_id!), false);
+
+    // Direct get_conversation on sensitive chat with default exclude_sensitive -> blocked
+    const secretGet = handleMcpRequest(storage, {
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: { name: "archive_get_conversation", arguments: { id: cSecret.conversation_id! } },
+    })!;
+    assert.equal((secretGet.result as { isError?: boolean }).isError, true);
+
+    // Normal search & timeline via MCP -> succeeds
+    const okMcp = handleMcpRequest(storage, {
+      jsonrpc: "2.0",
+      id: 5,
+      method: "tools/call",
+      params: { name: "archive_search", arguments: { query: "SQLite" } },
+    })!;
+    const okMcpData = JSON.parse(
+      (okMcp.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { hits: Array<{ conversation_id: number }> };
+    assert.ok(okMcpData.hits.some((x) => x.conversation_id === cNormal.conversation_id!));
+
+    // P3-4: Embeddings math + RRF + loopback guard + FTS5 fallback
+    assert.ok(Math.abs(cosineSimilarity([1, 0], [1, 0]) - 1) < 1e-6);
+    assert.ok(Math.abs(cosineSimilarity([1, 0], [0, 1])) < 1e-6);
+    const rrf = reciprocalRankFusion([10, 20], [20, 30]);
+    assert.equal(rrf[0].id, 20);
+    const fallback = await hybridSearch(storage, "SQLite", {
+      enabled: false,
+      endpoint: "http://127.0.0.1:11434/api/embeddings",
+      model: "",
+    });
+    assert.equal(fallback.mode, "fts_only");
+    assert.ok(fallback.hits.length >= 1);
+
+    // Reject non-loopback endpoint during reindex
+    const badReindex = await reindexConversationEmbeddings(storage, {
+      enabled: true,
+      endpoint: "https://remote.example.com/embeddings",
+      model: "nomic-embed-text",
+    });
+    assert.equal(badReindex.ok, false);
+    assert.ok(badReindex.error && badReindex.error.includes("127.0.0.1"));
+
+    // P3-5: Google Calendar .ics import
+    const icsSample = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "X-WR-CALNAME:個人行程",
+      "BEGIN:VEVENT",
+      "UID:evt-001@example.com",
+      "DTSTART:20260715T020000Z",
+      "DTEND:20260715T030000Z",
+      "SUMMARY:專案里程碑檢討",
+      "LOCATION:台北辦公室",
+      "DESCRIPTION:確認終身封存系統 v3.1 釋出清單",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ].join("\r\n");
+    const icsImp = await importArchiveBytes(
+      storage,
+      "personal.ics",
+      Buffer.from(icsSample, "utf8"),
+      "auto",
+      "default"
+    );
+    assert.equal(icsImp.created, 1);
+    const calList = storage.listConversations({ platform: "calendar" });
+    assert.equal(calList.total, 1);
+    assert.ok(storage.getConversation(calList.items[0].id)!.messages[0].content_md.includes("專案里程碑檢討"));
+
+    // P3-6: Encrypted sensitive backup + Decrypt Drill (valid & wrong passphrase)
+    const pass = "SuperSecretDrillPass-2026!";
+    const encMirror = await runDirectoryMirrorBackup(storage, mirrorDir, {
+      encryptSensitive: true,
+      passphrase: pass,
+      mirrorDbPolicy: "skip",
+    });
+    assert.equal(encMirror.ok, true);
+    assert.equal(encMirror.encrypted_sensitive_count, 1);
+
+    const drillOk = await verifyEncryptedBackupDecrypt(mirrorDir, pass);
+    assert.equal(drillOk.ok, true);
+    assert.equal(drillOk.conversation_count, 1);
+    assert.ok(!JSON.stringify(drillOk).includes(pass), "Passphrase must never be echoed");
+
+    const drillBad = await verifyEncryptedBackupDecrypt(mirrorDir, "wrong-passphrase");
+    assert.equal(drillBad.ok, false);
+
+    // HTTP Server Integration Check for new v3.1 APIs
+    const watcherMgr = new DesktopWatcherManager(cfg, storage);
+    const app = createArchiveApp({
+      config: cfg,
+      storage,
+      watcherMgr,
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const server = await new Promise<ReturnType<typeof app.listen>>((resolve) => {
+      const s = app.listen(0, "127.0.0.1", () => resolve(s));
+    });
+    const { port } = server.address() as AddressInfo;
+    const base = `http://127.0.0.1:${port}`;
+    const authHeaders = {
+      "Content-Type": "application/json",
+      "X-Archive-Token": cfg.api_token,
+    };
+
+    try {
+      // 1) Duplicate detection + relate
+      const dupResp = await fetch(`${base}/api/maintenance/duplicates`, { headers: authHeaders });
+      assert.equal(dupResp.status, 200);
+      const dupJson = (await dupResp.json()) as { items: Array<{ a: { id: number }; b: { id: number } }> };
+      assert.ok(dupJson.items.length >= 1);
+
+      const relResp = await fetch(`${base}/api/conversations/${cNormal.conversation_id!}/relate`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ related_id: cSimilar.conversation_id! }),
+      });
+      assert.equal(relResp.status, 200);
+      assert.ok(
+        storage.getConversation(cNormal.conversation_id!)!.related_conversation_ids?.includes(
+          cSimilar.conversation_id!
+        )
+      );
+
+      // 2) Analytics endpoint
+      const anaResp = await fetch(`${base}/api/stats/analytics`, { headers: authHeaders });
+      assert.equal(anaResp.status, 200);
+      const anaJson = (await anaResp.json()) as {
+        daily_heatmap: unknown[];
+        by_platform: Array<{ conversations: number }>;
+        total_days_active: number;
+      };
+      const totalConvs = anaJson.by_platform.reduce((acc, p) => acc + p.conversations, 0);
+      assert.ok(totalConvs >= 4);
+      assert.ok(anaJson.daily_heatmap.length >= 1);
+      assert.ok(anaJson.total_days_active >= 1);
+
+      // 3) Settings rejects non-loopback embedding_endpoint with 400
+      const badEmbed = await fetch(`${base}/api/settings`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ embedding_endpoint: "https://external.example.org/embed" }),
+      });
+      assert.equal(badEmbed.status, 400);
+
+      // 4) Decrypt drill endpoint
+      const drillApi = await fetch(`${base}/api/backup/verify-decrypt`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ destination: mirrorDir, passphrase: pass }),
+      });
+      assert.equal(drillApi.status, 200);
+      const drillApiJson = (await drillApi.json()) as { ok: boolean; conversation_count: number };
+      assert.equal(drillApiJson.ok, true);
+      assert.equal(drillApiJson.conversation_count, 1);
+
+      // 5) Raw import reparse API (reparse the saved personal.ics from _imports_raw)
+      const rawImports = storage.listRawImports(20);
+      assert.ok(rawImports.length >= 1);
+      const reparseApi = await fetch(`${base}/api/imports/raw/${rawImports[0].id}/reparse`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      assert.equal(reparseApi.status, 200);
+      const reparseJson = (await reparseApi.json()) as { ok: boolean; raw_import_id: number };
+      assert.equal(reparseJson.ok, true);
+      assert.equal(reparseJson.raw_import_id, rawImports[0].id);
+
+      // 6) Offline viewer generation endpoint
+      const ovApi = await fetch(`${base}/api/backup/offline-viewer`, {
+        method: "POST",
+        headers: authHeaders,
+      });
+      assert.equal(ovApi.status, 200);
+      const ovJson = (await ovApi.json()) as { ok: boolean; entries_count: number };
+      assert.equal(ovJson.ok, true);
+      assert.ok(ovJson.entries_count >= 4);
+
+      // 7) Hybrid search API endpoint (falls back to FTS5 gracefully)
+      const searchApi = await fetch(`${base}/api/search?q=SQLite&semantic=1`, { headers: authHeaders });
+      assert.equal(searchApi.status, 200);
+      const searchJson = (await searchApi.json()) as { mode: string; hits: unknown[] };
+      assert.equal(searchJson.mode, "fts_only");
+      assert.ok(searchJson.hits.length >= 1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      storage.close();
+    }
+  });
+});
+
 
 
 

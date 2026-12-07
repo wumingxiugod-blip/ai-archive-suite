@@ -1,7 +1,7 @@
 import { runDirectoryMirrorBackup, verifyBackupReplica } from "./backup.ts";
 import type { DirectoryBackupResult, ReplicaVerifyResult } from "./backup.ts";
-import type { AppConfig } from "./config.ts";
-import { verifyArchiveRebuild } from "./rebuild.ts";
+import type { AppConfig, MirrorDbPolicy } from "./config.ts";
+import { verifyArchiveRebuild, verifyArchiveRebuildAsync } from "./rebuild.ts";
 import type { RebuildVerifyResult } from "./rebuild.ts";
 import { ArchiveStorage, utcNowIso } from "./storage.ts";
 import type { ExportReminderItem, MaintenanceRunRecord, PlatformHealthItem } from "./storage.ts";
@@ -28,6 +28,8 @@ export interface MaintenanceStatus {
   backup_interval_hours: number;
   verify_interval_days: number;
   backup_encrypt_sensitive: boolean;
+  mirror_db_policy: MirrorDbPolicy;
+  mirror_prune_orphans: boolean;
   latest_runs: Record<string, MaintenanceRunRecord>;
   recent_runs: MaintenanceRunRecord[];
   media_migration: MediaMigrationReminder;
@@ -75,6 +77,8 @@ export class MaintenanceScheduler {
         configPath: this.configPath,
         encryptSensitive: Boolean(encryptSensitive && passphrase),
         passphrase,
+        mirrorDbPolicy: cfg.mirror_db_policy || "weekly",
+        mirrorPruneOrphans: Boolean(cfg.mirror_prune_orphans),
       });
       results.push(res);
     }
@@ -134,6 +138,10 @@ export class MaintenanceScheduler {
 
   runRebuildVerification(): RebuildVerifyResult {
     return verifyArchiveRebuild(this.storage);
+  }
+
+  async runRebuildVerificationAsync(): Promise<RebuildVerifyResult> {
+    return verifyArchiveRebuildAsync(this.storage);
   }
 
   getMaintenanceStatus(nowMs: number = Date.now()): MaintenanceStatus {
@@ -275,6 +283,8 @@ export class MaintenanceScheduler {
       backup_interval_hours: cfg.backup_interval_hours || 24,
       verify_interval_days: cfg.verify_interval_days || 90,
       backup_encrypt_sensitive: Boolean(cfg.backup_encrypt_sensitive),
+      mirror_db_policy: cfg.mirror_db_policy || "weekly",
+      mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
       latest_runs: latestRuns,
       recent_runs: recentRuns,
       media_migration: mediaMigration,
@@ -307,11 +317,11 @@ export class MaintenanceScheduler {
         }
       }
 
-      // 3. Weekly DB rebuild verification into temp SQLite
+      // 3. Weekly DB rebuild verification into temp SQLite (non-blocking worker)
       const lastRebuildMs = parseTimestampMs(latest.rebuild_verify?.ran_at);
       const rebuildIntervalMs = 7 * 86400_000;
       if (lastRebuildMs === null || nowMs - lastRebuildMs >= rebuildIntervalMs) {
-        this.runRebuildVerification();
+        await this.runRebuildVerificationAsync();
       }
     } catch (err) {
       console.error("[AI Archive] 自動維護排程執行失敗：", err);

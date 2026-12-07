@@ -2289,6 +2289,13 @@ export async function importGoogleTakeoutZip(
       accountId: string,
       summary: TakeoutSummarySink
     ) => Promise<void>;
+    importCalendarIcs?: (
+      storage: ArchiveStorage,
+      icsText: string,
+      filename: string,
+      accountId: string,
+      summary: TakeoutSummarySink
+    ) => Promise<boolean>;
   }
 ): Promise<void> {
   const dirIndex = buildDirIndex(entries);
@@ -2351,6 +2358,22 @@ export async function importGoogleTakeoutZip(
   // 4) YouTube CSVs + Watch/Search HTML + 我的活動/YouTube (unified & deduplicated)
   const ytOk = await importYouTubeFromTakeout(storage, entries, accountId, summary);
   if (ytOk) detectedSet.add("youtube");
+
+  // 4b) Google Calendar (.ics)
+  if (handlers.importCalendarIcs) {
+    for (const e of entries) {
+      const low = e.entryName.toLowerCase();
+      const base = path.posix.basename(low);
+      if (base.startsWith(".") || !low.endsWith(".ics")) continue;
+      try {
+        const icsText = await e.readText();
+        const ok = await handlers.importCalendarIcs(storage, icsText, path.posix.basename(e.entryName), accountId, summary);
+        if (ok) detectedSet.add("calendar");
+      } catch {
+        // ignore invalid .ics
+      }
+    }
+  }
 
   // 5) My Activity HTML & whitelisted Activity/Gemini JSONs
   for (const e of entries) {

@@ -8,9 +8,11 @@ import type { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { sanitizeConfigForBackup } from "./config.ts";
+import type { MirrorDbPolicy } from "./config.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./schema_doc.ts";
 import { utcNowIso } from "./storage.ts";
 import type { ArchiveStorage, IntegrityCheckResult } from "./storage.ts";
+import { todayTaipei } from "./time.ts";
 
 export interface ManifestFileEntry {
   path: string;
@@ -46,10 +48,22 @@ export interface DirectoryBackupResult {
   files_count: number;
   copied_files: number;
   skipped_unchanged: number;
+  archived_orphans?: number;
+  mirror_db_policy?: MirrorDbPolicy;
+  db_snapshot_skipped?: boolean;
   total_bytes: number;
   integrity: IntegrityCheckResult;
   encrypted_sensitive_count: number;
   ran_at: string;
+  error?: string;
+}
+
+export interface DecryptDrillResult {
+  ok: boolean;
+  target_path: string;
+  conversation_count: number;
+  sample_titles: string[];
+  checked_at: string;
   error?: string;
 }
 
@@ -494,10 +508,14 @@ export async function runDirectoryMirrorBackup(
     configPath?: string;
     encryptSensitive?: boolean;
     passphrase?: string;
+    mirrorDbPolicy?: MirrorDbPolicy;
+    mirrorPruneOrphans?: boolean;
   }
 ): Promise<DirectoryBackupResult> {
   const ranAt = utcNowIso();
   const integrity = storage.checkIntegrity();
+  const dbPolicy: MirrorDbPolicy = options?.mirrorDbPolicy || "always";
+  const pruneOrphans = Boolean(options?.mirrorPruneOrphans);
   let resolvedDest: string;
   try {
     resolvedDest = validateBackupDestination(storage.archive_dir, destinationDir);
@@ -509,6 +527,9 @@ export async function runDirectoryMirrorBackup(
       files_count: 0,
       copied_files: 0,
       skipped_unchanged: 0,
+      archived_orphans: 0,
+      mirror_db_policy: dbPolicy,
+      db_snapshot_skipped: false,
       total_bytes: 0,
       integrity,
       encrypted_sensitive_count: 0,
@@ -522,12 +543,59 @@ export async function runDirectoryMirrorBackup(
 
   try {
     await fsp.mkdir(resolvedDest, { recursive: true });
-    storage.createVacuumSnapshot(snapshotPath);
 
-    const sources: SourceFileDescriptor[] = [
-      { relPath: "archive.db", absPath: snapshotPath, immutableHint: false },
-      ...(await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest])),
-    ];
+    const manifestPath = path.join(resolvedDest, "backup_manifest.json");
+    const prevManifestMap = new Map<string, ManifestFileEntry>();
+    try {
+      const prevRaw = await fsp.readFile(manifestPath, "utf8");
+      const prevParsed = JSON.parse(prevRaw) as Partial<BackupManifest>;
+      if (Array.isArray(prevParsed.files)) {
+        for (const f of prevParsed.files) {
+          if (f && typeof f.path === "string" && typeof f.sha256 === "string") {
+            prevManifestMap.set(f.path, f);
+          }
+        }
+      }
+    } catch {
+      // No existing manifest or unreadable; fall back to direct destination hashing / full copy
+    }
+
+    const sources: SourceFileDescriptor[] = [];
+    let dbSnapshotSkipped = false;
+    let preservedDbEntry: ManifestFileEntry | null = null;
+
+    if (dbPolicy === "skip") {
+      dbSnapshotSkipped = true;
+    } else if (dbPolicy === "weekly") {
+      const existingDestDb = path.join(resolvedDest, "archive.db");
+      let reusedWeekly = false;
+      try {
+        const st = await fsp.stat(existingDestDb);
+        const ageMs = Date.now() - st.mtimeMs;
+        if (st.isFile() && st.size > 0 && ageMs >= 0 && ageMs < 7 * 86400_000) {
+          const prevDb = prevManifestMap.get("archive.db");
+          if (prevDb && prevDb.size_bytes === st.size) {
+            preservedDbEntry = { path: "archive.db", size_bytes: st.size, sha256: prevDb.sha256 };
+          } else {
+            const hashed = await hashFileStream(existingDestDb);
+            preservedDbEntry = { path: "archive.db", size_bytes: hashed.size_bytes, sha256: hashed.sha256 };
+          }
+          reusedWeekly = true;
+          dbSnapshotSkipped = true;
+        }
+      } catch {
+        reusedWeekly = false;
+      }
+      if (!reusedWeekly) {
+        storage.createVacuumSnapshot(snapshotPath);
+        sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
+      }
+    } else {
+      storage.createVacuumSnapshot(snapshotPath);
+      sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
+    }
+
+    sources.push(...(await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest])));
 
     const sanitizedCfg = buildSanitizedConfigBuffer(options?.configPath);
     if (sanitizedCfg) {
@@ -544,22 +612,6 @@ export async function runDirectoryMirrorBackup(
       );
       sources.push({ relPath: "sensitive_encrypted.enc.json", buffer: encBuf, immutableHint: false });
       encryptedSensitiveCount = sensitivePayload.count;
-    }
-
-    const manifestPath = path.join(resolvedDest, "backup_manifest.json");
-    const prevManifestMap = new Map<string, ManifestFileEntry>();
-    try {
-      const prevRaw = await fsp.readFile(manifestPath, "utf8");
-      const prevParsed = JSON.parse(prevRaw) as Partial<BackupManifest>;
-      if (Array.isArray(prevParsed.files)) {
-        for (const f of prevParsed.files) {
-          if (f && typeof f.path === "string" && typeof f.sha256 === "string") {
-            prevManifestMap.set(f.path, f);
-          }
-        }
-      }
-    } catch {
-      // No existing manifest or unreadable; fall back to direct destination hashing / full copy
     }
 
     const manifestFiles: ManifestFileEntry[] = [];
@@ -681,6 +733,59 @@ export async function runDirectoryMirrorBackup(
       }
     }
 
+    if (preservedDbEntry) {
+      manifestFiles.unshift(preservedDbEntry);
+      skippedUnchanged += 1;
+      totalBytes += preservedDbEntry.size_bytes;
+    }
+
+    let archivedOrphans = 0;
+    if (pruneOrphans) {
+      const expectedPaths = new Set<string>([
+        ...manifestFiles.map((f) => f.path),
+        "backup_manifest.json",
+      ]);
+      const dateFolder = todayTaipei();
+      const archiveRemovedRoot = path.join(resolvedDest, "_archived_removed", dateFolder);
+
+      const walkDest = async (curDir: string) => {
+        let entries: fs.Dirent[];
+        try {
+          entries = await fsp.readdir(curDir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const entry of entries) {
+          const full = path.join(curDir, entry.name);
+          const rel = path.relative(resolvedDest, full).replace(/\\/g, "/");
+          if (rel === "_archived_removed" || rel.startsWith("_archived_removed/")) continue;
+          if (entry.isDirectory()) {
+            await walkDest(full);
+            continue;
+          }
+          if (!entry.isFile()) continue;
+          if (expectedPaths.has(rel)) continue;
+          // Safely relocate orphan file into _archived_removed/<YYYY-MM-DD>/ — never hard-delete
+          const target = path.join(archiveRemovedRoot, ...rel.split("/"));
+          await fsp.mkdir(path.dirname(target), { recursive: true });
+          try {
+            await fsp.chmod(full, 0o644);
+          } catch {
+            // ignore
+          }
+          try {
+            await fsp.rename(full, target);
+          } catch {
+            await fsp.copyFile(full, target);
+            await fsp.unlink(full);
+          }
+          archivedOrphans += 1;
+        }
+      };
+
+      await walkDest(resolvedDest);
+    }
+
     const stats = storage.getStats();
     const manifest: BackupManifest = {
       backup_format: "ai-archive-suite-backup-v3",
@@ -712,6 +817,9 @@ export async function runDirectoryMirrorBackup(
       files_count: manifestFiles.length,
       copied_files: copiedFiles,
       skipped_unchanged: skippedUnchanged,
+      archived_orphans: archivedOrphans,
+      mirror_db_policy: dbPolicy,
+      db_snapshot_skipped: dbSnapshotSkipped,
       total_bytes: totalBytes,
       integrity,
       encrypted_sensitive_count: encryptedSensitiveCount,
@@ -725,6 +833,9 @@ export async function runDirectoryMirrorBackup(
       files_count: 0,
       copied_files: 0,
       skipped_unchanged: 0,
+      archived_orphans: 0,
+      mirror_db_policy: dbPolicy,
+      db_snapshot_skipped: false,
       total_bytes: 0,
       integrity,
       encrypted_sensitive_count: 0,
@@ -817,6 +928,94 @@ export async function verifyBackupReplica(destinationDir: string): Promise<Repli
       corrupted_files: [],
       checked_at: checkedAt,
       error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * P3-6: Decrypt Drill for encrypted sensitive backup bundles.
+ * Never logs, persists, or echoes the passphrase.
+ */
+export async function verifyEncryptedBackupDecrypt(
+  targetPathOrDir: string,
+  passphrase: string
+): Promise<DecryptDrillResult> {
+  const checkedAt = utcNowIso();
+  const raw = String(targetPathOrDir || "").trim();
+  if (!raw || raw.includes("\0")) {
+    return {
+      ok: false,
+      target_path: "",
+      conversation_count: 0,
+      sample_titles: [],
+      checked_at: checkedAt,
+      error: "請提供有效的備份目錄或 sensitive_encrypted.enc.json 路徑。",
+    };
+  }
+  if (!passphrase) {
+    return {
+      ok: false,
+      target_path: path.resolve(raw),
+      conversation_count: 0,
+      sample_titles: [],
+      checked_at: checkedAt,
+      error: "請輸入解密密碼。",
+    };
+  }
+
+  let targetFile = path.resolve(raw);
+  try {
+    const st = await fsp.stat(targetFile);
+    if (st.isDirectory()) {
+      targetFile = path.join(targetFile, "sensitive_encrypted.enc.json");
+    }
+  } catch {
+    return {
+      ok: false,
+      target_path: targetFile,
+      conversation_count: 0,
+      sample_titles: [],
+      checked_at: checkedAt,
+      error: "找不到指定的備份路徑或加密檔案。",
+    };
+  }
+
+  if (!fs.existsSync(targetFile)) {
+    return {
+      ok: false,
+      target_path: targetFile,
+      conversation_count: 0,
+      sample_titles: [],
+      checked_at: checkedAt,
+      error: "此備份目錄中沒有 sensitive_encrypted.enc.json。",
+    };
+  }
+
+  try {
+    const buf = await fsp.readFile(targetFile);
+    const parsed = decryptSensitiveBundle<{
+      count?: number;
+      conversations?: Array<{ title?: string }>;
+    }>(buf, passphrase);
+    const convs = Array.isArray(parsed?.conversations) ? parsed.conversations : [];
+    const sampleTitles = convs
+      .slice(0, 5)
+      .map((c) => String(c?.title || "(無標題)"));
+    return {
+      ok: true,
+      target_path: targetFile,
+      conversation_count: typeof parsed?.count === "number" ? parsed.count : convs.length,
+      sample_titles: sampleTitles,
+      checked_at: checkedAt,
+    };
+  } catch {
+    return {
+      ok: false,
+      target_path: targetFile,
+      conversation_count: 0,
+      sample_titles: [],
+      checked_at: checkedAt,
+      error: "解密失敗：密碼不正確或加密檔案已損毀。",
     };
   }
 }

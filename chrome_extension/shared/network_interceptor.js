@@ -14,6 +14,9 @@
   const INTERESTING_URL_RE =
     /(\/backend-api\/conversation|\/chat_conversations|\/completion|\/api\/v0\/chat\/|\/api\/v1\/chats|\/rest\/app-chat\/|\/batchexecute|\/\$rpc\/|MakerSuiteService|\/api\/chat\/|\/c\/api\/conversations|\/conversations\/|\/messages)/i;
 
+  const ACCOUNT_URL_RE =
+    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v1\/auths\/?(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
+
   const SEND_URL_RE =
     /(\/backend-api\/conversation$|\/backend-api\/f\/conversation|\/completion$|\/api\/v0\/chat\/completion|\/api\/v1\/chats\/.*\/completions|\/rest\/app-chat\/conversations\/.*\/responses|\/api\/chat\/.*\/completion|GenerateContent|StreamGenerateContent)/i;
 
@@ -387,12 +390,59 @@
     }
   }
 
+  function sanitizeAccountId(raw) {
+    if (typeof raw !== "string") return "";
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed || trimmed.length > 120) return "";
+    // Reject anything that looks like a JWT/Bearer token or secret
+    if (/^(eyj|bearer\s|sk-|ghp_|aiza)/i.test(trimmed) || trimmed.split(".").length >= 3 && !trimmed.includes("@")) {
+      return "";
+    }
+    const clean = trimmed.replace(/[^a-z0-9._@-]/g, "_").replace(/^_+|_+$/g, "");
+    return clean ? clean.slice(0, 48) : "";
+  }
+
+  /**
+   * Read-only non-credential account identifier extraction from profile/session JSON responses.
+   * Explicitly ignores tokens, cookies, passwords, secrets, and auth headers.
+   */
+  function extractAccountIdFromJson(data) {
+    if (!data || typeof data !== "object") return "";
+    const candidates = [
+      data.email,
+      data.user && data.user.email,
+      data.account && data.account.email,
+      data.data && data.data.email,
+      data.data && data.data.biz_data && data.data.biz_data.email,
+      data.data && data.data.user && data.data.user.email,
+      data.username,
+      data.user && data.user.username,
+      data.handle,
+      data.screen_name,
+      data.user && data.user.handle,
+      data.data && data.data.username,
+      data.data && data.data.biz_data && data.data.biz_data.mobile_number_masked,
+      data.account_id,
+      data.user && data.user.id,
+      data.data && data.data.id,
+      data.id
+    ];
+    for (const raw of candidates) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      // Prefer email or short handle/id
+      const clean = sanitizeAccountId(raw);
+      if (clean && clean.length >= 2) return clean;
+    }
+    return "";
+  }
+
   function createEmptyMeta() {
     return {
       model_name: "",
       system_prompt: "",
       custom_instructions: "",
       project_name: "",
+      detected_account_id: "",
       model_params: {},
       message_models: {},
       message_citations: {}
@@ -406,6 +456,7 @@
       meta.system_prompt ||
       meta.custom_instructions ||
       meta.project_name ||
+      meta.detected_account_id ||
       (meta.model_params && Object.keys(meta.model_params).length > 0) ||
       (meta.message_models && Object.keys(meta.message_models).length > 0) ||
       (meta.message_citations && Object.keys(meta.message_citations).length > 0)
@@ -808,6 +859,19 @@
 
   function inspectResponseText(url, contentType, text) {
     if (!text) return;
+    if (ACCOUNT_URL_RE.test(url || "")) {
+      try {
+        const parsed = JSON.parse(text);
+        const acct = extractAccountIdFromJson(parsed);
+        if (acct) {
+          const acctMeta = createEmptyMeta();
+          acctMeta.detected_account_id = acct;
+          emitMetadata(acctMeta);
+        }
+      } catch (_) {}
+      if (!INTERESTING_URL_RE.test(url || "")) return;
+    }
+
     const ct = (contentType || "").toLowerCase();
     let entries = [];
     let meta = createEmptyMeta();
@@ -898,7 +962,7 @@
           }
 
           const promise = origFetch.apply(this, args);
-          if (url && INTERESTING_URL_RE.test(url)) {
+          if (url && (INTERESTING_URL_RE.test(url) || ACCOUNT_URL_RE.test(url))) {
             promise
               .then((resp) => {
                 if (!resp || !resp.ok) return;
@@ -957,7 +1021,7 @@
               emitMetadata(extractMetadataFromOutgoingRequest(url, body));
             }
           }
-          if (url && INTERESTING_URL_RE.test(url)) {
+          if (url && (INTERESTING_URL_RE.test(url) || ACCOUNT_URL_RE.test(url))) {
             this.addEventListener("load", function () {
               try {
                 if (this.status < 200 || this.status >= 300) return;
@@ -985,7 +1049,9 @@
     extractMetadataFromJson,
     extractMetadataFromSseText,
     extractMetadataFromBatchExecute,
-    extractMetadataFromOutgoingRequest
+    extractMetadataFromOutgoingRequest,
+    extractAccountIdFromJson,
+    sanitizeAccountId
   };
 
   if (typeof module !== "undefined" && module.exports) {

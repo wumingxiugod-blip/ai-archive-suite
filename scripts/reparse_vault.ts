@@ -1,0 +1,95 @@
+import fs from "node:fs";
+import path from "node:path";
+import { loadConfig } from "../src/config.ts";
+import { importArchiveFile } from "../src/importers.ts";
+import { ArchiveStorage } from "../src/storage.ts";
+
+function parseArgs(argv: string[]) {
+  let id: number | null = null;
+  let platform = "";
+  let all = false;
+  let archiveDir = "";
+  let selfNames = "";
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === "--all") all = true;
+    else if (a === "--id" && argv[i + 1]) {
+      id = Number(argv[++i]);
+    } else if (a === "--platform" && argv[i + 1]) {
+      platform = String(argv[++i]).trim().toLowerCase();
+    } else if (a === "--archive-dir" && argv[i + 1]) {
+      archiveDir = path.resolve(argv[++i]);
+    } else if (a === "--self-names" && argv[i + 1]) {
+      selfNames = String(argv[++i]);
+    }
+  }
+  return { id, platform, all, archiveDir, selfNames };
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (!args.all && args.id === null && !args.platform) {
+    console.log(
+      "Usage: npm run reparse-vault -- [--id <n> | --platform <name> | --all] [--self-names \"Name1,Name2\"]"
+    );
+    process.exit(1);
+  }
+
+  const cfg = loadConfig();
+  const archiveDir = args.archiveDir || path.resolve(cfg.archive_dir);
+  const storage = new ArchiveStorage(archiveDir, {
+    skip_readme_write: true,
+    skip_startup_integrity_check: true,
+  });
+
+  try {
+    const records =
+      args.id !== null
+        ? [storage.getRawImport(args.id)].filter((r): r is NonNullable<typeof r> => Boolean(r))
+        : storage.listRawImports(200).filter((r) => {
+            if (args.all) return true;
+            return r.platform.toLowerCase().includes(args.platform);
+          });
+
+    if (records.length === 0) {
+      console.log("找不到符合條件的原始匯入紀錄。");
+      return;
+    }
+
+    const vaultRoot = path.resolve(storage.imports_raw_dir);
+    for (const rec of records) {
+      const absPath = path.resolve(storage.archive_dir, rec.vault_relpath);
+      if (!absPath.startsWith(vaultRoot + path.sep) || !fs.existsSync(absPath)) {
+        console.warn(`[SKIP] #${rec.id} 檔案不存在或路徑無效：${rec.vault_relpath}`);
+        continue;
+      }
+      console.log(`[REPARSE] #${rec.id} ${rec.original_filename} (${rec.platform}, account=${rec.account_id})...`);
+      const summary = await importArchiveFile(
+        storage,
+        absPath,
+        rec.original_filename,
+        "auto",
+        rec.account_id,
+        args.selfNames,
+        { vaultRaw: false }
+      );
+      storage.updateRawImportReparsed(rec.id, {
+        platform: summary.platform,
+        created_count: summary.created,
+        updated_count: summary.updated,
+        unchanged_count: summary.unchanged,
+        skipped_count: summary.skipped,
+      });
+      console.log(
+        `  -> 完成：新增 ${summary.created}、更新 ${summary.updated}、未變動 ${summary.unchanged}、略過 ${summary.skipped}（偵測平台：${summary.platform}）`
+      );
+    }
+  } finally {
+    storage.close();
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

@@ -236,6 +236,48 @@ async function postJsonToDaemon(endpointPath, payload) {
   throw lastErr || createHttpError("Daemon unreachable", 0, false);
 }
 
+async function getJsonFromDaemon(endpointPath) {
+  const candidates = await getCandidateBases();
+  let lastErr = null;
+  for (const base of candidates) {
+    try {
+      let auth = await resolveApiTokenDetails(base, false);
+      if (!auth.token) {
+        if (auth.status > 0) {
+          const isAuth = auth.status === 401 || auth.status === 403;
+          throw createHttpError(auth.error || `HTTP ${auth.status}`, auth.status, isAuth);
+        }
+        throw createHttpError(auth.error || "Daemon unreachable", 0, false);
+      }
+
+      let res = await fetch(`${base}${endpointPath}`, {
+        method: "GET",
+        headers: { "X-Archive-Token": auth.token }
+      });
+
+      if (res.status === 401 && !auth.manual) {
+        auth = await resolveApiTokenDetails(base, true);
+        if (auth.token) {
+          res = await fetch(`${base}${endpointPath}`, {
+            method: "GET",
+            headers: { "X-Archive-Token": auth.token }
+          });
+        }
+      }
+
+      if (!res.ok) {
+        const isAuth = res.status === 401 || res.status === 403;
+        throw createHttpError(`HTTP ${res.status}`, res.status, isAuth);
+      }
+      await chrome.storage.local.set({ lastWorkingApiBase: base });
+      return await res.json();
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || createHttpError("Daemon unreachable", 0, false);
+}
+
 async function enqueueOffline(payload) {
   const data = await chrome.storage.local.get({
     [QUEUE_KEY]: [],
@@ -405,6 +447,16 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       flushOfflineQueue().then(sendResponse);
       return true;
     }
+
+    if (msg.type === "FETCH_ARCHIVED_EXTERNAL_IDS") {
+      const platform = encodeURIComponent(String(msg.platform || ""));
+      const accountId = encodeURIComponent(String(msg.account_id || ""));
+      const qs = accountId ? `?platform=${platform}&account_id=${accountId}` : `?platform=${platform}`;
+      getJsonFromDaemon(`/api/conversations/external-ids${qs}`)
+        .then((res) => sendResponse({ ok: true, external_ids: Array.isArray(res && res.external_ids) ? res.external_ids : [] }))
+        .catch((err) => sendResponse({ ok: false, external_ids: [], error: String(err) }));
+      return true;
+    }
   });
 }
 
@@ -415,6 +467,7 @@ if (typeof module !== "undefined" && module.exports) {
     resolveApiTokenDetails,
     resolveApiToken,
     postJsonToDaemon,
+    getJsonFromDaemon,
     flushOfflineQueue,
     MAX_QUEUE_ITEMS
   };

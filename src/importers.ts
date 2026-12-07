@@ -10,6 +10,7 @@ import {
   ArchiveStorage,
   guessMimeFromFilename,
   sanitizeAccountId,
+  shortHash,
   sniffMimeFromBytes,
   utcNowIso,
 } from "./storage.ts";
@@ -26,7 +27,9 @@ import {
   parseTakeoutTs,
   tryParseGeminiWorkspaceTxt,
 } from "./takeout.ts";
-import { todayTaipei, toTaipeiDate } from "./time.ts";
+import { parseTimestampMs, todayTaipei, toTaipeiDate } from "./time.ts";
+
+const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 export { decodeYouTubeCommentText, htmlFragmentToMarkdown, parseTakeoutTs };
 
@@ -74,6 +77,14 @@ function tsIso(val: unknown): string {
 
 export function fixMetaMojibake<T>(value: T): T {
   if (typeof value === "string") {
+    // Only decode strings whose characters are strictly in 0x00..0xFF and contain high bytes (>= 0x80)
+    let hasHighByte = false;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code > 0xff) return value;
+      if (code >= 0x80) hasHighByte = true;
+    }
+    if (!hasHighByte) return value;
     try {
       const bytes = Buffer.from(value, "latin1");
       const decoded = bytes.toString("utf8");
@@ -288,6 +299,22 @@ function detectAiFormat(data: unknown): string {
     ) {
       return "ai_archive";
     }
+    if (
+      Array.isArray(obj.messages) &&
+      ("chat_id" in obj || "kimi_id" in obj || String(obj.source || "").toLowerCase().includes("kimi"))
+    ) {
+      return "kimi";
+    }
+    if (
+      Array.isArray(obj.items) &&
+      obj.items.length > 0 &&
+      typeof obj.items[0] === "object" &&
+      obj.items[0] !== null &&
+      "messages" in (obj.items[0] as Record<string, unknown>) &&
+      ("name" in (obj.items[0] as Record<string, unknown>) || "id" in (obj.items[0] as Record<string, unknown>))
+    ) {
+      return "kimi";
+    }
     return "unknown";
   }
 
@@ -317,6 +344,17 @@ function detectAiFormat(data: unknown): string {
       typeof (first.chat as Record<string, unknown> | undefined)?.history === "object"
     ) {
       return "qwen";
+    }
+    if (
+      Array.isArray(first.messages) &&
+      ("name" in first || "title" in first) &&
+      ("id" in first || "chat_id" in first) &&
+      !("participants" in first)
+    ) {
+      const m0 = first.messages[0] as Record<string, unknown> | undefined;
+      if (!m0 || "role" in m0 || "content" in m0) {
+        return "kimi";
+      }
     }
   }
   return "unknown";
@@ -406,6 +444,285 @@ async function extractDeepSeekFragments(
   return { text: parts.join("\n\n").trim(), roleOverride, attachments };
 }
 
+function formatCallDurationZh(secondsRaw: unknown): string {
+  const sec = Number(secondsRaw || 0);
+  if (!Number.isFinite(sec) || sec <= 0) return "[通話]";
+  const mins = Math.floor(sec / 60);
+  const rem = Math.floor(sec % 60);
+  if (mins > 0 && rem > 0) return `[通話: ${mins} 分 ${rem} 秒]`;
+  if (mins > 0) return `[通話: ${mins} 分]`;
+  return `[通話: ${rem} 秒]`;
+}
+
+function detectMetaPlatform(sourcePath: string, platformOverride = "auto"): string {
+  if (["instagram", "facebook", "messenger"].includes(platformOverride)) {
+    return platformOverride;
+  }
+  const pathLower = sourcePath.toLowerCase().replace(/\\/g, "/");
+  if (
+    pathLower.includes("instagram") ||
+    pathLower.includes("your_instagram_activity") ||
+    pathLower.includes("/ig_")
+  ) {
+    return "instagram";
+  }
+  if (
+    pathLower.includes("messenger") ||
+    pathLower.includes("your_facebook_activity/messages") ||
+    pathLower.includes("/messages/inbox/") ||
+    pathLower.includes("/messages/archived_threads/") ||
+    pathLower.includes("/messages/e2ee_cutover/")
+  ) {
+    return "messenger";
+  }
+  if (pathLower.includes("facebook") || pathLower.includes("your_facebook_activity")) {
+    return "facebook";
+  }
+  return "messenger";
+}
+
+function isMetaActivityJson(data: unknown, sourcePath: string): boolean {
+  const low = sourcePath.toLowerCase().replace(/\\/g, "/");
+  const base = path.posix.basename(low);
+  if (
+    /^(?:your_posts|posts_\d+|reels|stories|comments|post_comments|your_comments).*\.json$/i.test(base)
+  ) {
+    return true;
+  }
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    const obj = data as Record<string, unknown>;
+    if (
+      Array.isArray(obj.comments_v2) ||
+      Array.isArray(obj.comments_media_comments) ||
+      Array.isArray(obj.ig_reels_media) ||
+      Array.isArray(obj.ig_stories) ||
+      Array.isArray(obj.ig_posts)
+    ) {
+      return true;
+    }
+  }
+  if (Array.isArray(data) && data.length > 0 && typeof data[0] === "object" && data[0] !== null) {
+    const first = data[0] as Record<string, unknown>;
+    if (
+      ("timestamp" in first && (Array.isArray(first.data) || Array.isArray(first.attachments))) ||
+      (Array.isArray(first.media) && "title" in first) ||
+      "string_map_data" in first ||
+      "string_list_data" in first
+    ) {
+      if (
+        low.includes("instagram") ||
+        low.includes("facebook") ||
+        low.includes("post") ||
+        low.includes("comment") ||
+        low.includes("reel") ||
+        low.includes("stor")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function importMetaActivityJson(
+  storage: ArchiveStorage,
+  rawData: unknown,
+  sourcePath: string,
+  accountId: string,
+  summary: ImportSummary,
+  entryMap?: Map<string, ZipStreamEntry>,
+  platformOverride = "auto"
+): Promise<string | null> {
+  const data = fixMetaMojibake(rawData);
+  const low = sourcePath.toLowerCase().replace(/\\/g, "/");
+  const base = path.posix.basename(low);
+  let platform = detectMetaPlatform(sourcePath, platformOverride);
+  if (platform === "messenger") {
+    // Non-DM posts/comments/reels/stories belong to Instagram or Facebook
+    const objKeys =
+      data && typeof data === "object" && !Array.isArray(data)
+        ? Object.keys(data as Record<string, unknown>).join(" ").toLowerCase()
+        : "";
+    platform =
+      low.includes("ig_") ||
+      low.includes("reel") ||
+      low.includes("stor") ||
+      objKeys.includes("ig_") ||
+      objKeys.includes("comments_media_comments")
+        ? "instagram"
+        : "facebook";
+  }
+
+  let kindLabel = "貼文與活動";
+  let kindKey = "posts";
+  if (low.includes("comment") || (data && typeof data === "object" && !Array.isArray(data) && ("comments_v2" in (data as Record<string, unknown>) || "comments_media_comments" in (data as Record<string, unknown>)))) {
+    kindLabel = "留言紀錄";
+    kindKey = "comments";
+  } else if (low.includes("reel") || (data && typeof data === "object" && !Array.isArray(data) && "ig_reels_media" in (data as Record<string, unknown>))) {
+    kindLabel = "Reels 短片";
+    kindKey = "reels";
+  } else if (low.includes("stor") || (data && typeof data === "object" && !Array.isArray(data) && "ig_stories" in (data as Record<string, unknown>))) {
+    kindLabel = "限時動態";
+    kindKey = "stories";
+  }
+
+  let records: unknown[] = [];
+  if (Array.isArray(data)) {
+    records = data;
+  } else if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    for (const key of [
+      "comments_v2",
+      "comments_media_comments",
+      "ig_reels_media",
+      "ig_stories",
+      "ig_posts",
+      "posts",
+      "data",
+    ]) {
+      if (Array.isArray(obj[key])) {
+        records = obj[key] as unknown[];
+        break;
+      }
+    }
+  }
+  if (records.length === 0) return null;
+
+  const byMonth = new Map<string, MessageInput[]>();
+  for (const item of records) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const parts: string[] = [];
+    const attachments: AttachmentInput[] = [];
+    let ts = tsIso(rec.timestamp ?? rec.creation_timestamp);
+
+    if (rec.title && typeof rec.title === "string") {
+      parts.push(rec.title.trim());
+    }
+
+    // FB posts/comments format: data: [{ post, comment: { comment, author, timestamp } }]
+    if (Array.isArray(rec.data)) {
+      for (const d of rec.data) {
+        if (!d || typeof d !== "object") continue;
+        const dobj = d as Record<string, unknown>;
+        if (typeof dobj.post === "string" && dobj.post.trim()) parts.push(dobj.post.trim());
+        if (dobj.comment && typeof dobj.comment === "object") {
+          const cobj = dobj.comment as Record<string, unknown>;
+          if (typeof cobj.comment === "string" && cobj.comment.trim()) parts.push(cobj.comment.trim());
+          if (!ts && cobj.timestamp) ts = tsIso(cobj.timestamp);
+        }
+      }
+    }
+
+    // IG comments format: string_map_data: { Comment: { value }, "Media Owner": { value }, Time: { timestamp } }
+    if (rec.string_map_data && typeof rec.string_map_data === "object") {
+      const smd = rec.string_map_data as Record<string, Record<string, unknown>>;
+      const commentVal = smd.Comment?.value || smd["留言"]?.value || smd.Value?.value;
+      const ownerVal = smd["Media Owner"]?.value || smd["媒體擁有者"]?.value;
+      const timeVal = smd.Time?.timestamp || smd["時間"]?.timestamp;
+      if (!ts && timeVal) ts = tsIso(timeVal);
+      if (ownerVal) parts.push(`[對象: ${String(ownerVal)}]`);
+      if (commentVal) parts.push(String(commentVal).trim());
+    }
+
+    if (Array.isArray(rec.string_list_data)) {
+      for (const sld of rec.string_list_data) {
+        if (!sld || typeof sld !== "object") continue;
+        const sobj = sld as Record<string, unknown>;
+        if (!ts && sobj.timestamp) ts = tsIso(sobj.timestamp);
+        if (typeof sobj.value === "string" && sobj.value.trim()) parts.push(sobj.value.trim());
+      }
+    }
+
+    // IG media array (posts / reels / stories)
+    if (Array.isArray(rec.media)) {
+      for (const mItem of rec.media) {
+        if (!mItem || typeof mItem !== "object") continue;
+        const mo = mItem as Record<string, unknown>;
+        if (!ts && mo.creation_timestamp) ts = tsIso(mo.creation_timestamp);
+        if (typeof mo.title === "string" && mo.title.trim()) parts.push(mo.title.trim());
+        const uri = String(mo.uri || "").replace(/^\/+/, "");
+        if (uri) {
+          const loaded = await readZipMedia(uri, entryMap);
+          if (loaded) attachments.push(loaded);
+          else parts.push(`[媒體: ${path.posix.basename(uri)}]`);
+        }
+      }
+    }
+
+    // Single-object media uri (ig_stories items)
+    if (typeof rec.uri === "string" && rec.uri.trim()) {
+      const uri = rec.uri.replace(/^\/+/, "");
+      const loaded = await readZipMedia(uri, entryMap);
+      if (loaded) attachments.push(loaded);
+      else parts.push(`[媒體: ${path.posix.basename(uri)}]`);
+    }
+
+    // FB attachments array: attachments: [{ data: [{ media: { uri, description }, external_context: { url, name } }] }]
+    if (Array.isArray(rec.attachments)) {
+      for (const attGroup of rec.attachments) {
+        if (!attGroup || typeof attGroup !== "object") continue;
+        const ag = attGroup as Record<string, unknown>;
+        const dataList = Array.isArray(ag.data) ? ag.data : [];
+        for (const ad of dataList) {
+          if (!ad || typeof ad !== "object") continue;
+          const ado = ad as Record<string, unknown>;
+          if (ado.media && typeof ado.media === "object") {
+            const mo = ado.media as Record<string, unknown>;
+            if (typeof mo.description === "string" && mo.description.trim()) parts.push(mo.description.trim());
+            const uri = String(mo.uri || "").replace(/^\/+/, "");
+            if (uri) {
+              const loaded = await readZipMedia(uri, entryMap);
+              if (loaded) attachments.push(loaded);
+              else parts.push(`[媒體: ${path.posix.basename(uri)}]`);
+            }
+          }
+          if (ado.external_context && typeof ado.external_context === "object") {
+            const ec = ado.external_context as Record<string, unknown>;
+            const link = String(ec.url || "");
+            const name = String(ec.name || "");
+            if (link) parts.push(name ? `[連結: ${name}](${link})` : `[連結] ${link}`);
+          }
+        }
+      }
+    }
+
+    const body = Array.from(new Set(parts.filter(Boolean))).join("\n").trim();
+    if (!body && attachments.length === 0) continue;
+    const month = ts ? (toTaipeiDate(ts) || ts.slice(0, 10)).slice(0, 7) : "undated";
+    const list = byMonth.get(month) || [];
+    list.push({
+      role: "user",
+      speaker: "Me",
+      content: body,
+      created_at: ts,
+      attachments,
+    });
+    byMonth.set(month, list);
+  }
+
+  if (byMonth.size === 0) return null;
+
+  const platTitle = platform === "instagram" ? "Instagram" : "Facebook";
+  const fileTag = path.posix.parse(base).name.replace(/[^a-z0-9_]+/gi, "_");
+  for (const [month, msgs] of byMonth.entries()) {
+    msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
+    const res = await storage.upsertConversation({
+      platform,
+      account_id: accountId,
+      external_id: `${platform}_activity_${kindKey}_${fileTag}_${month}`,
+      title: `${platTitle} ${kindLabel} (${month})`,
+      messages: msgs,
+      source_type: "import",
+      created_at: msgs[0]?.created_at || "",
+      updated_at: msgs[msgs.length - 1]?.created_at || msgs[0]?.created_at || "",
+      merge_mode: "merge_preserve",
+    });
+    bumpSummary(summary, res.status);
+  }
+  return platform;
+}
+
 async function importMetaJson(
   storage: ArchiveStorage,
   rawData: Record<string, unknown>,
@@ -418,29 +735,25 @@ async function importMetaJson(
 ): Promise<string | null> {
   if (!Array.isArray(rawData.messages)) return null;
   const data = fixMetaMojibake(rawData);
-  const pathLower = sourcePath.toLowerCase().replace(/\\/g, "/");
-
-  let platform: string;
-  if (["instagram", "facebook", "messenger"].includes(platformOverride)) {
-    platform = platformOverride;
-  } else if (pathLower.includes("instagram") || pathLower.includes("your_instagram_activity")) {
-    platform = "instagram";
-  } else if (
-    pathLower.includes("facebook") &&
-    !pathLower.includes("messenger") &&
-    !pathLower.includes("inbox")
-  ) {
-    platform = "facebook";
-  } else {
-    platform = "messenger";
-  }
+  const platform = detectMetaPlatform(sourcePath, platformOverride);
 
   const parentDir = path.posix.basename(path.posix.dirname(sourcePath.replace(/\\/g, "/")));
   const roomName = String(
     data.title || (parentDir !== "." ? parentDir : "") || `${platform} Chat`
   ).trim();
   const threadPath = String(data.thread_path || (parentDir !== "." ? parentDir : "") || roomName);
-  const rawMsgs = [...(data.messages as unknown[])].reverse();
+  const rawMsgs = [...(data.messages as unknown[])]
+    .reverse()
+    .map((item, idx) => ({
+      item,
+      idx,
+      tsMs:
+        item && typeof item === "object" && Number.isFinite(Number((item as Record<string, unknown>).timestamp_ms))
+          ? Number((item as Record<string, unknown>).timestamp_ms)
+          : Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => a.tsMs - b.tsMs || a.idx - b.idx)
+    .map((entry) => entry.item);
 
   const messages: MessageInput[] = [];
   let firstTs = "";
@@ -457,6 +770,9 @@ async function importMetaJson(
 
     const parts: string[] = [];
     if (m.content) parts.push(String(m.content).trim());
+    if (m.call_duration !== undefined || String(m.type || "").toLowerCase() === "call") {
+      parts.push(formatCallDurationZh(m.call_duration));
+    }
     if (m.share && typeof m.share === "object") {
       const share = m.share as Record<string, unknown>;
       const slink = String(share.link || share.share_text || "");
@@ -465,7 +781,7 @@ async function importMetaJson(
     if (m.is_unsent) parts.push("[已收回訊息]");
 
     const attachments: AttachmentInput[] = [];
-    for (const field of ["photos", "videos", "audio_files", "gifs"]) {
+    for (const field of ["photos", "videos", "audio_files", "gifs", "files"]) {
       const list = m[field];
       if (!Array.isArray(list)) continue;
       for (const media of list) {
@@ -476,8 +792,24 @@ async function importMetaJson(
         if (loaded) {
           attachments.push(loaded);
         } else {
-          parts.push(`[媒體: ${path.posix.basename(uri)}]`);
+          parts.push(`[${field === "files" ? "檔案" : "媒體"}: ${path.posix.basename(uri)}]`);
         }
+      }
+    }
+
+    if (Array.isArray(m.reactions) && m.reactions.length > 0) {
+      const reactLabels: string[] = [];
+      for (const r of m.reactions) {
+        if (!r || typeof r !== "object") continue;
+        const ro = r as Record<string, unknown>;
+        const emoji = String(ro.reaction || "").trim();
+        const actor = String(ro.actor || "").trim();
+        if (emoji || actor) {
+          reactLabels.push(`${emoji}${actor ? ` ${actor}` : ""}`.trim());
+        }
+      }
+      if (reactLabels.length > 0) {
+        parts.push(`> [反應: ${reactLabels.join("、")}]`);
       }
     }
 
@@ -507,9 +839,25 @@ async function importMetaJson(
     source_type: "import",
     created_at: firstTs,
     updated_at: lastTs || firstTs,
+    merge_mode: "merge_preserve",
   });
   bumpSummary(summary, res.status);
   return platform;
+}
+
+function compareDiscordRowIds(aId: unknown, bId: unknown): number {
+  const sa = String(aId ?? "").trim();
+  const sb = String(bId ?? "").trim();
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    try {
+      const ba = BigInt(sa);
+      const bb = BigInt(sb);
+      return ba < bb ? -1 : ba > bb ? 1 : 0;
+    } catch {
+      // fall through
+    }
+  }
+  return sa.localeCompare(sb);
 }
 
 async function importDiscordPackageZip(
@@ -528,13 +876,44 @@ async function importDiscordPackageZip(
     }
   }
 
+  // Index sibling channel.json files by parent directory for fallback room names
+  const channelJsonByDir = new Map<string, ZipStreamEntry>();
+  for (const e of entries) {
+    if (e.entryName.toLowerCase().endsWith("/channel.json")) {
+      channelJsonByDir.set(path.posix.dirname(e.entryName), e);
+    }
+  }
+
   for (const entry of entries) {
     const low = entry.entryName.toLowerCase();
     if (!(low.endsWith("/messages.csv") || low.endsWith("/messages.json"))) continue;
 
-    const chFolder = path.posix.basename(path.posix.dirname(entry.entryName));
+    const dirName = path.posix.dirname(entry.entryName);
+    const chFolder = path.posix.basename(dirName);
     const chId = chFolder.replace(/^c+/, "");
-    const roomName = String(indexMap[chId] || chFolder);
+    let roomName = String(indexMap[chId] || "").trim();
+
+    if (!roomName) {
+      const chJsonEntry = channelJsonByDir.get(dirName);
+      if (chJsonEntry) {
+        try {
+          const chMeta = JSON.parse(await chJsonEntry.readText()) as Record<string, unknown>;
+          const guildObj = (chMeta.guild as Record<string, unknown>) || {};
+          const chMetaName = String(chMeta.name || "").trim();
+          const guildMetaName = String(guildObj.name || "").trim();
+          if (guildMetaName && chMetaName) {
+            roomName = `${guildMetaName} / #${chMetaName}`;
+          } else if (chMetaName) {
+            roomName = chMetaName;
+          } else if (Array.isArray(chMeta.recipients) && chMeta.recipients.length > 0) {
+            roomName = `DM (${chMeta.recipients.map((r) => String(r)).join(", ")})`;
+          }
+        } catch {
+          // ignore malformed channel.json
+        }
+      }
+    }
+    if (!roomName) roomName = chFolder;
 
     let rows: Array<Record<string, unknown>> = [];
     if (low.endsWith(".csv")) {
@@ -552,7 +931,14 @@ async function importDiscordPackageZip(
         continue;
       }
     }
-    rows.reverse();
+
+    // P0-5: Sort ascending by Timestamp, tie-breaking by Snowflake ID (do NOT rely on rows.reverse())
+    rows.sort((a, b) => {
+      const ta = parseTimestampMs(tsIso(a.Timestamp)) ?? Number.MAX_SAFE_INTEGER;
+      const tb = parseTimestampMs(tsIso(b.Timestamp)) ?? Number.MAX_SAFE_INTEGER;
+      if (ta !== tb) return ta - tb;
+      return compareDiscordRowIds(a.ID, b.ID);
+    });
 
     const messages: MessageInput[] = [];
     let firstTs = "";
@@ -565,7 +951,14 @@ async function importDiscordPackageZip(
       const ts = tsIso(row.Timestamp);
       if (ts && !firstTs) firstTs = ts;
       if (ts) lastTs = ts;
-      messages.push({ role: "user", speaker: "Me", content, created_at: ts });
+      const rowId = String(row.ID ?? "").trim();
+      messages.push({
+        role: "user",
+        speaker: "Me",
+        content,
+        created_at: ts,
+        ...(rowId ? { platform_msg_id: `discord_${rowId}` } : {}),
+      });
     }
 
     if (messages.length === 0) {
@@ -582,6 +975,7 @@ async function importDiscordPackageZip(
       source_type: "import",
       created_at: firstTs,
       updated_at: lastTs || firstTs,
+      merge_mode: "merge_preserve",
     });
     bumpSummary(summary, res.status);
   }
@@ -608,9 +1002,22 @@ async function importDiscordExporterJson(
   const messages: MessageInput[] = [];
   let firstTs = "";
   let lastTs = "";
-  for (const item of (data.messages as unknown[]) || []) {
-    if (!item || typeof item !== "object") continue;
-    const m = item as Record<string, unknown>;
+  const rawItems = ((data.messages as unknown[]) || [])
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((m, idx) => ({
+      m,
+      idx,
+      tsIso: tsIso(m.timestamp),
+    }))
+    .sort((a, b) => {
+      if (a.tsIso && b.tsIso && a.tsIso !== b.tsIso) return a.tsIso.localeCompare(b.tsIso);
+      const idCmp = compareDiscordRowIds(a.m.id, b.m.id);
+      if (idCmp !== 0) return idCmp;
+      return a.idx - b.idx;
+    });
+
+  for (const entry of rawItems) {
+    const m = entry.m;
     const author = (m.author as Record<string, unknown>) || {};
     const name = String(author.nickname || author.name || "Unknown");
     const role =
@@ -626,10 +1033,17 @@ async function importDiscordExporterJson(
       content = `${content}\n${notes.join("\n")}`.trim();
     }
     if (!content) continue;
-    const ts = tsIso(m.timestamp);
+    const ts = entry.tsIso;
     if (ts && !firstTs) firstTs = ts;
     if (ts) lastTs = ts;
-    messages.push({ role, speaker: name, content, created_at: ts });
+    const msgId = String(m.id ?? "").trim();
+    messages.push({
+      role,
+      speaker: name,
+      content,
+      created_at: ts,
+      ...(msgId ? { platform_msg_id: `discord_${msgId}` } : {}),
+    });
   }
 
   if (messages.length === 0) {
@@ -646,6 +1060,7 @@ async function importDiscordExporterJson(
     source_type: "import",
     created_at: firstTs,
     updated_at: lastTs || firstTs,
+    merge_mode: "merge_preserve",
   });
   bumpSummary(summary, res.status);
 }
@@ -659,6 +1074,9 @@ function lineTo24h(hh: number, ampmZh?: string, ampmEn?: string): number {
   }
   return hh;
 }
+
+const LINE_SYSTEM_EVENT_RE =
+  /^(?<ampm_zh>上午|下午)?\s*(?<hh>\d{1,2}):(?<mm>\d{2})(?:\s*(?<ampm_en>AM|PM|am|pm))?\t(?<body>(?:☎.*|未接來電|取消通話|通話已結束|已收回訊息|Missed call|Call time.*|.*已加入聊天|.*已離開聊天).*)$/;
 
 async function importLineText(
   storage: ArchiveStorage,
@@ -716,8 +1134,24 @@ async function importLineText(
       } else if (body.startsWith('"')) {
         body = body.slice(1);
       }
+      const trimmedBody = body.trim();
       const role = isSelf(sender, selfNames) ? "user" : "assistant";
-      messages.push({ role, speaker: sender, content: body.trim(), created_at: ts });
+      messages.push({ role, speaker: sender, content: trimmedBody, created_at: ts });
+    } else if (LINE_SYSTEM_EVENT_RE.test(line)) {
+      const sm = LINE_SYSTEM_EVENT_RE.exec(line)!;
+      const hh = lineTo24h(Number(sm.groups!.hh), sm.groups!.ampm_zh, sm.groups!.ampm_en);
+      const mi = Number(sm.groups!.mm);
+      const ts = currentDate
+        ? `${currentDate}T${String(hh).padStart(2, "0")}:${String(mi).padStart(2, "0")}:00+08:00`
+        : "";
+      if (ts && !firstTs) firstTs = ts;
+      if (ts) lastTs = ts;
+      messages.push({
+        role: "system",
+        speaker: "LINE",
+        content: sm.groups!.body.trim(),
+        created_at: ts,
+      });
     } else if (
       messages.length > 0 &&
       line.trim() &&
@@ -744,8 +1178,260 @@ async function importLineText(
     source_type: "import",
     created_at: firstTs,
     updated_at: lastTs || firstTs,
+    merge_mode: "append_window",
   });
   bumpSummary(summary, res.status);
+}
+
+// ==================== P0-3: Kimi JSON Importer ====================
+
+async function importKimi(
+  storage: ArchiveStorage,
+  data: unknown,
+  accountId: string,
+  summary: ImportSummary
+): Promise<void> {
+  let rawConvs: unknown[] = [];
+  if (Array.isArray(data)) {
+    rawConvs = data;
+  } else if (data && typeof data === "object") {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj.items)) rawConvs = obj.items;
+    else if (Array.isArray(obj.conversations)) rawConvs = obj.conversations;
+    else if (Array.isArray(obj.data)) rawConvs = obj.data;
+    else if (Array.isArray(obj.messages)) rawConvs = [obj];
+  }
+
+  for (const item of rawConvs) {
+    if (!item || typeof item !== "object") continue;
+    const conv = item as Record<string, unknown>;
+    const cid = String(conv.id || conv.chat_id || conv.kimi_id || "").trim();
+    const title = String(conv.name || conv.title || "Kimi Conversation").trim();
+    const modelName = String(conv.model || conv.model_name || "").trim();
+    const rawMsgs = Array.isArray(conv.messages) ? conv.messages : [];
+    const messages: MessageInput[] = [];
+
+    for (const rawM of rawMsgs) {
+      if (!rawM || typeof rawM !== "object") continue;
+      const m = rawM as Record<string, unknown>;
+      const rLow = String(m.role || m.sender || "assistant").toLowerCase();
+      const role = rLow === "user" || rLow === "human" ? "user" : rLow === "system" ? "system" : "assistant";
+      let content = "";
+      if (typeof m.content === "string") {
+        content = m.content.trim();
+      } else if (Array.isArray(m.content)) {
+        content = m.content
+          .map((p) => (typeof p === "string" ? p : String((p as Record<string, unknown>)?.text || (p as Record<string, unknown>)?.content || "")))
+          .filter(Boolean)
+          .join("\n\n")
+          .trim();
+      } else if (typeof m.text === "string") {
+        content = m.text.trim();
+      }
+      if (!content) continue;
+      const ts = tsIso(m.created_at ?? m.create_time ?? m.timestamp);
+      const mid = String(m.id || m.message_id || "").trim();
+      messages.push({
+        role,
+        content,
+        created_at: ts,
+        ...(mid ? { platform_msg_id: mid } : {}),
+        ...(m.model ? { model_name: String(m.model) } : {}),
+      });
+    }
+
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    const extId = cid || shortHash(`kimi:${title}:${messages[0]?.content || ""}`, 16);
+    const createdAt = tsIso(conv.created_at ?? conv.create_time) || messages[0]?.created_at || "";
+    const updatedAt =
+      tsIso(conv.updated_at ?? conv.update_time) || messages[messages.length - 1]?.created_at || createdAt;
+
+    const res = await storage.upsertConversation({
+      platform: "kimi",
+      account_id: accountId,
+      external_id: extId,
+      title,
+      messages,
+      url: cid ? `https://kimi.moonshot.cn/chat/${cid}` : "",
+      source_type: "import",
+      model_name: modelName,
+      created_at: createdAt,
+      updated_at: updatedAt,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+// ==================== P3-6: Google Calendar (.ics) Importer ====================
+
+function unescapeIcsText(raw: string): string {
+  return String(raw || "")
+    .replace(/\\n/gi, "\n")
+    .replace(/\\,/g, ",")
+    .replace(/\\;/g, ";")
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function parseIcsDateTime(rawValue: string, paramsStr = ""): string {
+  const val = String(rawValue || "").trim();
+  const tzMatch = /TZID=([^;:]+)/i.exec(paramsStr);
+  const tz = tzMatch ? tzMatch[1].replace(/^"|"$/g, "") : "";
+  // Full UTC datetime: 20250410T063000Z
+  const mUtc = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/i.exec(val);
+  if (mUtc) {
+    return `${mUtc[1]}-${mUtc[2]}-${mUtc[3]}T${mUtc[4]}:${mUtc[5]}:${mUtc[6]}Z`;
+  }
+  // Local / TZID datetime: 20250410T143000
+  const mLoc = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})$/.exec(val);
+  if (mLoc) {
+    const offset = /utc|gmt/i.test(tz) ? "Z" : "+08:00";
+    return `${mLoc[1]}-${mLoc[2]}-${mLoc[3]}T${mLoc[4]}:${mLoc[5]}:${mLoc[6]}${offset}`;
+  }
+  // All-day DATE: 20250410
+  const mDate = /^(\d{4})(\d{2})(\d{2})$/.exec(val);
+  if (mDate) {
+    return `${mDate[1]}-${mDate[2]}-${mDate[3]}T00:00:00+08:00`;
+  }
+  return "";
+}
+
+export async function importCalendarIcs(
+  storage: ArchiveStorage,
+  icsText: string,
+  filename: string,
+  accountId: string,
+  summary: ImportSummary
+): Promise<boolean> {
+  // RFC 5545 line unfolding (CRLF/LF followed by space or tab)
+  const unfolded = icsText.replace(/^\uFEFF/, "").replace(/\r?\n[ \t]/g, "");
+  const lines = unfolded.split(/\r?\n/);
+
+  let calName = path.parse(filename).name || "Calendar";
+  for (const line of lines) {
+    if (line.startsWith("X-WR-CALNAME:")) {
+      const v = unescapeIcsText(line.slice("X-WR-CALNAME:".length));
+      if (v) calName = v;
+      break;
+    }
+    if (line === "BEGIN:VEVENT") break;
+  }
+
+  interface IcsEvent {
+    uid: string;
+    summary: string;
+    dtstart: string;
+    dtend: string;
+    location: string;
+    description: string;
+    rrule: string;
+    attendees: string[];
+  }
+
+  const events: IcsEvent[] = [];
+  let current: IcsEvent | null = null;
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line === "BEGIN:VEVENT") {
+      current = {
+        uid: "",
+        summary: "",
+        dtstart: "",
+        dtend: "",
+        location: "",
+        description: "",
+        rrule: "",
+        attendees: [],
+      };
+      continue;
+    }
+    if (line === "END:VEVENT") {
+      if (current && (current.summary || current.description)) {
+        events.push(current);
+      }
+      current = null;
+      continue;
+    }
+    if (!current) continue;
+
+    const colonIdx = line.indexOf(":");
+    if (colonIdx <= 0) continue;
+    const left = line.slice(0, colonIdx);
+    const val = line.slice(colonIdx + 1);
+    const semiIdx = left.indexOf(";");
+    const propName = (semiIdx >= 0 ? left.slice(0, semiIdx) : left).toUpperCase();
+    const paramsStr = semiIdx >= 0 ? left.slice(semiIdx + 1) : "";
+
+    if (propName === "UID") current.uid = val.trim();
+    else if (propName === "SUMMARY") current.summary = unescapeIcsText(val);
+    else if (propName === "DTSTART") current.dtstart = parseIcsDateTime(val, paramsStr);
+    else if (propName === "DTEND") current.dtend = parseIcsDateTime(val, paramsStr);
+    else if (propName === "LOCATION") current.location = unescapeIcsText(val);
+    else if (propName === "DESCRIPTION") current.description = unescapeIcsText(val);
+    else if (propName === "RRULE") current.rrule = val.trim();
+    else if (propName === "ATTENDEE") {
+      const cnMatch = /CN=([^;:]+)/i.exec(paramsStr);
+      const email = val.replace(/^mailto:/i, "").trim();
+      const label = cnMatch ? cnMatch[1].replace(/^"|"$/g, "").trim() : email;
+      if (label) current.attendees.push(label);
+    }
+  }
+
+  if (events.length === 0) {
+    summary.skipped += 1;
+    return false;
+  }
+
+  const byMonth = new Map<string, MessageInput[]>();
+  for (const ev of events) {
+    const month = ev.dtstart ? (toTaipeiDate(ev.dtstart) || ev.dtstart.slice(0, 10)).slice(0, 7) : "undated";
+    const bodyLines: string[] = [];
+    bodyLines.push(`**${ev.summary || "(無標題行程)"}**`);
+    if (ev.dtstart && ev.dtend) bodyLines.push(`時間：${ev.dtstart} ～ ${ev.dtend}`);
+    else if (ev.dtstart) bodyLines.push(`時間：${ev.dtstart}`);
+    if (ev.location) bodyLines.push(`地點：${ev.location}`);
+    if (ev.attendees.length > 0) bodyLines.push(`參與者：${ev.attendees.slice(0, 20).join("、")}`);
+    if (ev.rrule) bodyLines.push(`重複規則：${ev.rrule}`);
+    if (ev.description) bodyLines.push("", ev.description);
+
+    const list = byMonth.get(month) || [];
+    list.push({
+      role: "activity",
+      speaker: calName,
+      content: bodyLines.join("\n").trim(),
+      created_at: ev.dtstart,
+      ...(ev.uid ? { platform_msg_id: `ics_${ev.uid}` } : {}),
+    });
+    byMonth.set(month, list);
+  }
+
+  const calSlug = calName
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40) || "cal";
+
+  for (const [month, msgs] of byMonth.entries()) {
+    msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
+    const res = await storage.upsertConversation({
+      platform: "calendar",
+      account_id: accountId,
+      external_id: `cal_${calSlug}_${month}`,
+      title: `行事曆：${calName} (${month})`,
+      messages: msgs,
+      source_type: "import",
+      created_at: msgs[0]?.created_at || "",
+      updated_at: msgs[msgs.length - 1]?.created_at || msgs[0]?.created_at || "",
+      merge_mode: "merge_preserve",
+    });
+    bumpSummary(summary, res.status);
+  }
+  return true;
 }
 
 function extractCitationsFromObjects(rawList: unknown): CitationItem[] {
@@ -2254,7 +2940,7 @@ async function dispatchAiJson(
 ): Promise<string | null> {
   const autoDetected = detectAiFormat(data);
   const detected =
-    ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(platformHint)
+    ["chatgpt", "claude", "deepseek", "grok", "qwen", "kimi", "gemini", "ai_archive"].includes(platformHint)
       ? platformHint === "deepseek" && autoDetected === "deepseek_v3"
         ? "deepseek_v3"
         : platformHint
@@ -2267,6 +2953,10 @@ async function dispatchAiJson(
   if (detected === "qwen") {
     await importQwen(storage, data, accountId, summary);
     return "qwen";
+  }
+  if (detected === "kimi") {
+    await importKimi(storage, data, accountId, summary);
+    return "kimi";
   }
   if (detected === "deepseek_v3" && data && typeof data === "object" && !Array.isArray(data)) {
     await importDeepSeekV3(storage, data as Record<string, unknown>, accountId, summary, entryMap);
@@ -2424,6 +3114,8 @@ export async function importArchiveFile(
               importChromeHistoryJson(s, d, a, sum as ImportSummary),
             importGeminiTakeoutJson: async (s, items, a, sum) =>
               importGeminiTakeout(s, items, a, sum as ImportSummary),
+            importCalendarIcs: async (s, icsText, fname, a, sum) =>
+              importCalendarIcs(s, icsText, fname, a, sum as ImportSummary),
           }
         );
       } else {
@@ -2450,12 +3142,16 @@ export async function importArchiveFile(
           ? await buildChatGptZipContext(entries, zipFilesByBase)
           : undefined;
 
+        let jsonEntryIdx = 0;
         for (const entry of entries) {
           const base = path.posix.basename(entry.entryName);
           const low = entry.entryName.toLowerCase();
           if (!low.endsWith(".json") || base.startsWith(".")) continue;
-          if (low.endsWith("messages/index.json") || low.endsWith("/messages.json")) continue;
+          if (low.endsWith("messages/index.json") || low.endsWith("/messages.json") || low.endsWith("/channel.json")) continue;
           if (CHATGPT_METADATA_JSON_NAMES.has(base.toLowerCase())) continue;
+
+          jsonEntryIdx += 1;
+          if (jsonEntryIdx % 10 === 0) await yieldEventLoop();
 
           let data: unknown;
           try {
@@ -2472,7 +3168,19 @@ export async function importArchiveFile(
               acct,
               selfNames,
               summary,
-              entryMap
+              entryMap,
+              platformHint
+            );
+            if (plat) detectedSet.add(plat);
+          } else if (isMetaActivityJson(data, entry.entryName)) {
+            const plat = await importMetaActivityJson(
+              storage,
+              data,
+              entry.entryName,
+              acct,
+              summary,
+              entryMap,
+              platformHint
             );
             if (plat) detectedSet.add(plat);
           } else if (isDiscordExporterJson(data)) {
@@ -2485,7 +3193,7 @@ export async function importArchiveFile(
             const det = detectAiFormat(data);
             if (
               det !== "unknown" ||
-              ["chatgpt", "claude", "deepseek", "grok", "qwen", "gemini", "ai_archive"].includes(
+              ["chatgpt", "claude", "deepseek", "grok", "qwen", "kimi", "gemini", "ai_archive"].includes(
                 platformHint
               )
             ) {
@@ -2509,7 +3217,11 @@ export async function importArchiveFile(
           const low = entry.entryName.toLowerCase();
           if (base.startsWith(".")) continue;
 
-          if (low.endsWith(".txt")) {
+          if (low.endsWith(".ics")) {
+            const icsText = await entry.readText();
+            const ok = await importCalendarIcs(storage, icsText, base, acct, summary);
+            if (ok) detectedSet.add("calendar");
+          } else if (low.endsWith(".txt")) {
             const text = await entry.readText();
             const wsParsed = tryParseGeminiWorkspaceTxt(text);
             if (wsParsed) {
@@ -2548,12 +3260,19 @@ export async function importArchiveFile(
 
       if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
         throw new Error(
-          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Gemini/Takeout、NotebookLM、Meta IG/FB/Messenger、Discord、LINE、YouTube、Chrome）。"
+          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Kimi、Gemini/Takeout、NotebookLM、Google Calendar (.ics)、Meta IG/FB/Messenger、Discord、LINE、YouTube、Chrome）。"
         );
       }
     } finally {
       zip.close();
     }
+  } else if (nameLower.endsWith(".ics")) {
+    const icsText = await fsp.readFile(filePath, "utf8");
+    const ok = await importCalendarIcs(storage, icsText, filename, acct, summary);
+    if (!ok) {
+      throw new Error("ICS 行事曆檔案未包含有效 VEVENT 行程。");
+    }
+    detectedSet.add("calendar");
   } else if (nameLower.endsWith(".html") || nameLower.endsWith(".htm")) {
     const htmlText = await fsp.readFile(filePath, "utf8");
     const plat = await importTakeoutHtml(storage, htmlText, filename, acct, summary);
@@ -2585,16 +3304,27 @@ export async function importArchiveFile(
       throw new Error(`JSON 解析失敗：${err instanceof Error ? err.message : String(err)}`);
     }
 
-    if (
-      ["meta", "instagram", "facebook", "messenger"].includes(platformHint) ||
-      isMetaJson(data)
-    ) {
+    if (isMetaJson(data)) {
       const plat = await importMetaJson(
         storage,
-        data as Record<string, unknown>,
+        data,
         filename,
         acct,
         selfNames,
+        summary,
+        undefined,
+        platformHint
+      );
+      if (plat) detectedSet.add(plat);
+    } else if (
+      isMetaActivityJson(data, filename) ||
+      (["meta", "instagram", "facebook"].includes(platformHint) && !isMetaJson(data))
+    ) {
+      const plat = await importMetaActivityJson(
+        storage,
+        data,
+        filename,
+        acct,
         summary,
         undefined,
         platformHint
@@ -2610,7 +3340,7 @@ export async function importArchiveFile(
       const used = await dispatchAiJson(storage, data, platformHint, acct, summary);
       if (!used) {
         throw new Error(
-          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger)、DiscordChatExporter、Chrome History。"
+          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Kimi、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger 對話與貼文/留言)、DiscordChatExporter、Chrome History。"
         );
       }
       detectedSet.add(used);

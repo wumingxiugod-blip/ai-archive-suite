@@ -544,33 +544,135 @@
     return messages;
   }
 
+  function sanitizeAccountIdentifier(raw) {
+    const cleaned = String(raw || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._@-]/g, "_")
+      .replace(/^_+|_+$/g, "");
+    return cleaned ? cleaned.slice(0, 48) : "";
+  }
+
   /**
-   * Read-only detection of currently signed-in Google account from DOM aria-label or authuser URL param.
-   * Never reads or stores passwords/tokens.
+   * Read-only detection of currently signed-in Google account from DOM attributes/aria-label or authuser URL param.
+   * Supports multi-locale Google UI (zh-Hant, zh-Hans, en, ja) and [data-email] / [data-ogsr-up].
+   * Never reads or stores passwords/tokens/cookies.
    */
-  function detectGoogleAccountId(urlStr) {
+  function detectGoogleAccountId(urlStr, doc = typeof document !== "undefined" ? document : null) {
+    const EMAIL_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
     try {
-      if (typeof document !== "undefined") {
-        const acctBtn = document.querySelector(
-          "a[aria-label*='@'], button[aria-label*='@'], a[aria-label*='Google'], button[aria-label*='Google']"
+      if (doc && typeof doc.querySelectorAll === "function") {
+        // 1) Explicit [data-email] attribute
+        const emailNodes = doc.querySelectorAll("[data-email]");
+        for (const el of emailNodes) {
+          const val = (el.getAttribute && el.getAttribute("data-email")) || "";
+          const m = val.match(EMAIL_RE);
+          if (m) return sanitizeAccountIdentifier(m[1]) || "default";
+        }
+
+        // 2) Multi-locale Google account button / avatar container (aria-label, title, alt, [data-ogsr-up])
+        const acctNodes = doc.querySelectorAll(
+          [
+            "a[aria-label*='@']",
+            "button[aria-label*='@']",
+            "[data-ogsr-up]",
+            "a[aria-label*='Google Account']",
+            "button[aria-label*='Google Account']",
+            "a[aria-label*='Google 帳戶']",
+            "button[aria-label*='Google 帳戶']",
+            "a[aria-label*='Google 账号']",
+            "button[aria-label*='Google 账号']",
+            "a[aria-label*='Google アカウント']",
+            "button[aria-label*='Google アカウント']",
+            "a[aria-label*='Google']",
+            "button[aria-label*='Google']",
+            "img[alt*='@']"
+          ].join(", ")
         );
-        const label = acctBtn ? (acctBtn.getAttribute("aria-label") || "") : "";
-        const emailMatch = label.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/);
-        if (emailMatch) {
-          return emailMatch[1].toLowerCase().replace(/[^a-z0-9._@-]/g, "_").slice(0, 40);
+        for (const el of acctNodes) {
+          const candidates = [
+            el.getAttribute && el.getAttribute("aria-label"),
+            el.getAttribute && el.getAttribute("title"),
+            el.getAttribute && el.getAttribute("alt"),
+            el.getAttribute && el.getAttribute("data-ogsr-up"),
+            el.textContent && el.textContent.length <= 160 ? el.textContent : ""
+          ];
+          for (const text of candidates) {
+            if (!text) continue;
+            const m = String(text).match(EMAIL_RE);
+            if (m) return sanitizeAccountIdentifier(m[1]) || "default";
+          }
         }
       }
-      const u = new URL(urlStr);
-      const authuser = u.searchParams.get("authuser");
-      if (authuser !== null && authuser !== "") {
-        return `google_u${authuser}`;
-      }
-      const pathU = u.pathname.match(/\/u\/(\d+)\//);
-      if (pathU) {
-        return `google_u${pathU[1]}`;
+      if (urlStr) {
+        const u = new URL(urlStr);
+        const authuser = u.searchParams.get("authuser");
+        if (authuser !== null && authuser !== "") {
+          return sanitizeAccountIdentifier(`google_u${authuser}`) || "default";
+        }
+        const pathU = u.pathname.match(/\/u\/(\d+)\//);
+        if (pathU) {
+          return `google_u${pathU[1]}`;
+        }
       }
     } catch (_) {}
     return "default";
+  }
+
+  function collectSidebarHistoryItems(platform, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const configByPlatform = {
+      qwen: {
+        selectors: [
+          "nav a[href*='/c/']",
+          "aside a[href*='/c/']",
+          "[class*='sidebar'] a[href*='/c/']",
+          "[class*='history'] a[href*='/c/']",
+          "[role='navigation'] a[href*='/c/']"
+        ],
+        idRegex: /\/c\/([a-zA-Z0-9_-]+)/
+      },
+      kimi: {
+        selectors: [
+          "nav a[href*='/chat/']",
+          "aside a[href*='/chat/']",
+          "[class*='sidebar'] a[href*='/chat/']",
+          "[class*='history'] a[href*='/chat/']",
+          "[role='navigation'] a[href*='/chat/']"
+        ],
+        idRegex: /\/chat\/([a-zA-Z0-9_-]+)/
+      }
+    };
+    const cfg = configByPlatform[platform];
+    if (!cfg) return [];
+
+    const nodes = Array.from(doc.querySelectorAll(cfg.selectors.join(", ")));
+    const seen = new Set();
+    const items = [];
+    for (const el of nodes) {
+      if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+      if (typeof el.closest === "function" && el.closest("[inert], [aria-hidden='true']")) continue;
+      const href = (el.getAttribute && el.getAttribute("href")) || "";
+      const m = href.match(cfg.idRegex);
+      if (!m || !m[1]) continue;
+      const externalId = m[1];
+      if (seen.has(externalId)) continue;
+      seen.add(externalId);
+      const label = (
+        (el.textContent || "").replace(/\s+/g, " ").trim() ||
+        (el.getAttribute && (el.getAttribute("title") || el.getAttribute("aria-label"))) ||
+        `${platform}_${externalId.slice(0, 8)}`
+      ).slice(0, 80);
+      items.push({
+        el,
+        label,
+        href,
+        threadId: externalId,
+        externalId,
+        key: externalId
+      });
+    }
+    return items;
   }
 
   function inferGoogleAiTitle(urlStr, extractedMessages) {
@@ -866,6 +968,7 @@
     {
       platform: "google_ai",
       label: "Google AI Mode",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/www\.google\.com\/search/i.test(url) && /[?&]udm=50(?:&|$)/i.test(url),
       getAccountId: (url) => detectGoogleAccountId(url),
       getConversationId: (url, extractedMessages) => resolveStableGoogleAiId(url, extractedMessages),
@@ -1076,6 +1179,7 @@
     {
       platform: "qwen",
       label: "Qwen",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/(chat\.qwen\.ai|tongyi\.aliyun\.com|qianwen\.aliyun\.com)\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/c\/([a-zA-Z0-9_-]+)/) || url.match(/sessionId=([a-zA-Z0-9_-]+)/);
@@ -1099,6 +1203,7 @@
     {
       platform: "kimi",
       label: "Kimi",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/(kimi\.moonshot\.cn|(?:www\.)?kimi\.com)\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/chat\/([a-zA-Z0-9_-]+)/);
@@ -1152,6 +1257,8 @@
     ADAPTERS,
     getAdapterForUrl,
     detectGoogleAccountId,
+    sanitizeAccountIdentifier,
+    collectSidebarHistoryItems,
     inferGoogleAiTitle,
     resolveStableGoogleAiId,
     resolveStableAiStudioId,

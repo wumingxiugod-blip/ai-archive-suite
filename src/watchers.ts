@@ -51,16 +51,17 @@ const MAX_NOTE_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per note file
  * archiving them as the `notes` platform with stable `platform_msg_id` so every revision
  * automatically preserves full `previous_versions` history.
  */
-export async function scanNotesDirectories(
+export async function scanNotesDirectoriesDetailed(
   storage: ArchiveStorage,
-  dirs: string[]
-): Promise<number> {
-  let count = 0;
+  dirs: string[],
+  stampCache?: Map<string, string>
+): Promise<WatcherScanResult> {
+  const validDirs = (dirs || []).map((d) => String(d || "").trim()).filter((d) => d && !d.includes("\0"));
+  if (validDirs.length === 0) return emptyResult("skipped");
+  const out = emptyResult("ok");
   const resolvedArchive = path.resolve(storage.archive_dir);
 
-  for (const rawDir of dirs || []) {
-    const dir = String(rawDir || "").trim();
-    if (!dir || dir.includes("\0")) continue;
+  for (const dir of validDirs) {
     const rootDir = path.resolve(dir);
     if (!fs.existsSync(rootDir)) continue;
     // Never watch inside AI_Archive itself to avoid circular self-archiving
@@ -94,6 +95,16 @@ export async function scanNotesDirectories(
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === 0 || stat.size > MAX_NOTE_FILE_BYTES) continue;
+          out.scanned_files += 1;
+
+          const cacheKey = `notes:${fullPath}`;
+          const stamp = `${Math.trunc(stat.mtimeMs)}:${stat.size}`;
+          if (stampCache && stampCache.get(cacheKey) === stamp) {
+            out.unchanged += 1;
+            continue;
+          }
+
+          await yieldEventLoop();
 
           let content = "";
           if (ext === ".docx") {
@@ -101,7 +112,10 @@ export async function scanNotesDirectories(
           } else {
             content = fs.readFileSync(fullPath, "utf8").replace(/^\uFEFF/, "").trim();
           }
-          if (!content) continue;
+          if (!content) {
+            if (stampCache) stampCache.set(cacheKey, stamp);
+            continue;
+          }
 
           const relFromRoot = path.relative(rootDir, fullPath).replace(/\\/g, "/");
           const stableKey = `${path.basename(rootDir)}/${relFromRoot}`;
@@ -132,9 +146,8 @@ export async function scanNotesDirectories(
             created_at: createdIso,
             updated_at: updatedIso,
           });
-          if (res.status === "created" || res.status === "updated") {
-            count += 1;
-          }
+          tallyUpsert(out, res.status);
+          if (stampCache) stampCache.set(cacheKey, stamp);
         } catch {
           // Skip unreadable or temporarily locked note file
         }
@@ -144,7 +157,16 @@ export async function scanNotesDirectories(
     await walk(rootDir);
   }
 
-  return count;
+  return out;
+}
+
+export async function scanNotesDirectories(
+  storage: ArchiveStorage,
+  dirs: string[],
+  stampCache?: Map<string, string>
+): Promise<number> {
+  const res = await scanNotesDirectoriesDetailed(storage, dirs, stampCache);
+  return res.created + res.updated;
 }
 
 function appDataRoots(): string[] {
@@ -1072,19 +1094,13 @@ export class DesktopWatcherManager {
   private async runScanAll(): Promise<Record<string, WatcherScanResult>> {
     const dp = this.config.desktop_paths || { cursor: "", antigravity: "", codex: "", vscode_copilot: "" };
     const notesDirs = this.config.notes_watch_dirs || [];
-    const notesCount = notesDirs.length > 0 ? await scanNotesDirectories(this.storage, notesDirs) : 0;
+    const notesRes = await scanNotesDirectoriesDetailed(this.storage, notesDirs, this.stampCache);
     const results: Record<string, WatcherScanResult> = {
       cursor: await scanCursor(this.storage, dp.cursor || undefined, this.stampCache),
       antigravity: await scanAntigravity(this.storage, dp.antigravity || undefined, this.stampCache),
       codex: await scanCodex(this.storage, dp.codex || undefined, this.stampCache),
       copilot: await scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined, this.stampCache),
-      notes: {
-        status: notesDirs.length > 0 ? "ok" : "skipped",
-        created: notesCount,
-        updated: 0,
-        unchanged: 0,
-        scanned_files: notesCount,
-      },
+      notes: notesRes,
     };
     const total = Object.values(results).reduce((a, b) => a + b.created + b.updated, 0);
     if (total > 0) {

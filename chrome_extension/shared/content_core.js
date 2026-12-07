@@ -25,7 +25,10 @@
   let excludedPlatforms = [];
   let excludedConversations = {};
   let batchRunning = false;
+  let batchAbortRequested = false;
   let lastReconcileAt = 0;
+  let networkDetectedAccountId = "";
+  let lastEffectiveAccountId = "";
 
   const messageFirstSeenMap = new Map();
   const networkTimestampMap = new Map();
@@ -108,7 +111,10 @@
     );
     chrome.storage.onChanged.addListener((changes) => {
       if (changes.autoSync) autoSyncEnabled = changes.autoSync.newValue !== false;
-      if (changes.accountOverrides) accountOverrides = changes.accountOverrides.newValue || {};
+      if (changes.accountOverrides) {
+        accountOverrides = changes.accountOverrides.newValue || {};
+        lastSignature = "";
+      }
       if (changes.excludedPlatforms) {
         excludedPlatforms = Array.isArray(changes.excludedPlatforms.newValue) ? changes.excludedPlatforms.newValue : [];
       }
@@ -142,6 +148,13 @@
       }
       if (event.data.type === "AI_ARCHIVE_NET_METADATA" && event.data.metadata) {
         const md = event.data.metadata;
+        if (md.detected_account_id) {
+          const nextAcct = String(md.detected_account_id).trim();
+          if (nextAcct && nextAcct !== networkDetectedAccountId) {
+            networkDetectedAccountId = nextAcct;
+            lastSignature = "";
+          }
+        }
         if (md.model_name) networkMetadata.model_name = String(md.model_name).trim();
         if (md.system_prompt) networkMetadata.system_prompt = String(md.system_prompt).trim();
         if (md.custom_instructions) networkMetadata.custom_instructions = String(md.custom_instructions).trim();
@@ -174,14 +187,39 @@
     });
   }
 
-  function resolveAccountId(adapter) {
-    if (!adapter) return "default";
-    const manual = (accountOverrides[adapter.platform] || "").trim();
-    if (manual) return manual;
-    if (typeof adapter.getAccountId === "function") {
-      return adapter.getAccountId(location.href) || "default";
+  function resolveAccountInfo(
+    adapter,
+    overridesMap = accountOverrides,
+    netAcct = networkDetectedAccountId,
+    urlStr = typeof location !== "undefined" ? location.href : ""
+  ) {
+    if (!adapter) {
+      return { accountId: "default", autoAccountId: "default", manualOverride: "", source: "default" };
     }
-    return "default";
+    const manualOverride = String((overridesMap && overridesMap[adapter.platform]) || "").trim();
+    let domAcct = "";
+    if (typeof adapter.getAccountId === "function") {
+      try {
+        const res = String(adapter.getAccountId(urlStr) || "").trim();
+        if (res && res !== "default") domAcct = res;
+      } catch (_) {}
+    }
+    const cleanNet = String(netAcct || "").trim();
+    const autoAccountId = domAcct || (cleanNet && cleanNet !== "default" ? cleanNet : "default");
+    if (manualOverride) {
+      return { accountId: manualOverride, autoAccountId, manualOverride, source: "override" };
+    }
+    if (domAcct) {
+      return { accountId: domAcct, autoAccountId: domAcct, manualOverride: "", source: "dom" };
+    }
+    if (cleanNet && cleanNet !== "default") {
+      return { accountId: cleanNet, autoAccountId: cleanNet, manualOverride: "", source: "network" };
+    }
+    return { accountId: "default", autoAccountId: "default", manualOverride: "", source: "default" };
+  }
+
+  function resolveAccountId(adapter) {
+    return resolveAccountInfo(adapter).accountId;
   }
 
   function detectPartialScrollView() {
@@ -475,6 +513,10 @@
     await finalizeMessageAttachments(messages);
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
+    if (lastEffectiveAccountId && lastEffectiveAccountId !== accountId) {
+      lastSignature = "";
+    }
+    lastEffectiveAccountId = accountId;
     const title = adapter.getTitle(messages);
     const externalId = adapter.getConversationId(location.href, messages);
 
@@ -714,53 +756,162 @@
     }
   }
 
-  async function batchBackupGoogleAiSidebar(explicitAccountId = "") {
+  function emitBatchProgress(progress) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+        chrome.runtime.sendMessage({ type: "BATCH_BACKUP_PROGRESS", ...progress }).catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  async function fetchArchivedExternalIdsSet(platform, accountId) {
+    try {
+      if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
+        const res = await chrome.runtime.sendMessage({
+          type: "FETCH_ARCHIVED_EXTERNAL_IDS",
+          platform,
+          account_id: accountId
+        });
+        if (res && res.ok && Array.isArray(res.external_ids)) {
+          return new Set(res.external_ids.map((x) => String(x)));
+        }
+      }
+    } catch (_) {}
+    return new Set();
+  }
+
+  function resolveSidebarItemExternalId(platform, item) {
+    if (!item) return "";
+    if (item.externalId) return String(item.externalId);
+    if (platform === "google_ai") {
+      if (item.threadId) {
+        return `gai_t_${String(item.threadId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`;
+      }
+      if (item.href && window.AIArchiveAdapters && typeof window.AIArchiveAdapters.resolveStableGoogleAiId === "function") {
+        try {
+          const fullUrl = item.href.startsWith("http")
+            ? item.href
+            : `https://www.google.com${item.href.startsWith("/") ? "" : "/"}${item.href}`;
+          return window.AIArchiveAdapters.resolveStableGoogleAiId(fullUrl, null, null);
+        } catch (_) {}
+      }
+    }
+    return String(item.threadId || item.key || "");
+  }
+
+  async function batchBackupSidebarHistory(explicitAccountId = "", options = {}) {
     if (batchRunning) return { ok: false, reason: "already_running" };
     const adapter = window.AIArchiveAdapters && window.AIArchiveAdapters.getAdapterForUrl(location.href);
-    if (!adapter || adapter.platform !== "google_ai") {
-      return { ok: false, reason: "not_google_ai_page" };
+    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi"]);
+    if (!adapter || !supportedBatchPlatforms.has(adapter.platform)) {
+      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi）" };
     }
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
-    await ensureGoogleAiSidebarOpen(document);
-    const items = collectGoogleAiSidebarThreads(document);
+    const incrementalOnly = options.incrementalOnly !== false;
+    let items = [];
+    if (adapter.platform === "google_ai") {
+      await ensureGoogleAiSidebarOpen(document);
+      items = collectGoogleAiSidebarThreads(document);
+    } else if (
+      window.AIArchiveAdapters &&
+      typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
+    ) {
+      items = window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document);
+    }
 
     if (!items.length) {
-      return { ok: false, reason: "未找到左側歷史討論串，請先展開 Google AI 模式左側歷史紀錄側邊欄後再試。" };
+      return {
+        ok: false,
+        reason: `未找到 ${adapter.label} 左側歷史對話連結，請先展開左側歷史紀錄側邊欄後再試。`
+      };
     }
 
     batchRunning = true;
+    batchAbortRequested = false;
+    const archivedSet = incrementalOnly ? await fetchArchivedExternalIdsSet(adapter.platform, accountId) : new Set();
     const succeeded = [];
     const skipped = [];
     const failed = [];
+    let aborted = false;
 
     try {
       for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (!adapter.match(location.href)) {
-          failed.push({ label: item.label, reason: "頁面已離開 Google AI 模式，已中止批次備份" });
+        if (batchAbortRequested) {
+          aborted = true;
           break;
         }
+        const item = items[i];
+        if (!adapter.match(location.href)) {
+          failed.push({ label: item.label, reason: `頁面已離開 ${adapter.label}，已中止批次備份` });
+          break;
+        }
+
+        const expectedExternalId = resolveSidebarItemExternalId(adapter.platform, item);
+        if (incrementalOnly && expectedExternalId && archivedSet.has(expectedExternalId)) {
+          skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
+          emitBatchProgress({
+            platform: adapter.platform,
+            current: i + 1,
+            total: items.length,
+            label: item.label,
+            saved: succeeded.length,
+            skipped: skipped.length,
+            failed: failed.length,
+            aborted: false
+          });
+          continue;
+        }
+
         showSavedToast(`⏳ 批次備份中 [${i + 1}/${items.length}] ${item.label.slice(0, 18)}...`, "#1d4ed8");
+        emitBatchProgress({
+          platform: adapter.platform,
+          current: i + 1,
+          total: items.length,
+          label: item.label,
+          saved: succeeded.length,
+          skipped: skipped.length,
+          failed: failed.length,
+          aborted: false
+        });
+
         try {
-          await ensureGoogleAiSidebarOpen(document);
-          const targetEl = await findLiveGoogleAiThreadElement(document, item);
+          let targetEl = null;
+          if (adapter.platform === "google_ai") {
+            await ensureGoogleAiSidebarOpen(document);
+            targetEl = await findLiveGoogleAiThreadElement(document, item);
+          } else {
+            const freshItems =
+              window.AIArchiveAdapters && typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
+                ? window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document)
+                : [];
+            const matched = freshItems.find((x) => x.key === item.key || x.href === item.href);
+            targetEl = (matched && matched.el) || (item.el && item.el.isConnected ? item.el : null);
+          }
+
           if (!targetEl) {
-            failed.push({ label: item.label, reason: "側欄中已找不到該討論串項目" });
+            failed.push({ label: item.label, reason: "側欄中已找不到該對話項目" });
             continue;
           }
+
           const href = (targetEl.getAttribute && targetEl.getAttribute("href")) || "";
-          if (href && isNonAiSearchHref(href)) {
+          if (adapter.platform === "google_ai" && href && isNonAiSearchHref(href)) {
             skipped.push({ label: item.label, reason: "非 AI 模式討論串連結，已略過" });
             continue;
           }
+
           const prevUrl = location.href;
           targetEl.click();
-          await waitForGoogleAiThreadSettle(prevUrl, item.threadId);
-          if (!adapter.match(location.href)) {
-            failed.push({ label: item.label, reason: "點擊後離開 Google AI 模式，已中止批次備份" });
+          await waitForGoogleAiThreadSettle(prevUrl, item.threadId || item.externalId || "");
+          if (batchAbortRequested) {
+            aborted = true;
             break;
           }
+          if (!adapter.match(location.href)) {
+            failed.push({ label: item.label, reason: `點擊後離開 ${adapter.label}，已中止批次備份` });
+            break;
+          }
+
           const res = await captureAndSend(true, accountId);
           if (res && (res.ok || res.queued)) {
             const st = (res.result && res.result.status) || (res.queued ? "queued" : "saved");
@@ -768,6 +919,7 @@
               skipped.push({ label: item.label, reason: (res.result && res.result.reason) || "backend_skipped" });
             } else {
               succeeded.push({ label: item.label, status: st });
+              if (expectedExternalId) archivedSet.add(expectedExternalId);
             }
           } else {
             const reason = (res && (res.reason || res.error)) || "capture_failed";
@@ -782,10 +934,23 @@
         }
       }
 
-      const summaryText = `✓ 批次完成：成功 ${succeeded.length}、略過 ${skipped.length}、失敗 ${failed.length}（${accountId}）`;
-      showSavedToast(summaryText, failed.length ? "#b45309" : "#15803d");
+      const summaryPrefix = aborted ? "⏹ 已中止批次" : "✓ 批次完成";
+      const summaryText = `${summaryPrefix}：成功 ${succeeded.length}、略過 ${skipped.length}、失敗 ${failed.length}（${accountId}）`;
+      showSavedToast(summaryText, aborted || failed.length ? "#b45309" : "#15803d");
+      emitBatchProgress({
+        platform: adapter.platform,
+        current: items.length,
+        total: items.length,
+        label: summaryText,
+        saved: succeeded.length,
+        skipped: skipped.length,
+        failed: failed.length,
+        aborted
+      });
       return {
         ok: true,
+        aborted,
+        platform: adapter.platform,
         total: items.length,
         saved: succeeded.length,
         skippedCount: skipped.length,
@@ -797,7 +962,12 @@
       };
     } finally {
       batchRunning = false;
+      batchAbortRequested = false;
     }
+  }
+
+  async function batchBackupGoogleAiSidebar(explicitAccountId = "", options = {}) {
+    return batchBackupSidebarHistory(explicitAccountId, options);
   }
 
   function scheduleCapture() {
@@ -848,6 +1018,7 @@
         const platformExcluded = adapter ? excludedPlatforms.includes(adapter.platform) : false;
         const convKey = adapter && externalId ? `${adapter.platform}:${externalId}` : "";
         const conversationExcluded = Boolean(convKey && excludedConversations[convKey]);
+        const acctInfo = resolveAccountInfo(adapter);
         sendResponse({
           supported: !!adapter,
           platform: adapter ? adapter.platform : null,
@@ -856,7 +1027,12 @@
           externalId,
           platformExcluded,
           conversationExcluded,
-          detectedAccountId: adapter ? resolveAccountId(adapter) : "default"
+          detectedAccountId: acctInfo.accountId,
+          autoAccountId: acctInfo.autoAccountId,
+          manualAccountOverride: acctInfo.manualOverride,
+          accountSource: acctInfo.source,
+          supportsBatchSidebarBackup: Boolean(adapter && adapter.supportsBatchSidebarBackup),
+          batchRunning
         });
         return true;
       }
@@ -864,14 +1040,26 @@
         captureAndSend(true, msg.accountId || "").then(sendResponse);
         return true;
       }
-      if (msg && msg.type === "BATCH_BACKUP_GOOGLE_AI") {
-        batchBackupGoogleAiSidebar(msg.accountId || "").then(sendResponse);
+      if (msg && (msg.type === "BATCH_BACKUP_GOOGLE_AI" || msg.type === "BATCH_BACKUP_SIDEBAR")) {
+        batchBackupSidebarHistory(msg.accountId || "", {
+          incrementalOnly: msg.incrementalOnly !== false
+        }).then(sendResponse);
+        return true;
+      }
+      if (msg && msg.type === "ABORT_BATCH_BACKUP") {
+        batchAbortRequested = true;
+        sendResponse({ ok: true, aborting: batchRunning });
         return true;
       }
     });
   }
 
   if (typeof module !== "undefined" && module.exports) {
-    module.exports = { collectGoogleAiSidebarThreads, finalizeMessageAttachments, isExcludedTarget };
+    module.exports = {
+      collectGoogleAiSidebarThreads,
+      finalizeMessageAttachments,
+      isExcludedTarget,
+      resolveAccountInfo
+    };
   }
 })(typeof window !== "undefined" ? window : globalThis);

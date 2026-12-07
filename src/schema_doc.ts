@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { todayTaipei } from "./time.ts";
 
-export const ARCHIVE_SCHEMA_VERSION = 3;
+export const ARCHIVE_SCHEMA_VERSION = 4;
 
 export interface SchemaMigrationRecord {
   version: number;
@@ -26,6 +26,12 @@ export const SCHEMA_MIGRATIONS: SchemaMigrationRecord[] = [
     date: "2026-12-05",
     summary:
       "Lifetime Archival Edition: schema_version header, README_FOR_FUTURE_ME.md, bit-exact original images with WebP thumbs, raw official import vault (_imports_raw), multi-location SHA-256 backups, life_stages, people directory, notes channel, and Asia/Taipei date timeline.",
+  },
+  {
+    version: 4,
+    date: "2026-12-06",
+    summary:
+      "Scale & Ecosystem Edition: materialized messages.taipei_date index, people.is_self reclassification, assets.ocr_text/ocr_status, conversation_embeddings & related_conversation_ids, Calendar .ics support, zero-server offline_viewer.html, and local read-only MCP server.",
   },
 ];
 
@@ -84,6 +90,7 @@ export function generateFutureMeReadme(options?: {
 \`\`\`text
 AI_Archive/
 ├── README_FOR_FUTURE_ME.md          # 本說明文件（純文字 Markdown，UTF-8）
+├── offline_viewer.html              # 零伺服器離線瀏覽器（無需 Node.js，雙擊即可搜尋與閱讀封存）
 ├── archive.db                       # SQLite 3 索引與全文檢索資料庫（可刪除後用資料夾完整重建）
 ├── _audit_events.jsonl              # 附加式事件日誌（JSON Lines，完整記錄新增／修改／刪除時間，供重建還原）
 ├── _assets/                         # 圖片與附件（以原檔 SHA-256 雜湊去重儲存）
@@ -91,7 +98,7 @@ AI_Archive/
 │   └── thumbs/<sha256>.webp         # 選配衍生縮圖（不取代原檔）
 ├── _imports_raw/                    # 官方匯出原始壓縮檔保險庫（唯讀保存，留作未來重新解析）
 │   └── <platform>/<YYYY-MM-DD>_<sha256>.<ext>
-└── <platform>/                      # 各平台對話資料夾（如 chatgpt, claude, line, notes...）
+└── <platform>/                      # 各平台對話資料夾（如 chatgpt, claude, line, notes, calendar...）
     └── [<account_id>/]              # 多帳號時以子資料夾區分；單帳號直接放於平台層
         └── <YYYY-MM-DD>_<標題>_<短雜湊>/
             ├── conversation.md      # 人類直接可讀的 Markdown 對話全文（含 YAML 檔頭）
@@ -106,7 +113,7 @@ AI_Archive/
 - 編碼：**UTF-8**（不含 BOM）。
 - 檔頭（\`--- ... ---\` YAML Frontmatter）：
   - \`schema_version\`：格式版本（目前為 \`${schemaVersion}\`）。
-  - \`platform\`：來源平台代碼（如 \`chatgpt\`、\`claude\`、\`gemini\`、\`line\`、\`instagram\`、\`notes\` 等）。
+  - \`platform\`：來源平台代碼（如 \`chatgpt\`、\`claude\`、\`gemini\`、\`line\`、\`instagram\`、\`notes\`、\`calendar\` 等）。
   - \`account_id\`：帳號識別（預設 \`default\`）。
   - \`external_id\`：該對話在原平台的唯一 ID（或筆記檔案相對路徑雜湊）。
   - \`title\`：對話標題。
@@ -142,11 +149,12 @@ AI_Archive/
 
 ### 2.5 \`archive.db\`（SQLite 3 索引資料庫）
 - 標準 SQLite 3 格式（WAL 模式），主要資料表：
-  - \`conversations\`、\`messages\`、\`assets\`、\`audit_events\`
+  - \`conversations\`（含 \`related_conversation_ids\`）、\`messages\`（含 \`taipei_date\` 索引欄位）、\`assets\`（含 \`ocr_text\` / \`ocr_status\`）、\`audit_events\`
   - \`conversations_fts\`（unicode61）、\`conversations_fts_trigram\`（中文 3 字以上全文檢索）
+  - \`conversation_embeddings\`（選配本機語意向量索引）
   - \`raw_imports\`（原始官方匯出檔保險庫紀錄）
   - \`life_stages\`（人生階段日期區間）
-  - \`people\` / \`person_aliases\`（跨平台人物對照表）
+  - \`people\`（含 \`is_self\` 標記） / \`person_aliases\`（跨平台人物對照表）
   - \`maintenance_runs\`（自動備份、副本校驗與重建驗證紀錄）
   - \`adapter_events\`（收集健康監控事件）
   - \`schema_meta\`（資料庫架構版本與遷移紀錄）
@@ -155,17 +163,18 @@ AI_Archive/
 
 ## 3. 不靠這個程式如何讀取、驗證與還原
 
-1. **直接閱讀對話**：打開任何 \`<platform>/<對話資料夾>/conversation.md\`（可用任何文字編輯器、Markdown 閱讀器、VS Code 或 Obsidian 開啟）。
-2. **直接閱讀事件時間軸**：用任何文字編輯器或 \`jq\` 開啟 \`_audit_events.jsonl\`，即可查詢所有新增、編輯、刪除事件紀錄。
-3. **全文搜尋**：在終端機直接執行 \`rg "關鍵字" AI_Archive\`（ripgrep）或 \`grep -rn "關鍵字" AI_Archive\`，即可搜尋全部對話。
-4. **直接查詢 \`archive.db\`（不依賴 Node.js / \`node:sqlite\`）**：\`archive.db\` 是標準 SQLite 3 檔案，可直接用系統 \`sqlite3 archive.db\`、Python 內建 \`sqlite3\` 模組或 DB Browser for SQLite 讀取。
-5. **驗證備份檔案未損毀（位元腐化檢查）**：
+1. **零伺服器離線瀏覽器**：直接用任何現代瀏覽器雙擊開啟 \`AI_Archive/offline_viewer.html\`，不需啟動 Node.js 即可全文篩選與開啟 \`conversation.md\`。
+2. **直接閱讀對話**：打開任何 \`<platform>/<對話資料夾>/conversation.md\`（可用任何文字編輯器、Markdown 閱讀器、VS Code 或 Obsidian 開啟）。
+3. **直接閱讀事件時間軸**：用任何文字編輯器或 \`jq\` 開啟 \`_audit_events.jsonl\`，即可查詢所有新增、編輯、刪除事件紀錄。
+4. **全文搜尋**：在終端機直接執行 \`rg "關鍵字" AI_Archive\`（ripgrep）或 \`grep -rn "關鍵字" AI_Archive\`，即可搜尋全部對話。
+5. **直接查詢 \`archive.db\`（不依賴 Node.js / \`node:sqlite\`）**：\`archive.db\` 是標準 SQLite 3 檔案，可直接用系統 \`sqlite3 archive.db\`、Python 內建 \`sqlite3\` 模組或 DB Browser for SQLite 讀取。
+6. **驗證備份檔案未損毀（位元腐化檢查）**：
    - 使用 \`backup_manifest.json\` 中的 \`sha256\` 與系統內建工具比對：
      - Windows PowerShell：\`Get-FileHash <檔案路徑> -Algorithm SHA256\`
      - macOS / Linux：\`sha256sum <檔案路徑>\`
-6. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
+7. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
    - 演算法為標準 **AES-256-GCM**，金鑰派生使用 **scrypt**（參數 \`N=16384, r=8, p=1, keylen=32\`，salt 與 iv 與 authTag 皆以 base64 明文記載於封包 JSON 檔頭）。任何支援 AES-256-GCM 與 scrypt 的語言（Node.js、Python \`cryptography\`、OpenSSL）皆可獨立解密。
-7. **用現有程式從資料夾重建 \`archive.db\`**：
+8. **用現有程式從資料夾重建 \`archive.db\`**：
    - 即使刪除 \`archive.db\`，只要執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\` 與 \`_assets/\` 完整重建資料庫、事件日誌與全文檢索索引。
 
 ---
