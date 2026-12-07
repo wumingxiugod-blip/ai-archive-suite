@@ -25,6 +25,8 @@ function bumpSummary(summary: TakeoutSummarySink, status: string): void {
   else summary.skipped += 1;
 }
 
+const yieldEventLoop = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
 export function decodeHtmlEntities(str: string): string {
   return String(str || "")
     .replace(/&nbsp;/gi, " ")
@@ -717,6 +719,7 @@ export async function importGeminiAppsHtml(
   const groups = new Map<string, GeminiConvGroup>();
 
   for (let idx = 0; idx < cells.length; idx += 1) {
+    if (idx > 0 && idx % 200 === 0) await yieldEventLoop();
     const cell = cells[idx];
     const plainHead = decodeHtmlEntities(cell.leftHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
       .replace(/\u00a0/g, " ")
@@ -821,7 +824,10 @@ export async function importGeminiAppsHtml(
   }
 
   let importedAny = false;
+  let groupIdx = 0;
   for (const group of groups.values()) {
+    if (groupIdx > 0 && groupIdx % 25 === 0) await yieldEventLoop();
+    groupIdx += 1;
     // Sort chronologically: older timestamp first; tie-break by -origIndex (since HTML is newest-first)
     group.turns.sort((a, b) => {
       if (a.tsMs !== null && b.tsMs !== null && a.tsMs !== b.tsMs) {
@@ -916,6 +922,7 @@ export async function importAiModeHtml(
   const events: AiModeEvent[] = [];
 
   for (let idx = 0; idx < cells.length; idx += 1) {
+    if (idx > 0 && idx % 200 === 0) await yieldEventLoop();
     const cell = cells[idx];
     const plainHead = decodeHtmlEntities(cell.leftHtml.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, ""))
       .replace(/\u00a0/g, " ")
@@ -1132,7 +1139,10 @@ export async function importAiModeHtml(
   }
 
   let importedAny = false;
+  let dayIdx = 0;
   for (const [day, messages] of byDay.entries()) {
+    if (dayIdx > 0 && dayIdx % 25 === 0) await yieldEventLoop();
+    dayIdx += 1;
     if (messages.length === 0) continue;
     const firstTs = messages.find((m) => m.created_at)?.created_at || "";
     const lastTs = [...messages].reverse().find((m) => m.created_at)?.created_at || firstTs;
@@ -1871,7 +1881,10 @@ export async function importYouTubeFromTakeout(
     }
   }
 
+  let commentMonthIdx = 0;
   for (const [month, msgs] of commentsByMonth.entries()) {
+    if (commentMonthIdx > 0 && commentMonthIdx % 25 === 0) await yieldEventLoop();
+    commentMonthIdx += 1;
     if (msgs.length === 0) continue;
     msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
     const firstTs = msgs.find((m) => m.created_at)?.created_at || "";
@@ -1957,7 +1970,9 @@ export async function importYouTubeFromTakeout(
 
     const htmlText = await e.readText();
     const cells = splitTakeoutOuterCells(htmlText);
-    for (const cell of cells) {
+    for (let cellIdx = 0; cellIdx < cells.length; cellIdx += 1) {
+      if (cellIdx > 0 && cellIdx % 200 === 0) await yieldEventLoop();
+      const cell = cells[cellIdx];
       const tsInfo = extractTimestampMatchInHtml(cell.leftHtml);
       const ts = tsInfo.ts;
       const beforeTs = tsInfo.matchIndex >= 0 ? cell.leftHtml.slice(0, tsInfo.matchIndex) : cell.leftHtml;
@@ -1999,7 +2014,10 @@ export async function importYouTubeFromTakeout(
     }
   }
 
+  let watchDayIdx = 0;
   for (const [day, msgs] of watchByDay.entries()) {
+    if (watchDayIdx > 0 && watchDayIdx % 25 === 0) await yieldEventLoop();
+    watchDayIdx += 1;
     msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
     const firstTs = msgs.find((m) => m.created_at)?.created_at || "";
     const lastTs = [...msgs].reverse().find((m) => m.created_at)?.created_at || firstTs;
@@ -2017,7 +2035,10 @@ export async function importYouTubeFromTakeout(
     importedAny = true;
   }
 
+  let searchDayIdx = 0;
   for (const [day, msgs] of searchByDay.entries()) {
+    if (searchDayIdx > 0 && searchDayIdx % 25 === 0) await yieldEventLoop();
+    searchDayIdx += 1;
     msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
     const firstTs = msgs.find((m) => m.created_at)?.created_at || "";
     const lastTs = [...msgs].reverse().find((m) => m.created_at)?.created_at || firstTs;
@@ -2147,7 +2168,10 @@ export async function importGenericMyActivityHtml(
 
   const byDay = new Map<string, MessageInput[]>();
 
+  let processedCells = 0;
   for (let idx = cells.length - 1; idx >= 0; idx -= 1) {
+    if (processedCells > 0 && processedCells % 200 === 0) await yieldEventLoop();
+    processedCells += 1;
     const cell = cells[idx];
     const tsInfo = extractTimestampMatchInHtml(cell.leftHtml);
     const ts = tsInfo.ts;
@@ -2190,7 +2214,10 @@ export async function importGenericMyActivityHtml(
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, "_")
     .replace(/^_+|_+$/g, "") || "activity";
 
+  let dayIdx = 0;
   for (const [day, msgs] of byDay.entries()) {
+    if (dayIdx > 0 && dayIdx % 25 === 0) await yieldEventLoop();
+    dayIdx += 1;
     if (msgs.length === 0) continue;
     msgs.sort((a, b) => (a.created_at || "").localeCompare(b.created_at || ""));
     const firstTs = msgs.find((m) => m.created_at)?.created_at || "";
@@ -2376,7 +2403,10 @@ export async function importGoogleTakeoutZip(
   }
 
   // 5) My Activity HTML & whitelisted Activity/Gemini JSONs
+  let activityEntryIdx = 0;
   for (const e of entries) {
+    if (activityEntryIdx > 0 && activityEntryIdx % 25 === 0) await yieldEventLoop();
+    activityEntryIdx += 1;
     const norm = e.entryName.replace(/\\/g, "/");
     const low = norm.toLowerCase();
     const base = path.posix.basename(low);

@@ -803,6 +803,7 @@ export class ArchiveStorage {
   webp_quality: number;
   save_raw_json: boolean;
   schema_version: number;
+  is_read_only: boolean;
   lastIntegrityCheck: IntegrityCheckResult;
 
   private db: DatabaseSync;
@@ -817,6 +818,8 @@ export class ArchiveStorage {
     save_raw_json?: boolean;
     skip_readme_write?: boolean;
     skip_audit_log_write?: boolean;
+    skip_startup_integrity_check?: boolean;
+    read_only?: boolean;
   }) {
     this.archive_dir = path.resolve(options?.archive_dir || path.resolve(process.cwd(), "AI_Archive"));
     this.assets_dir = path.join(this.archive_dir, "_assets");
@@ -824,20 +827,51 @@ export class ArchiveStorage {
     this.audit_log_path = path.join(this.archive_dir, "_audit_events.jsonl");
     this.db_path = path.resolve(options?.db_path || path.join(this.archive_dir, "archive.db"));
     this.schema_version = ARCHIVE_SCHEMA_VERSION;
-    this.skip_audit_log_write = Boolean(options?.skip_audit_log_write);
-
-    fs.mkdirSync(this.archive_dir, { recursive: true });
-    fs.mkdirSync(this.assets_dir, { recursive: true });
-    fs.mkdirSync(path.dirname(this.db_path), { recursive: true });
+    this.is_read_only = Boolean(options?.read_only);
+    this.skip_audit_log_write = this.is_read_only || Boolean(options?.skip_audit_log_write);
 
     this.convert_images_to_webp = options?.convert_images_to_webp ?? true;
     this.keep_original_images = options?.keep_original_images ?? true;
     this.webp_quality = options?.webp_quality ?? 88;
     this.save_raw_json = options?.save_raw_json ?? true;
 
+    const getDbSize = (): number => {
+      try {
+        return fs.statSync(this.db_path).size;
+      } catch {
+        return 0;
+      }
+    };
+
+    if (this.is_read_only) {
+      if (!fs.existsSync(this.db_path)) {
+        throw new Error(`找不到封存資料庫：${this.db_path}`);
+      }
+      this.db = new DatabaseSync(this.db_path, { readOnly: true });
+      this.db.exec("PRAGMA busy_timeout=5000;");
+      this.lastIntegrityCheck = {
+        ok: true,
+        messages: ["skipped"],
+        checked_at: utcNowIso(),
+        db_size_bytes: getDbSize(),
+      };
+      return;
+    }
+
+    fs.mkdirSync(this.archive_dir, { recursive: true });
+    fs.mkdirSync(this.assets_dir, { recursive: true });
+    fs.mkdirSync(path.dirname(this.db_path), { recursive: true });
+
     this.db = new DatabaseSync(this.db_path);
     this.initDb();
-    this.lastIntegrityCheck = this.checkStartupIntegrity();
+    this.lastIntegrityCheck = options?.skip_startup_integrity_check
+      ? {
+          ok: true,
+          messages: ["skipped"],
+          checked_at: utcNowIso(),
+          db_size_bytes: getDbSize(),
+        }
+      : this.checkStartupIntegrity();
 
     if (!this.skip_audit_log_write) {
       this.backfillAuditLogIfNeeded();
@@ -1268,31 +1302,39 @@ export class ArchiveStorage {
       this.db.exec("ALTER TABLE audit_events ADD COLUMN last_seen_at TEXT NOT NULL DEFAULT '';");
     }
 
-    // Batched backfill of messages.taipei_date for pre-v4 databases
-    const selectBlank = this.db.prepare(
-      `SELECT m.id, m.created_at, m.first_seen_at, c.created_at AS conv_created_at
-       FROM messages m
-       JOIN conversations c ON c.id = m.conversation_id
-       WHERE m.taipei_date = ''
-       LIMIT 2000`
-    );
-    const updateDate = this.db.prepare("UPDATE messages SET taipei_date = ? WHERE id = ?");
-    for (let rounds = 0; rounds < 500; rounds += 1) {
-      const batch = selectBlank.all() as Array<Record<string, unknown>>;
-      if (batch.length === 0) break;
-      this.db.exec("BEGIN IMMEDIATE;");
-      try {
-        for (const r of batch) {
-          const effTs = String(r.created_at || r.first_seen_at || r.conv_created_at || "");
-          const td = toTaipeiDate(effTs) || "0000-00-00";
-          updateDate.run(td, Number(r.id));
+    // Linear primary-key cursor backfill of messages.taipei_date for pre-v4 databases
+    const hasBlankTaipeiDate = this.db
+      .prepare("SELECT 1 FROM messages WHERE taipei_date = '' LIMIT 1")
+      .get();
+    if (hasBlankTaipeiDate) {
+      const selectBlank = this.db.prepare(
+        `SELECT m.id, m.created_at, m.first_seen_at, c.created_at AS conv_created_at
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.id > ? AND m.taipei_date = ''
+         ORDER BY m.id ASC
+         LIMIT 2000`
+      );
+      const updateDate = this.db.prepare("UPDATE messages SET taipei_date = ? WHERE id = ?");
+      let lastId = 0;
+      while (true) {
+        const batch = selectBlank.all(lastId) as Array<Record<string, unknown>>;
+        if (batch.length === 0) break;
+        this.db.exec("BEGIN IMMEDIATE;");
+        try {
+          for (const r of batch) {
+            const effTs = String(r.created_at || r.first_seen_at || r.conv_created_at || "");
+            const td = toTaipeiDate(effTs) || "0000-00-00";
+            updateDate.run(td, Number(r.id));
+          }
+          this.db.exec("COMMIT;");
+        } catch (err) {
+          this.db.exec("ROLLBACK;");
+          throw err;
         }
-        this.db.exec("COMMIT;");
-      } catch (err) {
-        this.db.exec("ROLLBACK;");
-        throw err;
+        lastId = Number(batch[batch.length - 1].id);
+        if (batch.length < 2000) break;
       }
-      if (batch.length < 2000) break;
     }
   }
 
@@ -1669,6 +1711,7 @@ export class ArchiveStorage {
   }
 
   async upsertConversation(params: UpsertConversationParams): Promise<UpsertResult> {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     const platformKey =
       (params.platform || "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") ||
       "unknown";
@@ -3067,6 +3110,7 @@ export class ArchiveStorage {
     convId: number,
     reason?: string
   ): (StoredConversation & { events: AuditEvent[] }) | null {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     const existing = this.getConversation(convId);
     if (!existing) return null;
     if (!existing.is_deleted) {
@@ -3266,6 +3310,7 @@ export class ArchiveStorage {
   }
 
   restoreConversation(convId: number): (StoredConversation & { events: AuditEvent[] }) | null {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     const existing = this.getConversation(convId);
     if (!existing) return null;
     if (existing.is_deleted) {
@@ -4797,6 +4842,7 @@ export class ArchiveStorage {
     speaker_names: string[];
     is_self: boolean;
   }): { updated_messages: number; updated_conversations: number } {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     const platform = String(input.platform || "").trim().toLowerCase();
     const names = Array.from(
       new Set(
@@ -5183,7 +5229,7 @@ export class ArchiveStorage {
                FROM messages m
                JOIN conversations c ON c.id = m.conversation_id
                WHERE ${whereSql}
-               ORDER BY m.taipei_date ASC, COALESCE(NULLIF(m.created_at, ''), m.first_seen_at) ASC, m.conversation_id ASC, m.seq ASC
+               ORDER BY COALESCE(unixepoch(COALESCE(NULLIF(m.created_at, ''), m.first_seen_at), 'subsec'), 0) ASC, COALESCE(NULLIF(m.created_at, ''), m.first_seen_at) ASC, m.conversation_id ASC, m.seq ASC
                LIMIT ? OFFSET ?`
             )
             .all(...params, limit, offset) as Array<Record<string, unknown>>)
@@ -5594,6 +5640,7 @@ export class ArchiveStorage {
     merged_message_count: number;
     added_messages: number;
   } {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     if (sourceId === targetId) {
       throw new Error("來源與目標對話不可相同。");
     }
@@ -5790,6 +5837,7 @@ export class ArchiveStorage {
   // ==================== P3-5: Duplicate / Similar Conversation Detection & Linking ====================
 
   linkRelatedConversations(idA: number, idB: number): { id_a: number; id_b: number; related_a: number[]; related_b: number[] } {
+    if (this.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
     if (idA === idB) throw new Error("無法將對話與自身關聯。");
     const rowA = this.db
       .prepare("SELECT id, related_conversation_ids_json FROM conversations WHERE id = ?")
@@ -6170,6 +6218,10 @@ export class ArchiveStorage {
   // ==================== P3-6: Analytics & Activity Heatmap ====================
 
   getAnalytics(options?: { start_date?: string; end_date?: string }): {
+    total_messages: number;
+    total_self_messages: number;
+    total_chars: number;
+    total_self_chars: number;
     daily_heatmap: Array<{ date: string; messages: number; self_messages: number; self_chars: number }>;
     by_channel: Array<{ channel_type: ChannelType; conversations: number; messages: number }>;
     by_platform: Array<{ platform: string; label: string; conversations: number; messages: number }>;
@@ -6188,6 +6240,18 @@ export class ArchiveStorage {
       params.push(options.end_date);
     }
     const whereSql = clauses.join(" AND ");
+
+    const totalsRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total_messages,
+                COALESCE(SUM(CASE WHEN m.role = 'user' THEN 1 ELSE 0 END), 0) AS total_self_messages,
+                COALESCE(SUM(LENGTH(m.content_md)), 0) AS total_chars,
+                COALESCE(SUM(CASE WHEN m.role = 'user' THEN LENGTH(m.content_md) ELSE 0 END), 0) AS total_self_chars
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE ${whereSql}`
+      )
+      .get(...params) as Record<string, unknown> | undefined;
 
     const dayRows = this.db
       .prepare(
@@ -6265,6 +6329,10 @@ export class ArchiveStorage {
     }
 
     return {
+      total_messages: Number(totalsRow?.total_messages || 0),
+      total_self_messages: Number(totalsRow?.total_self_messages || 0),
+      total_chars: Number(totalsRow?.total_chars || 0),
+      total_self_chars: Number(totalsRow?.total_self_chars || 0),
       daily_heatmap: dayRows.map((r) => ({
         date: String(r.day_date || ""),
         messages: Number(r.messages || 0),

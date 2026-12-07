@@ -16,6 +16,7 @@ import {
   encryptSensitiveSubset,
   hashFileStream,
   runDirectoryMirrorBackup,
+  streamArchiveBackupZip,
   verifyBackupReplica,
   verifyEncryptedBackupDecrypt,
 } from "../src/backup.ts";
@@ -2053,7 +2054,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       if (fs.existsSync(f)) fs.unlinkSync(f);
     }
 
-    const rb = await rebuildDatabaseFromArchiveDir(dir, dbPath);
+    const rb = await rebuildDatabaseFromArchiveDir(dir, { targetDbPath: dbPath });
     assert.equal(rb.ok, true);
     assert.equal(rb.conversations_rebuilt, 2);
     assert.equal(rb.messages_rebuilt, 4);
@@ -2143,7 +2144,9 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       messages: [{ role: "user", content: "Old message", created_at: oldIso }],
     });
     // Backdate last_seen_at so staleness check sees 30 days since last collection
-    storage.db.prepare("UPDATE conversations SET last_seen_at = ? WHERE external_id = ?").run(oldIso, "stale-claude-1");
+    const rawDb = new DatabaseSync(storage.db_path);
+    rawDb.prepare("UPDATE conversations SET last_seen_at = ? WHERE external_id = ?").run(oldIso, "stale-claude-1");
+    rawDb.close();
 
     await storage.upsertConversation({
       platform: "chatgpt",
@@ -2831,7 +2834,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
 
     // Verify mirrored replica passes full SHA-256 bit-rot verification
     const verify = await verifyBackupReplica(mirrorDir);
-    assert.equal(verify.ok, true, `Mirror replica verify failed: ${JSON.stringify(verify.mismatched)}`);
+    assert.equal(verify.ok, true, `Mirror replica verify failed: ${JSON.stringify(verify.corrupted_files)}`);
 
     storage.close();
   });
@@ -3483,7 +3486,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
     assert.equal(detail.messages.length, 4, "2 turns sorted chronologically => 4 messages");
     assert.ok(detail.messages[0].content_md.includes("Analyze revenue trends"), "Earlier turn must come first");
     assert.ok(detail.messages[2].content_md.includes("Draft Q4 executive summary"));
-    assert.ok(detail.messages[3].citations.some((c) => c.url === "https://docs.google.com/document/d/abc"));
+    assert.ok(detail.messages[3].citations?.some((c) => c.url === "https://docs.google.com/document/d/abc"));
 
     // 2) Inside a Takeout ZIP with sibling image attachment
     const pngBytes = await sharp({
@@ -3580,7 +3583,7 @@ describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A
       `Expected system turn_last_modified timestamp, got ${realDetail.messages[1].created_at}`
     );
     assert.ok(
-      realDetail.messages[1].citations.some(
+      realDetail.messages[1].citations?.some(
         (c) => c.title === "Why I Love Genshin Impact" && c.url === "https://docs.google.com/presentation/d/genshin123/edit"
       ),
       `Expected citation display_text title, got ${JSON.stringify(realDetail.messages[1].citations)}`
@@ -4042,7 +4045,7 @@ describe("ChatGPT Official Export ZIP (.dat assets, sharded JSONs, thoughts, met
     assert.equal(imp.skipped, 0);
     assert.deepEqual(imp.platforms_detected, ["chatgpt"]);
 
-    const listed = storage.listConversations({ platform: "chatgpt", accountId: "wumingxiu" });
+    const listed = storage.listConversations({ platform: "chatgpt", account_id: "wumingxiu" });
     assert.equal(listed.total, 2);
     const c1Meta = listed.items.find((it) => it.external_id === "cgpt-shard-conv-1")!;
     const c1 = storage.getConversation(c1Meta.id)!;
@@ -4772,17 +4775,20 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
     // Mark "我的名字" as is_self = true in people directory, and "王小明" as third-party
     const selfPerson = storage.createPerson({
       display_name: "我的名字",
-      relation: "本人",
-      aliases: [{ platform: "line", name: "我的名字" }],
+      note: "本人",
+      aliases: [{ platform: "line", speaker_name: "我的名字" }],
       is_self: true,
     });
     assert.equal(selfPerson.is_self, true);
-    storage.createPerson({
+    assert.equal(selfPerson.aliases.length, 1);
+    assert.equal(selfPerson.aliases[0].speaker_name, "我的名字");
+    const otherPerson = storage.createPerson({
       display_name: "王小明",
-      relation: "同事",
-      aliases: [{ platform: "line", name: "王小明" }],
+      note: "同事",
+      aliases: [{ platform: "line", speaker_name: "王小明" }, { platform: "discord", speaker_name: "xiaoming_tw" }],
       is_self: false,
     });
+    assert.equal(otherPerson.aliases.length, 2);
 
     // Reclassify self messages across archive
     const reclass = storage.reclassifySelfSpeaker({
@@ -4794,13 +4800,17 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
     const afterReclass = storage.getConversation(convA.id)!;
     assert.equal(afterReclass.messages[0].role, "user");
 
-    // Privacy redaction MUST NOT redact is_self person's name, while redacting third-party 王小明
-    const people = storage.listPeople().filter((p) => !p.is_self);
-    const redacted = redactPrivacyText("我的名字跟王小明說 hello@example.com @alice_dev", {
-      thirdPartyNames: people.flatMap((p) => [p.display_name, ...p.aliases.map((a) => a.name)]),
+    // Privacy redaction MUST NOT redact is_self person's name, while redacting third-party 王小明 & aliases
+    const thirdPartyNames = storage.getThirdPartyPrivacyNames();
+    assert.ok(thirdPartyNames.includes("王小明"), "Third-party display name must be included");
+    assert.ok(thirdPartyNames.includes("xiaoming_tw"), "Third-party alias speaker_name must be included");
+    assert.ok(!thirdPartyNames.includes("我的名字"), "is_self person must be excluded from getThirdPartyPrivacyNames()");
+    const redacted = redactPrivacyText("我的名字跟王小明 (xiaoming_tw) 說 hello@example.com @alice_dev", {
+      thirdPartyNames,
     });
     assert.ok(redacted.includes("我的名字"), "Self name must not be redacted");
     assert.ok(!redacted.includes("王小明"), "Third-party name must be redacted");
+    assert.ok(!redacted.includes("xiaoming_tw"), "Third-party alias must be redacted");
     assert.ok(redacted.includes("[PERSON_1]"));
     assert.ok(redacted.includes("[EMAIL]"));
     assert.ok(redacted.includes("[ACCOUNT]"));
@@ -4812,7 +4822,7 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
       title: "[LINE] 與小明(新名稱)的聊天記錄",
       source_type: "import",
       messages: [
-        { role: "other", author_name: "小明(新名稱)", content: "我換暱稱了", created_at: "2026-05-04T02:00:00Z" },
+        { role: "other", speaker: "小明(新名稱)", content: "我換暱稱了", created_at: "2026-05-04T02:00:00Z" },
       ],
     });
     const mergeRes = storage.mergeConversations(convBRes.conversation_id!, convA.id);
@@ -4878,7 +4888,10 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
     assert.equal(intRes.ok, true);
     const rebRes = await verifyArchiveRebuildAsync(storage);
     assert.equal(rebRes.ok, true);
-    assert.equal(rebRes.live_conversations, rebRes.rebuilt_conversations);
+    assert.equal(rebRes.live.active_conversations, rebRes.rebuilt.active_conversations);
+    assert.ok(rebRes.live.active_conversations >= 2);
+    assert.equal(rebRes.live.active_messages, rebRes.rebuilt.active_messages);
+    assert.ok(rebRes.live.active_messages >= 2);
 
     // P1-4: Mirror backup DB policy ("skip" vs "always") + orphan archive (never hard-delete)
     const orphanRel = "stale_orphan_file.txt";
@@ -4908,6 +4921,7 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
     assert.equal(mAlways.ok, true);
     assert.equal(mAlways.db_snapshot_skipped, false);
     assert.equal(fs.existsSync(path.join(mirrorDir, "archive.db")), true);
+    assert.equal(fs.existsSync(path.join(mirrorDir, "offline_viewer.html")), true, "Mirror backup must automatically refresh and copy offline_viewer.html");
 
     storage.close();
   });
@@ -5139,11 +5153,25 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
     };
 
     try {
-      // 1) Duplicate detection + relate
+      // 1) Duplicate detection + relate (including 404 for nonexistent ID)
       const dupResp = await fetch(`${base}/api/maintenance/duplicates`, { headers: authHeaders });
       assert.equal(dupResp.status, 200);
-      const dupJson = (await dupResp.json()) as { items: Array<{ a: { id: number }; b: { id: number } }> };
+      const dupJson = (await dupResp.json()) as {
+        items: Array<{
+          reason: string;
+          similarity: number;
+          conversations: Array<{ id: number; platform: string; title: string; message_count: number }>;
+        }>;
+      };
       assert.ok(dupJson.items.length >= 1);
+      const matchingPair = dupJson.items.find(
+        (pair) =>
+          Array.isArray(pair.conversations) &&
+          pair.conversations.length === 2 &&
+          pair.conversations.some((c) => c.id === cNormal.conversation_id!) &&
+          pair.conversations.some((c) => c.id === cSimilar.conversation_id!)
+      );
+      assert.ok(matchingPair, `Expected duplicate pair containing #${cNormal.conversation_id} and #${cSimilar.conversation_id}`);
 
       const relResp = await fetch(`${base}/api/conversations/${cNormal.conversation_id!}/relate`, {
         method: "POST",
@@ -5157,17 +5185,33 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
         )
       );
 
-      // 2) Analytics endpoint
+      const relMissing = await fetch(`${base}/api/conversations/999999/relate`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ related_id: cNormal.conversation_id! }),
+      });
+      assert.equal(relMissing.status, 404);
+
+      // 2) Analytics endpoint (top-level totals + daily_heatmap.messages)
       const anaResp = await fetch(`${base}/api/stats/analytics`, { headers: authHeaders });
       assert.equal(anaResp.status, 200);
       const anaJson = (await anaResp.json()) as {
-        daily_heatmap: unknown[];
+        total_messages: number;
+        total_self_messages: number;
+        total_chars: number;
+        total_self_chars: number;
+        daily_heatmap: Array<{ date: string; messages: number; self_messages: number; self_chars: number }>;
         by_platform: Array<{ conversations: number }>;
         total_days_active: number;
       };
       const totalConvs = anaJson.by_platform.reduce((acc, p) => acc + p.conversations, 0);
       assert.ok(totalConvs >= 4);
+      assert.ok(anaJson.total_messages > 0);
+      assert.ok(anaJson.total_self_messages > 0);
+      assert.ok(anaJson.total_chars > 0);
+      assert.ok(anaJson.total_self_chars > 0);
       assert.ok(anaJson.daily_heatmap.length >= 1);
+      assert.ok(anaJson.daily_heatmap[0].messages > 0);
       assert.ok(anaJson.total_days_active >= 1);
 
       // 3) Settings rejects non-loopback embedding_endpoint with 400
@@ -5218,10 +5262,197 @@ describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offli
       const searchJson = (await searchApi.json()) as { mode: string; hits: unknown[] };
       assert.equal(searchJson.mode, "fts_only");
       assert.ok(searchJson.hits.length >= 1);
+
+      // 8) HTTP Merge API in BOTH directions ({ source_id } and { target_id }) + 404 on missing ID
+      const mTargetA = await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "http-merge-target-a",
+        title: "Merge Target A",
+        source_type: "web",
+        messages: [{ role: "user", content: "Target A message", created_at: "2026-07-05T01:00:00Z" }],
+      });
+      const mSourceA = await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "http-merge-source-a",
+        title: "Merge Source A",
+        source_type: "web",
+        messages: [{ role: "user", content: "Source A message", created_at: "2026-07-05T01:05:00Z" }],
+      });
+      const mergeDir1 = await fetch(`${base}/api/conversations/${mTargetA.conversation_id!}/merge`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ source_id: mSourceA.conversation_id! }),
+      });
+      assert.equal(mergeDir1.status, 200);
+      const mergeDir1Json = (await mergeDir1.json()) as { target_id: number; source_id: number; added_messages: number };
+      assert.equal(mergeDir1Json.target_id, mTargetA.conversation_id!);
+      assert.equal(mergeDir1Json.source_id, mSourceA.conversation_id!);
+      assert.equal(mergeDir1Json.added_messages, 1);
+      assert.equal(storage.getConversation(mTargetA.conversation_id!)!.is_deleted, false);
+      assert.equal(storage.getConversation(mTargetA.conversation_id!)!.messages.length, 2);
+      assert.equal(storage.getConversation(mSourceA.conversation_id!)!.is_deleted, true);
+
+      const mTargetB = await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "http-merge-target-b",
+        title: "Merge Target B",
+        source_type: "web",
+        messages: [{ role: "user", content: "Target B message", created_at: "2026-07-06T01:00:00Z" }],
+      });
+      const mSourceB = await storage.upsertConversation({
+        platform: "chatgpt",
+        external_id: "http-merge-source-b",
+        title: "Merge Source B",
+        source_type: "web",
+        messages: [{ role: "user", content: "Source B message", created_at: "2026-07-06T01:05:00Z" }],
+      });
+      const mergeDir2 = await fetch(`${base}/api/conversations/${mSourceB.conversation_id!}/merge`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ target_id: mTargetB.conversation_id! }),
+      });
+      assert.equal(mergeDir2.status, 200);
+      const mergeDir2Json = (await mergeDir2.json()) as { target_id: number; source_id: number; added_messages: number };
+      assert.equal(mergeDir2Json.target_id, mTargetB.conversation_id!);
+      assert.equal(mergeDir2Json.source_id, mSourceB.conversation_id!);
+      assert.equal(storage.getConversation(mTargetB.conversation_id!)!.is_deleted, false);
+      assert.equal(storage.getConversation(mTargetB.conversation_id!)!.messages.length, 2);
+      assert.equal(storage.getConversation(mSourceB.conversation_id!)!.is_deleted, true);
+
+      const mergeMissing = await fetch(`${base}/api/conversations/999999/merge`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ source_id: mTargetB.conversation_id! }),
+      });
+      assert.equal(mergeMissing.status, 404);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       storage.close();
     }
+  });
+
+  it("Round 2: true read-only ArchiveStorage & MCP, same-day cross-timezone timeline pagination, ZIP backup offline viewer sync, and no stale public/assets/aistudio/*.md", async () => {
+    // 1) Ensure public/assets/aistudio contains zero .md files
+    const aistudioAssetsDir = path.join(PROJECT_ROOT, "public", "assets", "aistudio");
+    if (fs.existsSync(aistudioAssetsDir)) {
+      const mdFiles = fs.readdirSync(aistudioAssetsDir).filter((f) => f.toLowerCase().endsWith(".md"));
+      assert.deepEqual(mdFiles, [], `Stale markdown files found in public/assets/aistudio: ${mdFiles.join(", ")}`);
+    }
+
+    const rootDir = makeTempDir("ai-archive-v31-r2-");
+    const archiveDir = path.join(rootDir, "archive");
+    const missingDir = path.join(rootDir, "does-not-exist");
+
+    // 2) read_only on missing DB must throw and NOT create directory
+    assert.throws(
+      () => new ArchiveStorage({ archive_dir: missingDir, read_only: true }),
+      /找不到封存資料庫/
+    );
+    assert.equal(fs.existsSync(missingDir), false);
+
+    // 3) Seed same-day mixed timezone timestamps (Z vs +08:00) for cross-page timeline ordering
+    const rw = new ArchiveStorage({
+      archive_dir: archiveDir,
+      save_raw_json: true,
+      skip_startup_integrity_check: true,
+    });
+    assert.deepEqual(rw.lastIntegrityCheck.messages, ["skipped"]);
+
+    // Chronological order on 2026-08-10 (Taipei):
+    //   m1: 2026-08-10T09:00:00+08:00 == 2026-08-10T01:00:00Z (EARLIEST)
+    //   m2: 2026-08-10T02:00:00Z      == 2026-08-10T10:00:00+08:00 (LATER, though lexicographically '02' < '09')
+    const cTz1 = await rw.upsertConversation({
+      platform: "line",
+      external_id: "tz-order-1",
+      title: "Taipei Offset Chat",
+      source_type: "import",
+      messages: [{ role: "user", content: "Morning 09:00 Taipei", created_at: "2026-08-10T09:00:00+08:00" }],
+    });
+    const cTz2 = await rw.upsertConversation({
+      platform: "chatgpt",
+      external_id: "tz-order-2",
+      title: "UTC Z Chat",
+      source_type: "web",
+      messages: [{ role: "user", content: "Morning 10:00 Taipei (02:00Z)", created_at: "2026-08-10T02:00:00Z" }],
+    });
+
+    const page1 = rw.getTimelineMessages({ start_date: "2026-08-10", end_date: "2026-08-10", limit: 1, offset: 0 });
+    const page2 = rw.getTimelineMessages({ start_date: "2026-08-10", end_date: "2026-08-10", limit: 1, offset: 1 });
+    assert.equal(page1.items.length, 1);
+    assert.equal(page2.items.length, 1);
+    assert.equal(page1.items[0].content_md, "Morning 09:00 Taipei");
+    assert.equal(page2.items[0].content_md, "Morning 10:00 Taipei (02:00Z)");
+
+    // 4) ZIP backup automatically refreshes offline_viewer.html even if not previously created
+    const viewerPath = path.join(archiveDir, "offline_viewer.html");
+    if (fs.existsSync(viewerPath)) fs.unlinkSync(viewerPath);
+    const zipPath = path.join(rootDir, "backup.zip");
+    const ws = fs.createWriteStream(zipPath);
+    const zipRes = await streamArchiveBackupZip(rw, ws);
+    await new Promise<void>((resolve, reject) => {
+      ws.on("finish", () => resolve());
+      ws.on("error", reject);
+      ws.end();
+    });
+    assert.equal(fs.existsSync(viewerPath), true, "streamArchiveBackupZip must regenerate offline_viewer.html");
+    assert.ok(
+      zipRes.manifest.files.some((f) => f.path === "offline_viewer.html"),
+      "ZIP backup manifest must include offline_viewer.html"
+    );
+
+    // 5) Test linear cursor backfill of blank taipei_date rows on re-open
+    const dbPath = rw.db_path;
+    rw.close();
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec("UPDATE messages SET taipei_date = ''");
+    rawDb.close();
+    const rwBackfill = new ArchiveStorage({ archive_dir: archiveDir, skip_startup_integrity_check: true });
+    const afterBackfill = rwBackfill.getTimelineMessages({ start_date: "2026-08-10", end_date: "2026-08-10" });
+    assert.equal(afterBackfill.total, 2, "Cursor backfill must restore all blank taipei_date rows");
+    rwBackfill.close();
+
+    // 6) Open true read-only storage & verify MCP queries work while writes throw
+    const ro = new ArchiveStorage({
+      archive_dir: archiveDir,
+      read_only: true,
+      skip_readme_write: true,
+      skip_audit_log_write: true,
+    });
+    assert.equal(ro.is_read_only, true);
+    assert.equal(ro.listConversations({}).total, 2);
+    assert.equal(ro.getAnalytics().total_messages, 2);
+
+    const mcpResp = handleMcpRequest(ro, {
+      jsonrpc: "2.0",
+      id: 99,
+      method: "tools/call",
+      params: { name: "archive_search", arguments: { query: "Taipei" } },
+    })!;
+    const mcpData = JSON.parse(
+      (mcpResp.result as { content: Array<{ text: string }> }).content[0].text
+    ) as { hits: Array<{ conversation_id: number }> };
+    assert.ok(mcpData.hits.length >= 1);
+
+    await assert.rejects(
+      () =>
+        ro.upsertConversation({
+          platform: "chatgpt",
+          external_id: "ro-fail",
+          title: "Should Fail",
+          source_type: "web",
+          messages: [{ role: "user", content: "nope" }],
+        }),
+      /read-only/i
+    );
+    assert.throws(() => ro.softDeleteConversation(cTz1.conversation_id!), /read-only/i);
+    assert.throws(() => ro.restoreConversation(cTz1.conversation_id!), /read-only/i);
+    assert.throws(() => ro.mergeConversations(cTz1.conversation_id!, cTz2.conversation_id!), /read-only/i);
+    assert.throws(() => ro.linkRelatedConversations(cTz1.conversation_id!, cTz2.conversation_id!), /read-only/i);
+    assert.throws(
+      () => ro.reclassifySelfSpeaker({ platform: "line", speaker_names: ["Me"], is_self: true }),
+      /read-only/i
+    );
+    ro.close();
   });
 });
 

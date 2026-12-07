@@ -958,14 +958,11 @@ export function createApp(options?: {
       return;
     }
     try {
-      const merged = storage.mergeConversations(targetId, sourceId);
-      if (!merged) {
-        res.status(404).json({ detail: "找不到來源或目標對話" });
-        return;
-      }
+      const merged = storage.mergeConversations(sourceId, targetId);
       res.json({ status: "merged", ...merged });
     } catch (err) {
-      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("找不到") ? 404 : 400).json({ detail: msg });
     }
   });
 
@@ -977,12 +974,13 @@ export function createApp(options?: {
       res.status(400).json({ detail: "請提供有效的 related_id" });
       return;
     }
-    const ok = storage.linkRelatedConversations(id, relatedId);
-    if (!ok) {
-      res.status(404).json({ detail: "找不到指定的對話" });
-      return;
+    try {
+      const linked = storage.linkRelatedConversations(id, relatedId);
+      res.json({ status: "related", conversation_id: id, related_id: relatedId, ...linked });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("找不到") ? 404 : 400).json({ detail: msg });
     }
-    res.json({ status: "related", conversation_id: id, related_id: relatedId });
   });
 
   app.delete("/api/conversations/:id", requireApiToken, (req, res) => {

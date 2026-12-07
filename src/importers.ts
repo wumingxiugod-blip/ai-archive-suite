@@ -1107,7 +1107,9 @@ async function importLineText(
   let firstTs = "";
   let lastTs = "";
 
-  for (const rawLine of lines) {
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    if (lineIdx > 0 && lineIdx % 500 === 0) await yieldEventLoop();
+    const rawLine = lines[lineIdx];
     const line = rawLine.replace(/\r?\n$/, "");
     const dm = LINE_DATE_RE.exec(line.trim());
     if (dm?.groups) {
@@ -1871,7 +1873,9 @@ async function importChatGpt(
   zipFilesByBase?: Map<string, ZipStreamEntry>,
   zipCtx?: ChatGptZipContext
 ): Promise<void> {
-  for (const item of items) {
+  for (let itemIdx = 0; itemIdx < items.length; itemIdx += 1) {
+    if (itemIdx > 0 && itemIdx % 25 === 0) await yieldEventLoop();
+    const item = items[itemIdx];
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const conv = item as Record<string, unknown>;
     if (!("mapping" in conv)) continue;
@@ -2254,7 +2258,9 @@ async function importClaude(
   accountId: string,
   summary: ImportSummary
 ): Promise<void> {
-  for (const item of items) {
+  for (let itemIdx = 0; itemIdx < items.length; itemIdx += 1) {
+    if (itemIdx > 0 && itemIdx % 25 === 0) await yieldEventLoop();
+    const item = items[itemIdx];
     if (!item || typeof item !== "object") continue;
     const conv = item as Record<string, unknown>;
     const cid = String(conv.uuid || "");
@@ -2334,7 +2340,9 @@ async function importDeepSeek(
   accountId: string,
   summary: ImportSummary
 ): Promise<void> {
-  for (const item of items) {
+  for (let itemIdx = 0; itemIdx < items.length; itemIdx += 1) {
+    if (itemIdx > 0 && itemIdx % 25 === 0) await yieldEventLoop();
+    const item = items[itemIdx];
     if (!item || typeof item !== "object") continue;
     const conv = item as Record<string, unknown>;
     const cid = String(conv.id || "");
@@ -2821,6 +2829,7 @@ async function importGeminiTakeout(
   summary: ImportSummary
 ): Promise<void> {
   for (let idx = 0; idx < items.length; idx++) {
+    if (idx > 0 && idx % 25 === 0) await yieldEventLoop();
     const rawEntry = items[idx];
     if (!rawEntry || typeof rawEntry !== "object") continue;
     const entry = rawEntry as Record<string, unknown>;

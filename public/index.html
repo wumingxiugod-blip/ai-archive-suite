@@ -2140,11 +2140,12 @@
         if (!res.ok) return;
         const a = await res.json();
         const daily = a.daily_heatmap || [];
-        const maxDay = Math.max(1, ...daily.map(d => d.count));
+        const maxDay = Math.max(1, ...daily.map(d => Number(d.messages ?? d.count ?? 0)));
         const heatCells = daily.slice(-180).map(d => {
-          const ratio = d.count / maxDay;
-          const lvl = d.count === 0 ? "" : ratio > 0.75 ? "heat-l4" : ratio > 0.45 ? "heat-l3" : ratio > 0.2 ? "heat-l2" : "heat-l1";
-          return `<span class="heat-cell ${lvl}" title="${escapeHtml(d.date)}：${d.count} 則訊息"></span>`;
+          const cnt = Number(d.messages ?? d.count ?? 0);
+          const ratio = cnt / maxDay;
+          const lvl = cnt === 0 ? "" : ratio > 0.75 ? "heat-l4" : ratio > 0.45 ? "heat-l3" : ratio > 0.2 ? "heat-l2" : "heat-l1";
+          return `<span class="heat-cell ${lvl}" title="${escapeHtml(d.date)}：${cnt} 則訊息"></span>`;
         }).join("");
 
         const platMax = Math.max(1, ...(a.by_platform || []).map(p => p.messages));
@@ -2191,10 +2192,12 @@
         }
         box.innerHTML = "";
         items.forEach(pair => {
+          const convs = Array.isArray(pair.conversations) ? pair.conversations : [];
+          const a = pair.conv_a || convs[0];
+          const b = pair.conv_b || convs[1];
+          if (!a || !b) return;
           const row = document.createElement("div");
           row.className = "alert-card";
-          const a = pair.conv_a;
-          const b = pair.conv_b;
           row.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
@@ -2233,7 +2236,9 @@
           });
           box.appendChild(row);
         });
-      } catch (_) {}
+      } catch (err) {
+        box.innerHTML = `<span style="color:var(--err);">無法載入疑似重複對話：${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
+      }
     }
     document.getElementById("btnRefreshDuplicates").addEventListener("click", loadDuplicates);
 

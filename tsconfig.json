@@ -11,6 +11,6 @@
     "noEmit": true,
     "resolveJsonModule": true
   },
-  "include": ["server.ts", "src/**/*.ts"],
+  "include": ["server.ts", "src/**/*.ts", "scripts/**/*.ts", "tests/**/*.ts"],
   "exclude": ["node_modules", "chrome_extension"]
 }

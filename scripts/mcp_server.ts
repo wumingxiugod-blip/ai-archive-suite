@@ -306,6 +306,7 @@ function startStdioMcpServer() {
   const cfg = loadConfig();
   const storage = new ArchiveStorage({
     archive_dir: cfg.archive_dir,
+    read_only: true,
     skip_readme_write: true,
     skip_audit_log_write: true,
   });

@@ -10,6 +10,7 @@ import zlib from "node:zlib";
 import { sanitizeConfigForBackup } from "./config.ts";
 import type { MirrorDbPolicy } from "./config.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./schema_doc.ts";
+import { writeOfflineViewer } from "./static_viewer.ts";
 import { utcNowIso } from "./storage.ts";
 import type { ArchiveStorage, IntegrityCheckResult } from "./storage.ts";
 import { todayTaipei } from "./time.ts";
@@ -329,6 +330,11 @@ export async function streamArchiveBackupZip(
 
   try {
     storage.createVacuumSnapshot(snapshotPath);
+    try {
+      writeOfflineViewer(storage);
+    } catch {
+      // Best-effort offline viewer refresh before archiving
+    }
 
     const sources: SourceFileDescriptor[] = [
       { relPath: "archive.db", absPath: snapshotPath },
@@ -593,6 +599,12 @@ export async function runDirectoryMirrorBackup(
     } else {
       storage.createVacuumSnapshot(snapshotPath);
       sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
+    }
+
+    try {
+      writeOfflineViewer(storage);
+    } catch {
+      // Best-effort offline viewer refresh before mirroring
     }
 
     sources.push(...(await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest])));

@@ -12,15 +12,26 @@ function parseArgs(argv: string[]) {
   let selfNames = "";
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--all") all = true;
-    else if (a === "--id" && argv[i + 1]) {
+    if (a === "--all") {
+      all = true;
+    } else if (a === "--id" && argv[i + 1]) {
       id = Number(argv[++i]);
+    } else if (a.startsWith("--id=")) {
+      id = Number(a.slice("--id=".length));
     } else if (a === "--platform" && argv[i + 1]) {
       platform = String(argv[++i]).trim().toLowerCase();
+    } else if (a.startsWith("--platform=")) {
+      platform = a.slice("--platform=".length).trim().toLowerCase();
     } else if (a === "--archive-dir" && argv[i + 1]) {
       archiveDir = path.resolve(argv[++i]);
-    } else if (a === "--self-names" && argv[i + 1]) {
+    } else if (a.startsWith("--archive-dir=")) {
+      archiveDir = path.resolve(a.slice("--archive-dir=".length));
+    } else if ((a === "--self-names" || a === "--self") && argv[i + 1]) {
       selfNames = String(argv[++i]);
+    } else if (a.startsWith("--self-names=")) {
+      selfNames = a.slice("--self-names=".length);
+    } else if (a.startsWith("--self=")) {
+      selfNames = a.slice("--self=".length);
     }
   }
   return { id, platform, all, archiveDir, selfNames };
@@ -28,16 +39,21 @@ function parseArgs(argv: string[]) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (!args.all && args.id === null && !args.platform) {
+  if (!args.all && (args.id === null || !Number.isFinite(args.id)) && !args.platform) {
     console.log(
-      "Usage: npm run reparse-vault -- [--id <n> | --platform <name> | --all] [--self-names \"Name1,Name2\"]"
+      "Usage: npm run reparse-vault -- [--id <n> | --platform <name> | --all] [--archive-dir <dir>] [--self-names \"Name1,Name2\"]"
     );
     process.exit(1);
   }
 
   const cfg = loadConfig();
   const archiveDir = args.archiveDir || path.resolve(cfg.archive_dir);
-  const storage = new ArchiveStorage(archiveDir, {
+  const storage = new ArchiveStorage({
+    archive_dir: archiveDir,
+    convert_images_to_webp: cfg.convert_images_to_webp,
+    keep_original_images: cfg.keep_original_images,
+    webp_quality: cfg.webp_quality,
+    save_raw_json: cfg.save_raw_json,
     skip_readme_write: true,
     skip_startup_integrity_check: true,
   });
