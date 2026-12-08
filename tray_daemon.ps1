@@ -1,4 +1,4 @@
-﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
+# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
 # Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
 
 param([string]$ProjectDir = "")
@@ -55,6 +55,8 @@ $script:ServerProc = $null
 $script:AttachedExternal = $false
 $script:Stopping = $false
 $script:LastAlertFingerprint = ""
+$script:LastAlertNotifiedAt = [DateTime]::MinValue
+$script:LastOnThisDayDate = ""
 
 function Write-Log($msg) {
     $ts = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
@@ -130,21 +132,58 @@ function Stop-ArchiveServer {
 function Check-MaintenanceAlerts {
     try {
         $status = Invoke-ArchiveApi "GET" "/api/maintenance/status"
-        if (-not $status -or -not $status.alerts) { return }
+        if (-not $status) { return }
+
+        # U2: Optional daily On This Day notification (default disabled)
+        if ($status.on_this_day_tray_notify -eq $true) {
+            $todayKey = (Get-Date).ToString("yyyy-MM-dd")
+            if ($script:LastOnThisDayDate -ne $todayKey) {
+                $script:LastOnThisDayDate = $todayKey
+                try {
+                    $otd = Invoke-ArchiveApi "GET" "/api/memories/on-this-day"
+                    if ($otd -and $otd.years -and $otd.years.Count -gt 0) {
+                        $firstYr = $otd.years[0]
+                        $tray.ShowBalloonTip(7000, "那年今天（$($firstYr.years_ago) 年前的今天）", "你在 $($firstYr.year) 年的今天留下 $($firstYr.conversation_count) 篇對話，雙擊系統匣開啟查看。", [System.Windows.Forms.ToolTipIcon]::Info)
+                    }
+                } catch {}
+            }
+        }
+
+        if (-not $status.alerts) { return }
         $important = @($status.alerts | Where-Object { $_.severity -eq "critical" -or $_.severity -eq "warning" })
         if ($important.Count -eq 0) {
             $script:LastAlertFingerprint = ""
+            $script:LastAlertNotifiedAt = [DateTime]::MinValue
             return
         }
+
+        $renotifyHours = 24
+        if ($status.alert_renotify_hours -and [int]$status.alert_renotify_hours -ge 1) {
+            $renotifyHours = [int]$status.alert_renotify_hours
+        }
         $fp = ($important | ForEach-Object { $_.code + ":" + $_.title }) -join "|"
-        if ($fp -eq $script:LastAlertFingerprint) { return }
+        $elapsedHours = ([DateTime]::UtcNow - $script:LastAlertNotifiedAt).TotalHours
+        if ($fp -eq $script:LastAlertFingerprint -and $elapsedHours -lt $renotifyHours) { return }
+
         $script:LastAlertFingerprint = $fp
-        $hasCritical = ($important | Where-Object { $_.severity -eq "critical" }).Count -gt 0
-        $first = $important[0]
-        $extra = if ($important.Count -gt 1) { "（另有 $($important.Count - 1) 項提醒，請開儀表板查看）" } else { "" }
+        $script:LastAlertNotifiedAt = [DateTime]::UtcNow
+
+        $criticals = @($important | Where-Object { $_.severity -eq "critical" })
+        $warnings = @($important | Where-Object { $_.severity -eq "warning" })
+        $hasCritical = $criticals.Count -gt 0
         $iconType = if ($hasCritical) { [System.Windows.Forms.ToolTipIcon]::Error } else { [System.Windows.Forms.ToolTipIcon]::Warning }
-        $tray.ShowBalloonTip(7000, "AI Archive 維護警示：$($first.title)", "$($first.detail)$extra", $iconType)
-        Write-Log "Maintenance alert surfaced: $($first.code) - $($first.title)"
+
+        if ($hasCritical) {
+            $critTitles = ($criticals | ForEach-Object { "• " + $_.title }) -join "`n"
+            $warnSuffix = if ($warnings.Count -gt 0) { "`n（另有 $($warnings.Count) 項警告，請開儀表板處理）" } else { "" }
+            $tray.ShowBalloonTip(10000, "AI Archive 重大警示（共 $($criticals.Count) 項）", "$critTitles$warnSuffix", $iconType)
+            Write-Log "Critical maintenance alerts surfaced ($($criticals.Count)): $(($criticals | ForEach-Object { $_.code }) -join ', ')"
+        } else {
+            $first = $warnings[0]
+            $extra = if ($warnings.Count -gt 1) { "（另有 $($warnings.Count - 1) 項提醒，請開儀表板查看）" } else { "" }
+            $tray.ShowBalloonTip(8000, "AI Archive 維護警示：$($first.title)", "$($first.detail)$extra", $iconType)
+            Write-Log "Warning maintenance alert surfaced: $($first.code) - $($first.title)"
+        }
     } catch {
         # Server may still be starting up
     }

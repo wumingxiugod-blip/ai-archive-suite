@@ -3,6 +3,7 @@ import path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { importArchiveFile } from "../src/importers.ts";
 import { ArchiveStorage } from "../src/storage.ts";
+import { createPreChangeSnapshot } from "../src/versioning.ts";
 
 function parseArgs(argv: string[]) {
   let id: number | null = null;
@@ -78,6 +79,17 @@ async function main() {
       if (!absPath.startsWith(vaultRoot + path.sep) || !fs.existsSync(absPath)) {
         console.warn(`[SKIP] #${rec.id} 檔案不存在或路徑無效：${rec.vault_relpath}`);
         continue;
+      }
+      // M2: Snapshot existing text files before reparsing
+      const affectedFolders = storage.getConversationFolderRelpaths({
+        platform: rec.platform,
+        account_id: rec.account_id,
+      });
+      if (affectedFolders.length > 0) {
+        const snap = createPreChangeSnapshot(storage.archive_dir, "reparse_vault", affectedFolders);
+        if (snap.snapshot_dir) {
+          console.log(`[SNAPSHOT] 已建立變更前本機快照：${snap.snapshot_dir}（${snap.copied_files} 檔）`);
+        }
       }
       console.log(`[REPARSE] #${rec.id} ${rec.original_filename} (${rec.platform}, account=${rec.account_id})...`);
       const summary = await importArchiveFile(

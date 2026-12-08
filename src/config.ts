@@ -1,11 +1,52 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { todayTaipei } from "./time.ts";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const CONFIG_PATH = path.join(PROJECT_ROOT, "config.json");
+
+export function getDefaultArchiveDir(
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = os.homedir(),
+  userProfile?: string
+): string {
+  if (platform === "win32") {
+    const base = (userProfile ?? process.env.USERPROFILE ?? homeDir).trim() || homeDir;
+    return path.join(base, "Documents", "AI_Archive");
+  }
+  return path.join(homeDir, "AI_Archive");
+}
+
+export function findEnclosingGitRepo(targetPath: string): string | null {
+  const trimmed = String(targetPath || "").trim();
+  if (!trimmed) return null;
+  let cur = path.resolve(trimmed);
+  for (;;) {
+    try {
+      if (fs.existsSync(path.join(cur, ".git"))) {
+        return cur;
+      }
+    } catch {
+      return null;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  return null;
+}
+
+export function isPathInsideDir(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function isPathInsideGitRepo(targetPath: string): boolean {
+  return findEnclosingGitRepo(targetPath) !== null;
+}
 
 export interface DesktopPathsConfig {
   cursor: string;
@@ -35,6 +76,15 @@ export interface AppConfig {
   backup_encrypt_sensitive: boolean;
   mirror_db_policy: MirrorDbPolicy;
   mirror_prune_orphans: boolean;
+  backup_version_daily_days: number;
+  backup_version_quarterly_keep: boolean;
+  backup_version_db_max_keep: number;
+  heartbeat_url: string;
+  alert_file_path: string;
+  alert_renotify_hours: number;
+  inbox_dir: string;
+  inbox_settle_seconds: number;
+  on_this_day_tray_notify: boolean;
   enable_asset_ocr: boolean;
   semantic_search_enabled: boolean;
   embedding_endpoint: string;
@@ -71,7 +121,7 @@ export function isLoopbackHttpUrl(rawUrl: string): boolean {
 export const DEFAULT_CONFIG: AppConfig = {
   host: "127.0.0.1",
   port: 18765,
-  archive_dir: path.join(PROJECT_ROOT, "AI_Archive"),
+  archive_dir: getDefaultArchiveDir(),
   convert_images_to_webp: true,
   keep_original_images: true,
   webp_quality: 88,
@@ -92,6 +142,15 @@ export const DEFAULT_CONFIG: AppConfig = {
   backup_encrypt_sensitive: false,
   mirror_db_policy: "weekly",
   mirror_prune_orphans: false,
+  backup_version_daily_days: 30,
+  backup_version_quarterly_keep: true,
+  backup_version_db_max_keep: 3,
+  heartbeat_url: "",
+  alert_file_path: "",
+  alert_renotify_hours: 24,
+  inbox_dir: "",
+  inbox_settle_seconds: 30,
+  on_this_day_tray_notify: false,
   enable_asset_ocr: false,
   semantic_search_enabled: false,
   embedding_endpoint: "http://127.0.0.1:11434/api/embeddings",
@@ -111,6 +170,7 @@ export const DEFAULT_CONFIG: AppConfig = {
 export function createDefaultConfig(): AppConfig {
   return {
     ...DEFAULT_CONFIG,
+    archive_dir: getDefaultArchiveDir(),
     desktop_paths: { ...DEFAULT_CONFIG.desktop_paths },
     notes_watch_dirs: [],
     backup_destinations: [],
@@ -212,6 +272,30 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
         backup_destinations: sanitizeStringArray(raw.backup_destinations),
         mirror_db_policy: normalizeMirrorDbPolicy(raw.mirror_db_policy),
         mirror_prune_orphans: Boolean(raw.mirror_prune_orphans),
+        backup_version_daily_days: Math.max(
+          1,
+          Math.min(3650, Math.floor(Number(raw.backup_version_daily_days) || 30))
+        ),
+        backup_version_quarterly_keep:
+          typeof raw.backup_version_quarterly_keep === "boolean"
+            ? raw.backup_version_quarterly_keep
+            : true,
+        backup_version_db_max_keep: Math.max(
+          1,
+          Math.min(100, Math.floor(Number(raw.backup_version_db_max_keep) || 3))
+        ),
+        heartbeat_url: typeof raw.heartbeat_url === "string" ? raw.heartbeat_url.trim() : "",
+        alert_file_path: typeof raw.alert_file_path === "string" ? raw.alert_file_path.trim() : "",
+        alert_renotify_hours: Math.max(
+          1,
+          Math.min(720, Math.floor(Number(raw.alert_renotify_hours) || 24))
+        ),
+        inbox_dir: typeof raw.inbox_dir === "string" ? raw.inbox_dir.trim() : "",
+        inbox_settle_seconds: Math.max(
+          1,
+          Math.min(3600, Math.floor(Number(raw.inbox_settle_seconds) || 30))
+        ),
+        on_this_day_tray_notify: Boolean(raw.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(raw.enable_asset_ocr),
         semantic_search_enabled: Boolean(raw.semantic_search_enabled),
         embedding_endpoint: validEndpoint,
@@ -219,6 +303,13 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
         allowed_extension_ids: extIds,
         allowed_extension_id: extIds.join(","),
       };
+      // Preserve legacy in-repo archive_dir if an older config.json existed without archive_dir
+      if (
+        (typeof raw.archive_dir !== "string" || !raw.archive_dir.trim()) &&
+        fs.existsSync(path.join(PROJECT_ROOT, "AI_Archive"))
+      ) {
+        merged.archive_dir = path.join(PROJECT_ROOT, "AI_Archive");
+      }
       // Ensure new v3.x defaults are applied cleanly when upgrading from older config.json
       if (typeof raw.keep_original_images !== "boolean") {
         merged.keep_original_images = true;
@@ -278,6 +369,30 @@ export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): vo
     desktop_scan_interval_sec: Math.max(15, Math.min(86400, Math.floor(Number(cfg.desktop_scan_interval_sec) || 120))),
     mirror_db_policy: normalizeMirrorDbPolicy(cfg.mirror_db_policy),
     mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+    backup_version_daily_days: Math.max(
+      1,
+      Math.min(3650, Math.floor(Number(cfg.backup_version_daily_days) || 30))
+    ),
+    backup_version_quarterly_keep:
+      typeof cfg.backup_version_quarterly_keep === "boolean"
+        ? cfg.backup_version_quarterly_keep
+        : true,
+    backup_version_db_max_keep: Math.max(
+      1,
+      Math.min(100, Math.floor(Number(cfg.backup_version_db_max_keep) || 3))
+    ),
+    heartbeat_url: typeof cfg.heartbeat_url === "string" ? cfg.heartbeat_url.trim() : "",
+    alert_file_path: typeof cfg.alert_file_path === "string" ? cfg.alert_file_path.trim() : "",
+    alert_renotify_hours: Math.max(
+      1,
+      Math.min(720, Math.floor(Number(cfg.alert_renotify_hours) || 24))
+    ),
+    inbox_dir: typeof cfg.inbox_dir === "string" ? cfg.inbox_dir.trim() : "",
+    inbox_settle_seconds: Math.max(
+      1,
+      Math.min(3600, Math.floor(Number(cfg.inbox_settle_seconds) || 30))
+    ),
+    on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
     enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
     semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
     embedding_endpoint: endpoint,
@@ -287,12 +402,14 @@ export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): vo
 }
 
 /**
- * Strips api_token before writing config.json into any backup archive or replica (A4 security rule).
+ * Strips sensitive secrets (api_token, heartbeat_url) before writing config.json into any backup
+ * archive or replica (A4 + M3 security rule).
  * On restore, loadConfig() automatically regenerates a fresh random api_token.
  */
 export function sanitizeConfigForBackup(cfg: Partial<AppConfig>): Record<string, unknown> {
   const clone: Record<string, unknown> = { ...cfg };
   delete clone.api_token;
+  delete clone.heartbeat_url;
   delete clone.desktop_poll_interval_sec;
   return clone;
 }

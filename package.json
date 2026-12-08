@@ -11,7 +11,7 @@
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "start": "tsx server.ts",
-    "test": "tsx --test tests/archive.test.ts",
+    "test": "tsx --test \"tests/*.test.ts\"",
     "rebuild-db": "tsx scripts/rebuild_db.ts",
     "import": "tsx scripts/import_cli.ts",
     "reparse-vault": "tsx scripts/reparse_vault.ts",

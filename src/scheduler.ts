@@ -1,11 +1,49 @@
-import { runDirectoryMirrorBackup, verifyBackupReplica } from "./backup.ts";
-import type { DirectoryBackupResult, ReplicaVerifyResult } from "./backup.ts";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { repairReplica, runDirectoryMirrorBackup, verifyBackupReplica } from "./backup.ts";
+import type { DirectoryBackupResult, ReplicaRepairResult, ReplicaVerifyResult } from "./backup.ts";
+import {
+  findEnclosingGitRepo,
+  getDefaultArchiveDir,
+  isPathInsideDir,
+  PROJECT_ROOT,
+} from "./config.ts";
 import type { AppConfig, MirrorDbPolicy } from "./config.ts";
-import { verifyArchiveRebuild, verifyArchiveRebuildAsync } from "./rebuild.ts";
-import type { RebuildVerifyResult } from "./rebuild.ts";
+import { listInboxFailedFiles, resolveInboxDir, scanInboxOnce } from "./inbox.ts";
+import type { InboxTrackedFile } from "./inbox.ts";
+import {
+  verifyArchiveRebuild,
+  verifyArchiveRebuildAsync,
+  verifyReplicaRebuild,
+} from "./rebuild.ts";
+import type { RebuildVerifyResult, ReplicaRebuildVerifyResult } from "./rebuild.ts";
 import { ArchiveStorage, utcNowIso } from "./storage.ts";
 import type { ExportReminderItem, MaintenanceRunRecord, PlatformHealthItem } from "./storage.ts";
-import { parseTimestampMs } from "./time.ts";
+import { parseTimestampMs, todayTaipei } from "./time.ts";
+import { getYearlyReviewPath, writeYearlyReviewHtml } from "./yearly_review.ts";
+
+export const MIN_COMPATIBLE_EXTENSION_VERSION = "3.1.0";
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    String(v || "0.0.0")
+      .trim()
+      .replace(/^v/i, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da > db) return 1;
+    if (da < db) return -1;
+  }
+  return 0;
+}
 
 export interface MaintenanceAlert {
   severity: "critical" | "warning" | "info";
@@ -23,6 +61,9 @@ export interface MediaMigrationReminder {
 
 export interface MaintenanceStatus {
   checked_at: string;
+  archive_dir: string;
+  archive_inside_repo: boolean;
+  suggested_archive_dir: string;
   integrity: ReturnType<ArchiveStorage["checkIntegrity"]>;
   backup_destinations: string[];
   backup_interval_hours: number;
@@ -30,6 +71,14 @@ export interface MaintenanceStatus {
   backup_encrypt_sensitive: boolean;
   mirror_db_policy: MirrorDbPolicy;
   mirror_prune_orphans: boolean;
+  heartbeat_enabled: boolean;
+  alert_file_path: string;
+  alert_renotify_hours: number;
+  inbox_dir: string;
+  inbox_failed_count: number;
+  extension_version: string | null;
+  min_compatible_extension_version: string;
+  on_this_day_tray_notify: boolean;
   latest_runs: Record<string, MaintenanceRunRecord>;
   recent_runs: MaintenanceRunRecord[];
   media_migration: MediaMigrationReminder;
@@ -42,12 +91,109 @@ export interface MaintenanceStatus {
   alerts: MaintenanceAlert[];
 }
 
+export function resolveCriticalAlertFilePath(
+  archiveDir: string,
+  configuredPath?: string,
+  homeDir: string = os.homedir()
+): string {
+  const custom = String(configuredPath || "").trim();
+  if (custom) {
+    return path.resolve(custom);
+  }
+  const desktopDir = path.join(homeDir, "Desktop");
+  if (fs.existsSync(desktopDir)) {
+    try {
+      if (fs.statSync(desktopDir).isDirectory()) {
+        return path.join(desktopDir, "!AI_Archive需要處理.txt");
+      }
+    } catch {
+      // fall back to archiveDir
+    }
+  }
+  return path.join(path.resolve(archiveDir), "!AI_Archive需要處理.txt");
+}
+
+export function syncCriticalAlertFile(
+  filePath: string,
+  criticalAlerts: MaintenanceAlert[],
+  dashboardUrl: string
+): boolean {
+  try {
+    if (criticalAlerts.length === 0) {
+      if (fs.existsSync(filePath)) {
+        fs.rmSync(filePath, { force: true });
+      }
+      return false;
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const lines: string[] = [
+      "============================================================",
+      "AI Archive Suite — 需要立即處理的重大封存警示",
+      "============================================================",
+      `更新時間：${utcNowIso()}`,
+      `本機儀表板：${dashboardUrl}`,
+      "",
+      `目前共有 ${criticalAlerts.length} 項重大警示（所有項目解決後此檔會自動刪除）：`,
+      "",
+    ];
+    for (let i = 0; i < criticalAlerts.length; i += 1) {
+      const a = criticalAlerts[i];
+      lines.push(`${i + 1}. [${a.code}] ${a.title}`);
+      lines.push(`   ${a.detail}`);
+      lines.push("");
+    }
+    const content = `${lines.join("\n")}\n`;
+    const tmpPath = `${filePath}.tmp_${process.pid}`;
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * M3: Sends a dead-man's switch GET ping to `heartbeat_url`.
+ * Contains ONLY a fixed liveness User-Agent — NEVER conversation data, filenames, or paths.
+ * Errors are logged only and NEVER fail a backup.
+ */
+export async function sendExternalHeartbeat(heartbeatUrl: string): Promise<boolean> {
+  const url = String(heartbeatUrl || "").trim();
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10_000);
+    timer.unref();
+    try {
+      const resp = await fetch(parsed.toString(), {
+        method: "GET",
+        headers: {
+          "User-Agent": "ai-archive-suite-heartbeat/1.0",
+        },
+        signal: ctrl.signal,
+      });
+      return resp.ok;
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (err) {
+    console.warn(
+      "[AI Archive] 外部心跳請求失敗（不影響備份）：",
+      err instanceof Error ? err.message : String(err)
+    );
+    return false;
+  }
+}
+
 export class MaintenanceScheduler {
   private storage: ArchiveStorage;
   private getConfig: () => AppConfig;
   private configPath: string;
   private timer: NodeJS.Timeout | null = null;
   private busy = false;
+  private inboxTracker = new Map<string, InboxTrackedFile>();
 
   constructor(storage: ArchiveStorage, getConfig: () => AppConfig, configPath: string) {
     this.storage = storage;
@@ -59,13 +205,17 @@ export class MaintenanceScheduler {
     destinations?: string[];
     encryptSensitive?: boolean;
     passphrase?: string;
-  }): Promise<{ ok: boolean; results: DirectoryBackupResult[]; ran_at: string }> {
+    nowMs?: number;
+    includeSoftwareSnapshot?: boolean;
+  }): Promise<{ ok: boolean; results: DirectoryBackupResult[]; heartbeat_sent: boolean; ran_at: string }> {
     const cfg = this.getConfig();
     const dests = (options?.destinations ?? cfg.backup_destinations ?? []).filter(Boolean);
-    const ranAt = utcNowIso();
+    const ranAt = options?.nowMs
+      ? new Date(options.nowMs).toISOString().replace(/\.\d{3}Z$/, "Z")
+      : utcNowIso();
 
     if (dests.length === 0) {
-      return { ok: false, results: [], ran_at: ranAt };
+      return { ok: false, results: [], heartbeat_sent: false, ran_at: ranAt };
     }
 
     const encryptSensitive = options?.encryptSensitive ?? cfg.backup_encrypt_sensitive;
@@ -79,6 +229,11 @@ export class MaintenanceScheduler {
         passphrase,
         mirrorDbPolicy: cfg.mirror_db_policy || "weekly",
         mirrorPruneOrphans: Boolean(cfg.mirror_prune_orphans),
+        nowMs: options?.nowMs,
+        versionDailyDays: cfg.backup_version_daily_days ?? 30,
+        versionQuarterlyKeep: cfg.backup_version_quarterly_keep !== false,
+        versionDbMaxKeep: cfg.backup_version_db_max_keep ?? 3,
+        includeSoftwareSnapshot: options?.includeSoftwareSnapshot,
       });
       results.push(res);
     }
@@ -100,40 +255,140 @@ export class MaintenanceScheduler {
       ran_at: ranAt,
     });
 
-    return { ok: allOk, results, ran_at: ranAt };
+    // M3: Send dead-man's switch heartbeat ONLY when backup succeeds
+    let heartbeatSent = false;
+    if (allOk && cfg.heartbeat_url) {
+      heartbeatSent = await sendExternalHeartbeat(cfg.heartbeat_url);
+      this.storage.recordMaintenanceRun({
+        task_type: "heartbeat",
+        status: heartbeatSent ? "ok" : "warning",
+        summary: heartbeatSent
+          ? "備份成功後已送出外部存活心跳"
+          : "備份成功，但外部心跳連線失敗（已記錄、不影響備份）",
+        details: { ok: heartbeatSent, trigger: "backup_success" },
+        ran_at: ranAt,
+      });
+    }
+
+    return { ok: allOk, results, heartbeat_sent: heartbeatSent, ran_at: ranAt };
   }
 
+  /**
+   * A4 + M6 + S2: Verifies every backup replica via streaming SHA-256 (including authoritative
+   * `_assets/` filename hashes and `raw_imports.sha256`). Whenever missing or corrupted files are
+   * found, automatically invokes `repairReplica` (Source 1 active archive -> Source 2 sibling
+   * replicas) and re-verifies. Also runs S2 read-only rebuild verification on every replica.
+   */
   async verifyAllReplicas(
-    destinations?: string[]
-  ): Promise<{ ok: boolean; results: ReplicaVerifyResult[]; checked_at: string }> {
+    destinations?: string[],
+    options?: { autoRepair?: boolean; verifyRebuild?: boolean }
+  ): Promise<{
+    ok: boolean;
+    results: ReplicaVerifyResult[];
+    repairs: ReplicaRepairResult[];
+    rebuild_results: ReplicaRebuildVerifyResult[];
+    checked_at: string;
+  }> {
     const cfg = this.getConfig();
     const dests = (destinations ?? cfg.backup_destinations ?? []).filter(Boolean);
     const checkedAt = utcNowIso();
+    const autoRepair = options?.autoRepair !== false;
+    const doRebuildCheck = options?.verifyRebuild !== false;
 
     if (dests.length === 0) {
-      return { ok: true, results: [], checked_at: checkedAt };
+      return { ok: true, results: [], repairs: [], rebuild_results: [], checked_at: checkedAt };
     }
 
-    const results: ReplicaVerifyResult[] = [];
+    const expectedHashes = this.storage.getRawImportsSha256Map();
+    const finalResults: ReplicaVerifyResult[] = [];
+    const repairs: ReplicaRepairResult[] = [];
+    const rebuildResults: ReplicaRebuildVerifyResult[] = [];
+
     for (const dest of dests) {
-      results.push(await verifyBackupReplica(dest));
+      let verifyRes = await verifyBackupReplica(dest, { expectedHashes });
+
+      // M6: Automatically repair missing or corrupted files without waiting for user action
+      if (
+        autoRepair &&
+        verifyRes.manifest_found &&
+        !verifyRes.ok &&
+        (verifyRes.missing_files.length > 0 || verifyRes.corrupted_files.length > 0)
+      ) {
+        const repairRes = await repairReplica(this.storage, dest, {
+          otherDestinations: dests.filter((d) => path.resolve(d) !== path.resolve(dest)),
+          verifyResult: verifyRes,
+          expectedHashes,
+          configPath: this.configPath,
+          recordRun: true,
+        });
+        repairs.push(repairRes);
+        verifyRes = repairRes.post_verify;
+      }
+
+      finalResults.push(verifyRes);
+
+      // S2: Read-only rebuild verification on each replica with a manifest
+      if (doRebuildCheck && verifyRes.manifest_found) {
+        rebuildResults.push(verifyReplicaRebuild(dest));
+      }
     }
 
-    const allOk = results.every((r) => r.ok);
-    const failed = results.filter((r) => !r.ok);
+    const allVerifyOk = finalResults.every((r) => r.ok);
+    const failedVerify = finalResults.filter((r) => !r.ok);
+    const repairedCount = repairs.reduce((sum, r) => sum + r.repaired_files.length, 0);
+    const unrepairablePaths = repairs.flatMap((r) => r.unrepairable_files.map((u) => u.path));
+
+    let verifySummary: string;
+    if (allVerifyOk) {
+      verifySummary =
+        repairedCount > 0
+          ? `全部 ${finalResults.length} 個備份副本 SHA-256 校驗通過（自動修復 ${repairedCount} 檔）`
+          : `全部 ${finalResults.length} 個備份副本 SHA-256 校驗通過`;
+    } else {
+      const unrepNote =
+        unrepairablePaths.length > 0
+          ? `；無法修復檔案：${unrepairablePaths.join(", ")}`
+          : "";
+      verifySummary = `${failedVerify.length}/${finalResults.length} 個副本異常：${failedVerify
+        .map((f) => `${f.destination} (${f.error})`)
+        .join("; ")}${unrepNote}`;
+    }
+
     this.storage.recordMaintenanceRun({
       task_type: "replica_verify",
-      status: allOk ? "ok" : "error",
-      summary: allOk
-        ? `全部 ${results.length} 個備份副本 SHA-256 校驗通過`
-        : `${failed.length}/${results.length} 個副本異常：${failed
-            .map((f) => `${f.destination} (${f.error})`)
-            .join("; ")}`,
-      details: { results },
+      status: allVerifyOk ? "ok" : "error",
+      summary: verifySummary,
+      details: {
+        results: finalResults,
+        repairs,
+        unrepairable_files: unrepairablePaths,
+      },
       ran_at: checkedAt,
     });
 
-    return { ok: allOk, results, checked_at: checkedAt };
+    const allRebuildOk = rebuildResults.every((r) => r.ok);
+    if (doRebuildCheck && rebuildResults.length > 0) {
+      const failedRebuilds = rebuildResults.filter((r) => !r.ok);
+      this.storage.recordMaintenanceRun({
+        task_type: "replica_rebuild_verify",
+        status: allRebuildOk ? "ok" : "error",
+        summary: allRebuildOk
+          ? `全部 ${rebuildResults.length} 個備份副本皆通過唯讀暫存重建驗證`
+          : `${failedRebuilds.length}/${rebuildResults.length} 個備份副本無法完整重建：${failedRebuilds
+              .map((f) => `${f.destination} (${f.errors.slice(0, 3).join("; ")})`)
+              .join("; ")}`,
+        details: { rebuild_results: rebuildResults },
+        ran_at: checkedAt,
+      });
+    }
+
+    return {
+      ok: allVerifyOk && allRebuildOk,
+      results: finalResults,
+      repairs,
+      rebuild_results: rebuildResults,
+      checked_at: checkedAt,
+    };
   }
 
   runRebuildVerification(): RebuildVerifyResult {
@@ -150,8 +405,9 @@ export class MaintenanceScheduler {
     const integrity = this.storage.lastIntegrityCheck;
     const latestRuns = this.storage.getLatestMaintenanceRuns();
     const recentRuns = this.storage.listMaintenanceRuns(20);
+    const staleDays = Math.max(1, cfg.platform_stale_days || 14);
     const health = this.storage.getCollectionHealth({
-      staleDays: cfg.platform_stale_days || 14,
+      staleDays,
       exportReminderDays: cfg.export_reminder_days || 120,
       nowMs,
     });
@@ -179,12 +435,31 @@ export class MaintenanceScheduler {
       });
     }
 
-    if ((cfg.backup_destinations || []).length === 0) {
+    const enclosingGitRepo = findEnclosingGitRepo(this.storage.archive_dir);
+    const insideProjectRoot = isPathInsideDir(this.storage.archive_dir, PROJECT_ROOT);
+    const archiveInsideRepoOrApp = enclosingGitRepo !== null || insideProjectRoot;
+    if (archiveInsideRepoOrApp) {
+      const containerPath = enclosingGitRepo || PROJECT_ROOT;
       alerts.push({
         severity: "warning",
+        code: "archive_inside_repo",
+        title: enclosingGitRepo ? "封存資料夾位於 Git 程式碼目錄內" : "封存資料夾位於程式專案目錄內",
+        detail: `目前封存路徑（${this.storage.archive_dir}）位於程式碼目錄（${containerPath}）內，重新 clone、git clean 或刪除專案資料夾都可能連帶刪除封存；請點擊「搬移封存資料夾」將資料移至專案目錄外。`,
+      });
+    }
+
+    if ((cfg.backup_destinations || []).length === 0) {
+      const createdMs = parseTimestampMs(cfg.archive_created_at || "");
+      const daysSinceCreated =
+        createdMs !== null ? Math.max(0, (nowMs - createdMs) / 86400_000) : 0;
+      const isOverdue = daysSinceCreated >= 7;
+      alerts.push({
+        severity: isOverdue ? "critical" : "warning",
         code: "no_backup_destination",
-        title: "尚未設定異地備份目標",
-        detail: "目前資料只有本機單份，建議在設定中加入外接硬碟或雲端同步資料夾路徑（至少三份、兩種媒體、一份異地）。",
+        title: isOverdue ? "建立已逾 7 天仍未設定異地備份目標" : "尚未設定異地備份目標",
+        detail: isOverdue
+          ? `封存建立至今已過 ${Math.floor(daysSinceCreated)} 天，目前仍只有本機單份！請儘速在設定中加入外接硬碟或雲端同步資料夾路徑（至少三份、兩種媒體、一份異地）。`
+          : "目前資料只有本機單份，建議在設定中加入外接硬碟或雲端同步資料夾路徑（至少三份、兩種媒體、一份異地）。",
       });
     } else {
       const lastBackup = latestRuns.backup;
@@ -224,6 +499,17 @@ export class MaintenanceScheduler {
           detail: lastVerify.summary,
         });
       }
+
+      // S2: Surface critical alert if replica read-only rebuild failed
+      const lastReplicaRebuild = latestRuns.replica_rebuild_verify;
+      if (lastReplicaRebuild && lastReplicaRebuild.status !== "ok") {
+        alerts.push({
+          severity: "critical",
+          code: "replica_rebuild_failed",
+          title: "備份副本重建驗證失敗",
+          detail: lastReplicaRebuild.summary,
+        });
+      }
     }
 
     const lastRebuild = latestRuns.rebuild_verify;
@@ -234,6 +520,27 @@ export class MaintenanceScheduler {
         title: "資料庫重建驗證不一致",
         detail: lastRebuild.summary,
       });
+    }
+
+    // M3: Overall silence detection — ALL platforms with data have been silent >= staleDays (2x => critical)
+    const platformsWithData = health.platforms.filter(
+      (p) => p.total_conversations > 0 && p.days_since_last !== null
+    );
+    if (platformsWithData.length > 0) {
+      const minDaysSinceLast = Math.min(
+        ...platformsWithData.map((p) => Number(p.days_since_last))
+      );
+      if (minDaysSinceLast >= staleDays) {
+        const isCritical = minDaysSinceLast >= staleDays * 2;
+        alerts.push({
+          severity: isCritical ? "critical" : "warning",
+          code: "all_platforms_silent",
+          title: isCritical
+            ? `全部平台已連續 ${minDaysSinceLast} 天無任何新資料`
+            : `全部平台已 ${minDaysSinceLast} 天無新資料`,
+          detail: `所有曾有紀錄的 ${platformsWithData.length} 個平台皆超過 ${staleDays} 天未收到新資料，請確認 Chrome 擴充是否被停用、桌機監控是否正常，或已更換瀏覽器。`,
+        });
+      }
     }
 
     if (mediaMigration.due) {
@@ -265,19 +572,55 @@ export class MaintenanceScheduler {
       }
     }
 
+    // U3: Upgrade official export reminders to warning & include _inbox/ drop instruction
     for (const exp of health.overdue_exports) {
       alerts.push({
-        severity: "info",
+        severity: "warning",
         code: `official_export_due_${exp.platform}`,
         title: `建議重新匯入 ${exp.label} 官方匯出檔`,
         detail: exp.last_official_import_at
-          ? `距上次官方匯入（${exp.last_official_import_at}）已過 ${exp.days_since_import} 天（提醒門檻 ${cfg.export_reminder_days || 120} 天）。`
-          : `已有 ${exp.label} 資料但尚未匯入過官方完整備份檔，建議定期下載官方匯出並匯入。`,
+          ? `距上次官方匯入（${exp.last_official_import_at}）已過 ${exp.days_since_import} 天（提醒門檻 ${cfg.export_reminder_days || 120} 天）。下載後放進 _inbox/ 即可自動匯入。`
+          : `已有 ${exp.label} 資料但尚未匯入過官方完整備份檔，建議定期下載官方匯出，下載後放進 _inbox/ 即可自動匯入。`,
       });
     }
 
+    // U3: Warn if _inbox/_failed/ contains failed files
+    const resolvedInbox = resolveInboxDir(this.storage.archive_dir, cfg.inbox_dir);
+    const failedInboxFiles = listInboxFailedFiles(resolvedInbox);
+    if (failedInboxFiles.length > 0) {
+      alerts.push({
+        severity: "warning",
+        code: "inbox_failed_files",
+        title: `官方匯出收件匣有 ${failedInboxFiles.length} 個失敗檔案待處理`,
+        detail: `以下檔案無法辨識或匯入失敗，已移至 ${path.join(resolvedInbox, "_failed")}：${failedInboxFiles.slice(0, 5).join(", ")}`,
+      });
+    }
+
+    // S4: Check connected Chrome extension version against minimum compatible version
+    const extInfo = this.storage.getLatestExtensionVersion();
+    if (extInfo && compareSemver(extInfo.version, MIN_COMPATIBLE_EXTENSION_VERSION) < 0) {
+      alerts.push({
+        severity: "warning",
+        code: "extension_outdated",
+        title: `Chrome 擴充版本過舊（v${extInfo.version}）`,
+        detail: `目前連線的擴充版本為 v${extInfo.version}，低於本機服務最低相容版本 v${MIN_COMPATIBLE_EXTENSION_VERSION}，請至 chrome://extensions 重新載入新版 chrome_extension 資料夾，避免收集靜默失效。`,
+      });
+    }
+
+    // M3: Maintain persistent critical alert file (`!AI_Archive需要處理.txt`)
+    const alertFilePath = resolveCriticalAlertFilePath(
+      this.storage.archive_dir,
+      cfg.alert_file_path
+    );
+    const criticalAlerts = alerts.filter((a) => a.severity === "critical");
+    const dashboardUrl = `http://127.0.0.1:${cfg.port || 18765}`;
+    syncCriticalAlertFile(alertFilePath, criticalAlerts, dashboardUrl);
+
     return {
       checked_at: checkedAt,
+      archive_dir: this.storage.archive_dir,
+      archive_inside_repo: archiveInsideRepoOrApp,
+      suggested_archive_dir: getDefaultArchiveDir(),
       integrity,
       backup_destinations: cfg.backup_destinations || [],
       backup_interval_hours: cfg.backup_interval_hours || 24,
@@ -285,6 +628,14 @@ export class MaintenanceScheduler {
       backup_encrypt_sensitive: Boolean(cfg.backup_encrypt_sensitive),
       mirror_db_policy: cfg.mirror_db_policy || "weekly",
       mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+      heartbeat_enabled: Boolean(String(cfg.heartbeat_url || "").trim()),
+      alert_file_path: alertFilePath,
+      alert_renotify_hours: Math.max(1, cfg.alert_renotify_hours || 24),
+      inbox_dir: resolvedInbox,
+      inbox_failed_count: failedInboxFiles.length,
+      extension_version: extInfo?.version || null,
+      min_compatible_extension_version: MIN_COMPATIBLE_EXTENSION_VERSION,
+      on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
       latest_runs: latestRuns,
       recent_runs: recentRuns,
       media_migration: mediaMigration,
@@ -293,27 +644,55 @@ export class MaintenanceScheduler {
     };
   }
 
-  async tickScheduledTasks(): Promise<void> {
+  async tickScheduledTasks(nowMs: number = Date.now()): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     try {
       const cfg = this.getConfig();
-      const nowMs = Date.now();
       const latest = this.storage.getLatestMaintenanceRuns();
 
-      // 1. Scheduled multi-location backup
+      // 0. U3: Periodic inbox sweep (every 30 min when tickScheduledTasks runs)
+      try {
+        const inboxDir = resolveInboxDir(this.storage.archive_dir, cfg.inbox_dir);
+        if (fs.existsSync(inboxDir)) {
+          await scanInboxOnce(this.storage, inboxDir, {
+            settleMs: Math.max(1, cfg.inbox_settle_seconds || 30) * 1000,
+            nowMs,
+            sizeTracker: this.inboxTracker,
+          });
+        }
+      } catch (err) {
+        console.warn("[AI Archive] 收件匣定期掃描異常：", err);
+      }
+
+      // 1. Scheduled multi-location backup (or 24h liveness heartbeat if no backup destinations)
       if ((cfg.backup_destinations || []).length > 0) {
         const lastBackupMs = parseTimestampMs(latest.backup?.ran_at);
         const backupIntervalMs = Math.max(1, cfg.backup_interval_hours || 24) * 3600_000;
         if (lastBackupMs === null || nowMs - lastBackupMs >= backupIntervalMs) {
-          await this.runMultiLocationBackup();
+          await this.runMultiLocationBackup({ nowMs });
         }
 
-        // 2. Quarterly replica SHA-256 verification
+        // 2. Quarterly replica SHA-256 verification (+ M6 auto-repair + S2 replica rebuild verify)
         const lastVerifyMs = parseTimestampMs(latest.replica_verify?.ran_at);
         const verifyIntervalMs = Math.max(1, cfg.verify_interval_days || 90) * 86400_000;
         if (lastVerifyMs === null || nowMs - lastVerifyMs >= verifyIntervalMs) {
           await this.verifyAllReplicas();
+        }
+      } else if (cfg.heartbeat_url) {
+        // M3: No backup destination configured — send 24h liveness heartbeat
+        const lastHbMs = parseTimestampMs(latest.heartbeat?.ran_at);
+        if (lastHbMs === null || nowMs - lastHbMs >= 24 * 3600_000) {
+          const ok = await sendExternalHeartbeat(cfg.heartbeat_url);
+          this.storage.recordMaintenanceRun({
+            task_type: "heartbeat",
+            status: ok ? "ok" : "warning",
+            summary: ok
+              ? "已送出每日存活心跳（尚未設定異地備份目標）"
+              : "每日存活心跳連線失敗",
+            details: { ok, trigger: "daily_liveness" },
+            ran_at: new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
+          });
         }
       }
 
@@ -323,6 +702,31 @@ export class MaintenanceScheduler {
       if (lastRebuildMs === null || nowMs - lastRebuildMs >= rebuildIntervalMs) {
         await this.runRebuildVerificationAsync();
       }
+
+      // 4. U2: Missing-file check for previous Taipei year's offline yearly review HTML
+      try {
+        const currentTaipeiYear = Number(todayTaipei().slice(0, 4));
+        const prevYear = currentTaipeiYear - 1;
+        if (Number.isInteger(prevYear) && prevYear >= 2000) {
+          const reviewPath = getYearlyReviewPath(this.storage.archive_dir, prevYear);
+          const availableYears = this.storage.getAvailableArchiveYears();
+          if (!fs.existsSync(reviewPath) && availableYears.includes(prevYear)) {
+            const generated = writeYearlyReviewHtml(this.storage, prevYear);
+            this.storage.recordMaintenanceRun({
+              task_type: "yearly_review",
+              status: "ok",
+              summary: `已自動補產 ${prevYear} 年度回顧離線網頁（${generated.rel_path}）`,
+              details: { year: prevYear, rel_path: generated.rel_path },
+              ran_at: new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
+            });
+          }
+        }
+      } catch (err) {
+        console.warn("[AI Archive] 年度回顧自動產生失敗：", err);
+      }
+
+      // 5. Sync persistent critical alert file on every scheduled tick
+      this.getMaintenanceStatus(nowMs);
     } catch (err) {
       console.error("[AI Archive] 自動維護排程執行失敗：", err);
     } finally {

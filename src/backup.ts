@@ -4,16 +4,20 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
-import { sanitizeConfigForBackup } from "./config.ts";
+import { isPathInsideGitRepo, sanitizeConfigForBackup } from "./config.ts";
 import type { MirrorDbPolicy } from "./config.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./schema_doc.ts";
+import { ensureSoftwareSnapshot } from "./software_snapshot.ts";
+import { writeStandaloneRestoreTool } from "./standalone_restore.ts";
 import { writeOfflineViewer } from "./static_viewer.ts";
 import { utcNowIso } from "./storage.ts";
 import type { ArchiveStorage, IntegrityCheckResult } from "./storage.ts";
-import { todayTaipei } from "./time.ts";
+import { toTaipeiDate, todayTaipei } from "./time.ts";
+import { preserveExistingReplicaFile, pruneBackupVersions } from "./versioning.ts";
 
 export interface ManifestFileEntry {
   path: string;
@@ -49,6 +53,7 @@ export interface DirectoryBackupResult {
   files_count: number;
   copied_files: number;
   skipped_unchanged: number;
+  versioned_files?: number;
   archived_orphans?: number;
   mirror_db_policy?: MirrorDbPolicy;
   db_snapshot_skipped?: boolean;
@@ -77,6 +82,15 @@ export interface ReplicaVerifyResult {
   corrupted_files: Array<{ path: string; expected_sha256: string; actual_sha256: string }>;
   checked_at: string;
   error?: string;
+}
+
+export interface ReplicaRepairResult {
+  ok: boolean;
+  destination: string;
+  repaired_files: Array<{ path: string; repaired_from: string; sha256: string }>;
+  unrepairable_files: Array<{ path: string; expected_sha256: string; reason: string }>;
+  post_verify: ReplicaVerifyResult;
+  repaired_at: string;
 }
 
 export interface StreamZipResult {
@@ -142,16 +156,50 @@ export function validateBackupDestination(archiveDir: string, destinationDir: st
   return resolvedDest;
 }
 
+export const BACKUP_EXCLUDED_TOP_DIRS = new Set([
+  "_pre_change_snapshots",
+  "_inbox",
+  "_versions",
+  "_archived_removed",
+]);
+
+export const BACKUP_EXCLUDED_TOP_FILES = new Set([
+  "archive.db",
+  "archive.db-wal",
+  "archive.db-shm",
+  "archive.db-journal",
+  "!AI_Archive需要處理.txt",
+]);
+
+const CONTENT_ADDRESSED_ASSET_RE = /^_assets\/([a-f0-9]{2})\/([a-f0-9]{64})\.[^/]+$/i;
+
+/**
+ * M6: Extracts the authoritative SHA-256 embedded in a content-addressed `_assets/<xx>/<sha256>.<ext>` path.
+ * Explicitly excludes `_assets/thumbs/...` because thumbnail filenames carry the original image's SHA-256,
+ * NOT the thumbnail's own `.webp` bytes.
+ */
+export function extractAssetFilenameSha256(relPath: string): string | null {
+  const norm = String(relPath || "").replace(/\\/g, "/");
+  if (norm.startsWith("_assets/thumbs/")) return null;
+  const m = CONTENT_ADDRESSED_ASSET_RE.exec(norm);
+  if (!m) return null;
+  const prefix = m[1].toLowerCase();
+  const sha = m[2].toLowerCase();
+  if (!sha.startsWith(prefix)) return null;
+  return sha;
+}
+
 /**
  * Recursively lists ALL archival files inside archiveDir (conversation.md, raw.json, _assets/,
- * _imports_raw/, README_FOR_FUTURE_ME.md, etc.), excluding live SQLite files (handled via VACUUM INTO).
+ * _imports_raw/, _user_metadata/, _software/, _tools/, _viewer_index/, _reviews/,
+ * README_FOR_FUTURE_ME.md, etc.), excluding live SQLite files (handled via VACUUM INTO)
+ * and local-only/replica-only underscore directories.
  */
-async function collectArchiveFilesAsync(
+export async function collectArchiveFilesAsync(
   archiveDir: string,
   excludeResolvedDirs: string[] = []
 ): Promise<SourceFileDescriptor[]> {
   const results: SourceFileDescriptor[] = [];
-  const skipTopFiles = new Set(["archive.db", "archive.db-wal", "archive.db-shm", "archive.db-journal"]);
 
   const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
     let entries: fs.Dirent[];
@@ -164,7 +212,8 @@ async function collectArchiveFilesAsync(
 
     for (const entry of entries) {
       if (entry.name === "." || entry.name === "..") continue;
-      if (!relPrefix && skipTopFiles.has(entry.name)) continue;
+      if (!relPrefix && entry.isFile() && BACKUP_EXCLUDED_TOP_FILES.has(entry.name)) continue;
+      if (!relPrefix && entry.isDirectory() && BACKUP_EXCLUDED_TOP_DIRS.has(entry.name)) continue;
 
       const absPath = path.join(dirPath, entry.name);
       if (excludeResolvedDirs.some((ex) => isPathInsideOrEqual(absPath, ex))) {
@@ -334,6 +383,16 @@ export async function streamArchiveBackupZip(
       writeOfflineViewer(storage);
     } catch {
       // Best-effort offline viewer refresh before archiving
+    }
+    try {
+      writeStandaloneRestoreTool(storage.archive_dir);
+    } catch {
+      // Best-effort standalone restore tool refresh before archiving
+    }
+    try {
+      ensureSoftwareSnapshot(storage.archive_dir);
+    } catch {
+      // Best-effort software snapshot refresh before archiving
     }
 
     const sources: SourceFileDescriptor[] = [
@@ -516,9 +575,17 @@ export async function runDirectoryMirrorBackup(
     passphrase?: string;
     mirrorDbPolicy?: MirrorDbPolicy;
     mirrorPruneOrphans?: boolean;
+    nowMs?: number;
+    versionDailyDays?: number;
+    versionQuarterlyKeep?: boolean;
+    versionDbMaxKeep?: number;
+    includeSoftwareSnapshot?: boolean;
   }
 ): Promise<DirectoryBackupResult> {
-  const ranAt = utcNowIso();
+  const effectiveNowMs =
+    typeof options?.nowMs === "number" && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+  const ranAt = new Date(effectiveNowMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const backupTaipeiDate = toTaipeiDate(ranAt) || todayTaipei();
   const integrity = storage.checkIntegrity();
   const dbPolicy: MirrorDbPolicy = options?.mirrorDbPolicy || "always";
   const pruneOrphans = Boolean(options?.mirrorPruneOrphans);
@@ -533,6 +600,7 @@ export async function runDirectoryMirrorBackup(
       files_count: 0,
       copied_files: 0,
       skipped_unchanged: 0,
+      versioned_files: 0,
       archived_orphans: 0,
       mirror_db_policy: dbPolicy,
       db_snapshot_skipped: false,
@@ -563,9 +631,10 @@ export async function runDirectoryMirrorBackup(
         }
       }
     } catch {
-      // No existing manifest or unreadable; fall back to direct destination hashing / full copy
+      // No existing manifest or unreadable; fall back to verified source-vs-destination hashing
     }
 
+    const rawImportsShaMap = storage.getRawImportsSha256Map();
     const sources: SourceFileDescriptor[] = [];
     let dbSnapshotSkipped = false;
     let preservedDbEntry: ManifestFileEntry | null = null;
@@ -577,7 +646,7 @@ export async function runDirectoryMirrorBackup(
       let reusedWeekly = false;
       try {
         const st = await fsp.stat(existingDestDb);
-        const ageMs = Date.now() - st.mtimeMs;
+        const ageMs = effectiveNowMs - st.mtimeMs;
         if (st.isFile() && st.size > 0 && ageMs >= 0 && ageMs < 7 * 86400_000) {
           const prevDb = prevManifestMap.get("archive.db");
           if (prevDb && prevDb.size_bytes === st.size) {
@@ -601,10 +670,23 @@ export async function runDirectoryMirrorBackup(
       sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
     }
 
+    // Refresh offline viewer + sharded full-text index (U1), standalone restore tool (M5c), and software snapshot (M5b)
     try {
       writeOfflineViewer(storage);
     } catch {
       // Best-effort offline viewer refresh before mirroring
+    }
+    try {
+      writeStandaloneRestoreTool(storage.archive_dir);
+    } catch {
+      // Best-effort standalone restore script refresh
+    }
+    if (options?.includeSoftwareSnapshot !== false) {
+      try {
+        ensureSoftwareSnapshot(storage.archive_dir, { nowMs: effectiveNowMs });
+      } catch {
+        // Best-effort software snapshot bundle
+      }
     }
 
     sources.push(...(await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest])));
@@ -629,6 +711,7 @@ export async function runDirectoryMirrorBackup(
     const manifestFiles: ManifestFileEntry[] = [];
     let copiedFiles = 0;
     let skippedUnchanged = 0;
+    let versionedFiles = 0;
     let totalBytes = 0;
 
     for (const src of sources) {
@@ -659,6 +742,11 @@ export async function runDirectoryMirrorBackup(
         if (unchanged) {
           skippedUnchanged += 1;
         } else {
+          // M2: Preserve overwritten replica file into _versions/<taipeiDate>/<relPath>
+          if (dstStat) {
+            const saved = await preserveExistingReplicaFile(resolvedDest, src.relPath, destPath, backupTaipeiDate);
+            if (saved) versionedFiles += 1;
+          }
           const tmpTarget = `${destPath}.tmp_${process.pid}`;
           await fsp.writeFile(tmpTarget, src.buffer);
           await fsp.rename(tmpTarget, destPath);
@@ -672,15 +760,34 @@ export async function runDirectoryMirrorBackup(
       const srcStat = await fsp.stat(src.absPath!);
       let needsCopy = true;
       let reusedInfo: { sha256: string; size_bytes: number } | null = null;
+      const authoritativeSha =
+        extractAssetFilenameSha256(src.relPath) || rawImportsShaMap.get(src.relPath) || null;
 
       if (dstStat && dstStat.size === srcStat.size) {
         if (src.immutableHint) {
-          // Content-addressed immutable file (_assets/, _imports_raw/): exact size match is already identical.
-          needsCopy = false;
-          if (prevEntry && prevEntry.size_bytes === srcStat.size) {
+          // M6: When previous manifest exists AND agrees with any authoritative hash, fast-skip.
+          // When NO previous manifest exists (or manifest hash disagrees with authoritative hash),
+          // NEVER trust destPath blindly — verify BOTH source and destination hashes!
+          if (
+            prevEntry &&
+            prevEntry.size_bytes === srcStat.size &&
+            (!authoritativeSha || prevEntry.sha256 === authoritativeSha)
+          ) {
+            needsCopy = false;
             reusedInfo = { sha256: prevEntry.sha256, size_bytes: srcStat.size };
           } else {
-            reusedInfo = await hashFileStream(destPath);
+            const srcInfo = await hashFileStream(src.absPath!);
+            const dstInfo = await hashFileStream(destPath);
+            if (
+              dstInfo.sha256 === srcInfo.sha256 &&
+              (!authoritativeSha || dstInfo.sha256 === authoritativeSha)
+            ) {
+              needsCopy = false;
+              reusedInfo = srcInfo;
+            } else {
+              // Corrupted destination (or mismatch against source/authoritative hash): overwrite from source
+              needsCopy = true;
+            }
           }
         } else {
           // Mutable file (conversation.md, raw.json, _audit_events.jsonl, archive.db, README):
@@ -700,6 +807,11 @@ export async function runDirectoryMirrorBackup(
       }
 
       if (needsCopy) {
+        // M2: Before overwriting an existing destination file, preserve it in _versions/<taipeiDate>/<relPath>
+        if (dstStat) {
+          const saved = await preserveExistingReplicaFile(resolvedDest, src.relPath, destPath, backupTaipeiDate);
+          if (saved) versionedFiles += 1;
+        }
         // Atomic-ish stream copy while computing SHA-256 in a single streaming pass!
         const sha = crypto.createHash("sha256");
         const tmpTarget = `${destPath}.tmp_${process.pid}`;
@@ -751,14 +863,21 @@ export async function runDirectoryMirrorBackup(
       totalBytes += preservedDbEntry.size_bytes;
     }
 
+    // M2: Enforce _versions/ retention policy
+    await pruneBackupVersions(resolvedDest, {
+      nowMs: effectiveNowMs,
+      dailyDays: options?.versionDailyDays ?? 30,
+      quarterlyKeep: options?.versionQuarterlyKeep ?? true,
+      dbMaxKeep: options?.versionDbMaxKeep ?? 3,
+    });
+
     let archivedOrphans = 0;
     if (pruneOrphans) {
       const expectedPaths = new Set<string>([
         ...manifestFiles.map((f) => f.path),
         "backup_manifest.json",
       ]);
-      const dateFolder = todayTaipei();
-      const archiveRemovedRoot = path.join(resolvedDest, "_archived_removed", dateFolder);
+      const archiveRemovedRoot = path.join(resolvedDest, "_archived_removed", backupTaipeiDate);
 
       const walkDest = async (curDir: string) => {
         let entries: fs.Dirent[];
@@ -770,7 +889,15 @@ export async function runDirectoryMirrorBackup(
         for (const entry of entries) {
           const full = path.join(curDir, entry.name);
           const rel = path.relative(resolvedDest, full).replace(/\\/g, "/");
-          if (rel === "_archived_removed" || rel.startsWith("_archived_removed/")) continue;
+          // M2: Protect both _archived_removed and _versions from orphan pruning
+          if (
+            rel === "_archived_removed" ||
+            rel.startsWith("_archived_removed/") ||
+            rel === "_versions" ||
+            rel.startsWith("_versions/")
+          ) {
+            continue;
+          }
           if (entry.isDirectory()) {
             await walkDest(full);
             continue;
@@ -814,7 +941,8 @@ export async function runDirectoryMirrorBackup(
       },
       includes_config: Boolean(sanitizedCfg),
       config_sanitized: Boolean(sanitizedCfg),
-      includes_sensitive_encrypted_bundle: encryptedSensitiveCount > 0 || Boolean(options?.encryptSensitive && options?.passphrase),
+      includes_sensitive_encrypted_bundle:
+        encryptedSensitiveCount > 0 || Boolean(options?.encryptSensitive && options?.passphrase),
       files_count: manifestFiles.length,
       total_bytes: totalBytes,
       files: manifestFiles,
@@ -829,6 +957,7 @@ export async function runDirectoryMirrorBackup(
       files_count: manifestFiles.length,
       copied_files: copiedFiles,
       skipped_unchanged: skippedUnchanged,
+      versioned_files: versionedFiles,
       archived_orphans: archivedOrphans,
       mirror_db_policy: dbPolicy,
       db_snapshot_skipped: dbSnapshotSkipped,
@@ -845,6 +974,7 @@ export async function runDirectoryMirrorBackup(
       files_count: 0,
       copied_files: 0,
       skipped_unchanged: 0,
+      versioned_files: 0,
       archived_orphans: 0,
       mirror_db_policy: dbPolicy,
       db_snapshot_skipped: false,
@@ -864,10 +994,14 @@ export async function runDirectoryMirrorBackup(
 }
 
 /**
- * A4: Verifies every file listed in a backup destination's backup_manifest.json via streaming SHA-256.
- * Detects missing files and bit-rot / corruption.
+ * A4 + M6: Verifies every file listed in a backup destination's backup_manifest.json via streaming SHA-256.
+ * Also cross-checks content-addressed `_assets/` filenames (excluding `_assets/thumbs/`) and optional
+ * `expectedHashes` (e.g. `raw_imports.sha256`) so manifest tampering/corruption cannot mask bit-rot.
  */
-export async function verifyBackupReplica(destinationDir: string): Promise<ReplicaVerifyResult> {
+export async function verifyBackupReplica(
+  destinationDir: string,
+  options?: { expectedHashes?: Map<string, string> }
+): Promise<ReplicaVerifyResult> {
   const checkedAt = utcNowIso();
   const resolvedDest = path.resolve(String(destinationDir || "").trim());
   const manifestPath = path.join(resolvedDest, "backup_manifest.json");
@@ -903,11 +1037,14 @@ export async function verifyBackupReplica(destinationDir: string): Promise<Repli
         continue;
       }
 
+      const authoritativeSha =
+        extractAssetFilenameSha256(rel) || options?.expectedHashes?.get(rel) || null;
+      const expectedSha = authoritativeSha || entry.sha256;
       const actual = await hashFileStream(target);
-      if (actual.sha256 !== entry.sha256) {
+      if (actual.sha256 !== entry.sha256 || (authoritativeSha && actual.sha256 !== authoritativeSha)) {
         corruptedFiles.push({
           path: rel,
-          expected_sha256: entry.sha256,
+          expected_sha256: expectedSha,
           actual_sha256: actual.sha256,
         });
       } else {
@@ -942,6 +1079,223 @@ export async function verifyBackupReplica(destinationDir: string): Promise<Repli
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+async function copyFileAtomicToReplica(
+  srcPath: string,
+  destPath: string,
+  relPath: string
+): Promise<void> {
+  await fsp.mkdir(path.dirname(destPath), { recursive: true });
+  const tmpTarget = `${destPath}.repair_tmp_${process.pid}_${Date.now()}`;
+  const rs = fs.createReadStream(srcPath, { highWaterMark: 64 * 1024 });
+  const ws = fs.createWriteStream(tmpTarget);
+  await pipeline(rs, ws);
+  try {
+    await fsp.chmod(destPath, 0o644);
+  } catch {
+    // ignore if missing
+  }
+  await fsp.rename(tmpTarget, destPath);
+  if (relPath.startsWith("_imports_raw/")) {
+    try {
+      await fsp.chmod(destPath, 0o444);
+    } catch {
+      // ignore on platforms without POSIX mode
+    }
+  }
+}
+
+/**
+ * M6: Automatically repairs missing or corrupted files in a backup replica.
+ * For each damaged/missing file:
+ *   1. Try active `storage.archive_dir` (file SHA-256 MUST equal expected SHA-256)
+ *   2. Try each sibling destination in `otherDestinations` (file SHA-256 MUST equal expected SHA-256)
+ *   3. Otherwise record in `unrepairable_files`
+ * Re-verifies the replica after repair and records a `replica_repair` entry in `maintenance_runs`.
+ */
+export async function repairReplica(
+  storage: ArchiveStorage,
+  destinationDir: string,
+  options?: {
+    otherDestinations?: string[];
+    verifyResult?: ReplicaVerifyResult;
+    expectedHashes?: Map<string, string>;
+    configPath?: string;
+    recordRun?: boolean;
+  }
+): Promise<ReplicaRepairResult> {
+  const repairedAt = utcNowIso();
+  const resolvedDest = path.resolve(String(destinationDir || "").trim());
+  const expectedHashes = new Map<string, string>(storage.getRawImportsSha256Map());
+  if (options?.expectedHashes) {
+    for (const [k, v] of options.expectedHashes.entries()) {
+      expectedHashes.set(k, v);
+    }
+  }
+
+  const initialVerify =
+    options?.verifyResult || (await verifyBackupReplica(resolvedDest, { expectedHashes }));
+
+  if (!initialVerify.manifest_found) {
+    return {
+      ok: false,
+      destination: resolvedDest,
+      repaired_files: [],
+      unrepairable_files: [
+        {
+          path: "backup_manifest.json",
+          expected_sha256: "",
+          reason: "找不到 backup_manifest.json，無法定位預期雜湊",
+        },
+      ],
+      post_verify: initialVerify,
+      repaired_at: repairedAt,
+    };
+  }
+
+  const manifestPath = path.join(resolvedDest, "backup_manifest.json");
+  const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8")) as BackupManifest;
+  const manifestMap = new Map<string, ManifestFileEntry>();
+  for (const f of manifest.files || []) {
+    if (f?.path) manifestMap.set(f.path, f);
+  }
+
+  // Collect all broken files (missing + corrupted)
+  const broken = new Map<string, string>();
+  for (const rel of initialVerify.missing_files) {
+    const auth = extractAssetFilenameSha256(rel) || expectedHashes.get(rel);
+    const exp = auth || manifestMap.get(rel)?.sha256 || "";
+    broken.set(rel, exp);
+  }
+  for (const item of initialVerify.corrupted_files) {
+    const auth = extractAssetFilenameSha256(item.path) || expectedHashes.get(item.path);
+    broken.set(item.path, auth || item.expected_sha256);
+  }
+
+  const siblingDirs = Array.from(
+    new Set(
+      (options?.otherDestinations || [])
+        .map((d) => String(d || "").trim())
+        .filter(Boolean)
+        .map((d) => path.resolve(d))
+        .filter((d) => d !== resolvedDest && fs.existsSync(d))
+    )
+  );
+
+  const repairedFiles: Array<{ path: string; repaired_from: string; sha256: string }> = [];
+  const unrepairableFiles: Array<{ path: string; expected_sha256: string; reason: string }> = [];
+  let manifestUpdated = false;
+
+  for (const [relPath, expectedSha] of broken.entries()) {
+    const destPath = path.resolve(resolvedDest, ...relPath.split("/"));
+    if (!destPath.startsWith(resolvedDest + path.sep)) {
+      unrepairableFiles.push({ path: relPath, expected_sha256: expectedSha, reason: "路徑越界" });
+      continue;
+    }
+
+    let repairedFrom: string | null = null;
+
+    // 1. Try active source archive_dir
+    if (relPath === "config.json") {
+      const buf = buildSanitizedConfigBuffer(options?.configPath);
+      if (buf && (!expectedSha || hashBuffer(buf).sha256 === expectedSha)) {
+        const tmpTarget = `${destPath}.repair_tmp_${process.pid}`;
+        await fsp.writeFile(tmpTarget, buf);
+        await fsp.rename(tmpTarget, destPath);
+        repairedFrom = "source:config.json";
+      }
+    } else {
+      const srcPath = path.resolve(storage.archive_dir, ...relPath.split("/"));
+      if (
+        srcPath.startsWith(path.resolve(storage.archive_dir) + path.sep) &&
+        fs.existsSync(srcPath)
+      ) {
+        try {
+          const st = await fsp.stat(srcPath);
+          if (st.isFile()) {
+            const srcHash = await hashFileStream(srcPath);
+            if (expectedSha && srcHash.sha256 === expectedSha) {
+              await copyFileAtomicToReplica(srcPath, destPath, relPath);
+              repairedFrom = `source:${storage.archive_dir}`;
+            }
+          }
+        } catch {
+          // fall through to sibling replicas
+        }
+      }
+    }
+
+    // 2. Try sibling replicas if source failed or was also corrupted
+    if (!repairedFrom && expectedSha) {
+      for (const sibDir of siblingDirs) {
+        const sibPath = path.resolve(sibDir, ...relPath.split("/"));
+        if (!sibPath.startsWith(sibDir + path.sep) || !fs.existsSync(sibPath)) continue;
+        try {
+          const st = await fsp.stat(sibPath);
+          if (!st.isFile()) continue;
+          const sibHash = await hashFileStream(sibPath);
+          if (sibHash.sha256 === expectedSha) {
+            await copyFileAtomicToReplica(sibPath, destPath, relPath);
+            repairedFrom = `replica:${sibDir}`;
+            break;
+          }
+        } catch {
+          // try next sibling
+        }
+      }
+    }
+
+    if (repairedFrom) {
+      repairedFiles.push({ path: relPath, repaired_from: repairedFrom, sha256: expectedSha });
+      const entry = manifestMap.get(relPath);
+      if (entry && entry.sha256 !== expectedSha) {
+        entry.sha256 = expectedSha;
+        manifestUpdated = true;
+      }
+    } else {
+      unrepairableFiles.push({
+        path: relPath,
+        expected_sha256: expectedSha,
+        reason: "來源封存與所有其他副本皆找不到雜湊相符的完好檔案",
+      });
+    }
+  }
+
+  if (manifestUpdated) {
+    await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  }
+
+  const postVerify = await verifyBackupReplica(resolvedDest, { expectedHashes });
+  const ok = postVerify.ok && unrepairableFiles.length === 0;
+
+  if (options?.recordRun !== false && !storage.is_read_only) {
+    storage.recordMaintenanceRun({
+      task_type: "replica_repair",
+      status: ok ? "ok" : "error",
+      summary: ok
+        ? `已自動修復副本 ${resolvedDest} 的 ${repairedFiles.length} 個檔案並通過重新校驗`
+        : `副本 ${resolvedDest} 修復完成 ${repairedFiles.length} 檔，仍有 ${unrepairableFiles.length} 檔無法修復：${unrepairableFiles
+            .map((u) => u.path)
+            .join(", ")}`,
+      details: {
+        destination: resolvedDest,
+        repaired_files: repairedFiles,
+        unrepairable_files: unrepairableFiles,
+        post_verify: postVerify,
+      },
+      ran_at: repairedAt,
+    });
+  }
+
+  return {
+    ok,
+    destination: resolvedDest,
+    repaired_files: repairedFiles,
+    unrepairable_files: unrepairableFiles,
+    post_verify: postVerify,
+    repaired_at: repairedAt,
+  };
 }
 
 /**
@@ -1031,3 +1385,144 @@ export async function verifyEncryptedBackupDecrypt(
     };
   }
 }
+
+export interface ArchiveMigrationResult {
+  ok: boolean;
+  source_dir: string;
+  target_dir: string;
+  verified_files: number;
+  total_bytes: number;
+  db_integrity_ok: boolean;
+  target_inside_git_repo: boolean;
+  old_dir_kept: boolean;
+  restart_required: boolean;
+  migrated_at: string;
+}
+
+/**
+ * M4: Guided safe migration of AI_Archive/ to a new directory (typically outside the git repo).
+ * Copies all files + WAL-safe archive.db snapshot, verifies every single file's SHA-256 & DB integrity,
+ * then updates config via callback while preserving the original folder untouched until user confirmation.
+ */
+export async function migrateArchiveDirectory(
+  storage: ArchiveStorage,
+  targetDir: string,
+  options?: {
+    updateConfig?: (nextArchiveDir: string) => void;
+  }
+): Promise<ArchiveMigrationResult> {
+  const migratedAt = utcNowIso();
+  const trimmed = String(targetDir || "").trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    throw new Error("目標封存資料夾路徑無效。");
+  }
+
+  const sourceDir = path.resolve(storage.archive_dir);
+  const resolvedTarget = path.resolve(trimmed);
+
+  if (resolvedTarget === sourceDir) {
+    throw new Error("目標路徑與目前的封存資料夾相同。");
+  }
+  if (isPathInsideOrEqual(resolvedTarget, sourceDir)) {
+    throw new Error("目標路徑不可位於目前封存資料夾內部。");
+  }
+  if (isPathInsideOrEqual(sourceDir, resolvedTarget)) {
+    throw new Error("目標路徑不可為目前封存資料夾的上層目錄。");
+  }
+
+  if (fs.existsSync(resolvedTarget)) {
+    const stat = await fsp.stat(resolvedTarget);
+    if (!stat.isDirectory()) {
+      throw new Error("目標路徑已存在且不是資料夾。");
+    }
+    const existingEntries = await fsp.readdir(resolvedTarget);
+    if (existingEntries.length > 0) {
+      throw new Error("目標資料夾不是空的，請指定一個空白或尚未建立的資料夾。");
+    }
+  }
+
+  await fsp.mkdir(resolvedTarget, { recursive: true });
+
+  const skipTopDbFiles = new Set([
+    "archive.db",
+    "archive.db-wal",
+    "archive.db-shm",
+    "archive.db-journal",
+  ]);
+  const filesToCopy: Array<{ relPath: string; absPath: string }> = [];
+
+  const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (entry.name === "." || entry.name === "..") continue;
+      if (!relPrefix && entry.isFile() && skipTopDbFiles.has(entry.name)) continue;
+      const absPath = path.join(dirPath, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await fsp.mkdir(path.join(resolvedTarget, ...relPath.split("/")), { recursive: true });
+        await walk(absPath, relPath);
+      } else if (entry.isFile()) {
+        filesToCopy.push({ relPath, absPath });
+      }
+    }
+  };
+
+  await walk(sourceDir, "");
+
+  let verifiedFiles = 0;
+  let totalBytes = 0;
+
+  for (const file of filesToCopy) {
+    const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
+    await fsp.mkdir(path.dirname(destAbs), { recursive: true });
+    const srcHash = await hashFileStream(file.absPath);
+    await pipeline(
+      fs.createReadStream(file.absPath, { highWaterMark: 64 * 1024 }),
+      fs.createWriteStream(destAbs)
+    );
+    const dstHash = await hashFileStream(destAbs);
+    if (srcHash.sha256 !== dstHash.sha256 || srcHash.size_bytes !== dstHash.size_bytes) {
+      throw new Error(`檔案複製後 SHA-256 驗證失敗：${file.relPath}（已中止，原設定與舊資料夾未變更）`);
+    }
+    verifiedFiles += 1;
+    totalBytes += dstHash.size_bytes;
+  }
+
+  // Create a clean online snapshot of archive.db and verify its SQLite integrity
+  const destDbPath = path.join(resolvedTarget, "archive.db");
+  storage.createVacuumSnapshot(destDbPath);
+  const verifyDb = new DatabaseSync(destDbPath, { readOnly: true });
+  let dbIntegrityOk = false;
+  try {
+    const rows = verifyDb.prepare("PRAGMA integrity_check;").all() as Array<Record<string, unknown>>;
+    const msgs = rows.map((r) => String(Object.values(r)[0] ?? "")).filter(Boolean);
+    dbIntegrityOk = msgs.length === 1 && msgs[0].toLowerCase() === "ok";
+  } finally {
+    verifyDb.close();
+  }
+  if (!dbIntegrityOk) {
+    throw new Error("複製後的 archive.db 完整性檢查失敗（已中止，原設定與舊資料夾未變更）。");
+  }
+  const dbHash = await hashFileStream(destDbPath);
+  verifiedFiles += 1;
+  totalBytes += dbHash.size_bytes;
+
+  if (options?.updateConfig) {
+    options.updateConfig(resolvedTarget);
+  }
+
+  return {
+    ok: true,
+    source_dir: sourceDir,
+    target_dir: resolvedTarget,
+    verified_files: verifiedFiles,
+    total_bytes: totalBytes,
+    db_integrity_ok: dbIntegrityOk,
+    target_inside_git_repo: isPathInsideGitRepo(resolvedTarget),
+    old_dir_kept: true,
+    restart_required: true,
+    migrated_at: migratedAt,
+  };
+}
+

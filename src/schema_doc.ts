@@ -98,12 +98,28 @@ AI_Archive/
 │   └── thumbs/<sha256>.webp         # 選配衍生縮圖（不取代原檔）
 ├── _imports_raw/                    # 官方匯出原始壓縮檔保險庫（唯讀保存，留作未來重新解析）
 │   └── <platform>/<YYYY-MM-DD>_<sha256>.<ext>
+├── _user_metadata/                  # 使用者人工標註純文字副本（JSON，UTF-8，可獨立於 archive.db 還原）
+│   ├── life_stages.json             # 人生階段清單（保留原 id、起訖日期、顏色與備註）
+│   └── people.json                  # 人物對照表（保留原 id、is_self 與各平台別名陣列）
+├── _viewer_index/                   # 離線瀏覽器分片全文搜尋索引（每片上限 5 MB，依年份／月份切分）
+│   └── <YYYY>.json                  # 或 <YYYY>-<MM>.json（UTF-8 JSON）
+├── _reviews/                        # 年度回顧靜態 HTML（完全離線、零外部連結，直接用瀏覽器開啟）
+│   └── <YYYY>.html
+├── _inbox/                          # 官方匯出檔自動監控收件匣（放下官方匯出檔即自動匯入並封存原檔）
+│   └── _failed/                     # 無法辨識或解析失敗的檔案隔離區
+├── _pre_change_snapshots/           # 本機批次異動前安全快照（重分類／重解析前自動保留文字檔，最多 5 份）
+├── _software/                       # 本軟體原始碼＋package-lock.json 可重現快照（供未來離線安裝）
+│   └── ai-archive-suite-<ver>-<commit>.zip
+├── _tools/                          # 不依賴 Node.js 的獨立還原工具
+│   └── standalone_restore.py        # 僅使用 Python 3 標準函式庫，從資料夾重建 SQLite 與 CSV
 └── <platform>/                      # 各平台對話資料夾（如 chatgpt, claude, line, notes, calendar...）
     └── [<account_id>/]              # 多帳號時以子資料夾區分；單帳號直接放於平台層
         └── <YYYY-MM-DD>_<標題>_<短雜湊>/
             ├── conversation.md      # 人類直接可讀的 Markdown 對話全文（含 YAML 檔頭）
             └── raw.json             # 結構化完整紀錄（含訊息時間、編輯歷程、刪除紀錄、分支、引用與事件）
 \`\`\`
+
+> **異地備份副本額外目錄**：異地副本根目錄另含 \`backup_manifest.json\`（SHA-256 清單）與 \`_versions/<YYYY-MM-DD>/\`（覆寫前歷史版本保護：保留近 30 天每日版本與更早每季 1 份，\`archive.db\` 最多保留 3 份）。
 
 ---
 
@@ -142,19 +158,31 @@ AI_Archive/
 - 完整記錄每一筆 \`conversation_created\`、\`message_added\`、\`message_edited\`、\`message_deleted\`、\`conversation_deleted\`、\`conversation_restored\` 事件及其 \`occurred_at\`、\`recorded_at\`、\`external_id\`、\`previous_content\` 與 \`new_content\`。
 - 刪除 \`archive.db\` 執行重建時，會自動從 \`_audit_events.jsonl\`（並以各 \`raw.json\` 內的 \`events[]\` 補齊）完整還原 \`audit_events\` 資料表，不會遺失「何時新增、何時修改、何時刪除」的歷史紀錄。
 
-### 2.4 \`backup_manifest.json\`（備份完整性清單）
+### 2.4 \`_user_metadata/life_stages.json\` 與 \`people.json\`（使用者人工標註純文字副本）
+- 編碼：**UTF-8 JSON**（每次新增、修改或刪除人生階段／人物對照後以暫存檔＋原子 rename 自動寫出，並納入異地備份與 manifest）。
+- \`life_stages.json\`：含 \`schema_version\`、\`updated_at\` 與 \`life_stages[]\`（每筆含 \`id\`、\`name\`、\`start_date\`、\`end_date\`、\`color\`、\`note\`、\`created_at\`）。
+- \`people.json\`：含 \`schema_version\`、\`updated_at\` 與 \`people[]\`（每筆含 \`id\`、\`display_name\`、\`note\`、\`is_self\`、\`created_at\`、\`updated_at\` 與 \`aliases[]\`，其中別名含 \`id\`、\`platform\`、\`speaker_name\`）。
+- 刪除 \`archive.db\` 重建或全新啟動時，系統會從這兩個 JSON 檔完整還原並保留原 \`id\`，確保語料匯出隱私脫敏與人物標註永不遺失。
+
+### 2.5 \`backup_manifest.json\` 與 \`_versions/\`（備份完整性清單與歷史版本保護）
 - 位於每次異地備份與 ZIP 備份根目錄。
 - 內含 \`schema_version\`、\`created_at\`、\`integrity\`（資料庫完整性檢查結果）與 \`files[]\`（每個備份檔案的相對路徑 \`path\`、位元組大小 \`size_bytes\` 與 \`sha256\`）。
-- 備份內的 \`config.json\` **已移除 \`api_token\`**，以防備份檔外流造成本機 API 授權外洩；還原啟動時程式會自動重新產生新的隨機 token。
+- 備份內的 \`config.json\` **已移除 \`api_token\` 與 \`heartbeat_url\`**，以防備份檔外流造成本機 API 授權或外部心跳 URL 外洩；還原啟動時程式會自動重新產生新的隨機 token。
+- 每次異地備份覆寫既有檔案前，會先將舊檔保留至 \`_versions/<YYYY-MM-DD>/<相對路徑>\`（同一天僅保留第一份，避免同日連續寫壞時沖掉早上的好版本），並保留近 30 天每日版本＋更早每季 1 份。
 
-### 2.5 \`archive.db\`（SQLite 3 索引資料庫）
+### 2.6 \`_viewer_index/\`、\`_reviews/\` 與 \`_software/\`
+- \`_viewer_index/\`：供 \`offline_viewer.html\` 離線全文搜尋使用的分片 JSON 索引（每檔不超過 5 MB），與主檔各自獨立，可隨時重新產生。
+- \`_reviews/<YYYY>.html\`：每年自動產生的獨立離線年度回顧頁（完全自包含 CSS，無任何外部網路連線）。
+- \`_software/\`：包含本程式原始碼與鎖定版 \`package-lock.json\` 的 ZIP 快照，未來若需重裝執行環境請使用 \`npm ci\` 還原精確依賴版本。
+
+### 2.7 \`archive.db\`（SQLite 3 索引資料庫）
 - 標準 SQLite 3 格式（WAL 模式），主要資料表：
   - \`conversations\`（含 \`related_conversation_ids\`）、\`messages\`（含 \`taipei_date\` 索引欄位）、\`assets\`（含 \`ocr_text\` / \`ocr_status\`）、\`audit_events\`
   - \`conversations_fts\`（unicode61）、\`conversations_fts_trigram\`（中文 3 字以上全文檢索）
   - \`conversation_embeddings\`（選配本機語意向量索引）
   - \`raw_imports\`（原始官方匯出檔保險庫紀錄）
-  - \`life_stages\`（人生階段日期區間）
-  - \`people\`（含 \`is_self\` 標記） / \`person_aliases\`（跨平台人物對照表）
+  - \`life_stages\`（人生階段日期區間，同步備份至 \`_user_metadata/life_stages.json\`）
+  - \`people\`（含 \`is_self\` 標記） / \`person_aliases\`（跨平台人物對照表，同步備份至 \`_user_metadata/people.json\`）
   - \`maintenance_runs\`（自動備份、副本校驗與重建驗證紀錄）
   - \`adapter_events\`（收集健康監控事件）
   - \`schema_meta\`（資料庫架構版本與遷移紀錄）
@@ -174,14 +202,19 @@ AI_Archive/
      - macOS / Linux：\`sha256sum <檔案路徑>\`
 7. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
    - 演算法為標準 **AES-256-GCM**，金鑰派生使用 **scrypt**（參數 \`N=16384, r=8, p=1, keylen=32\`，salt 與 iv 與 authTag 皆以 base64 明文記載於封包 JSON 檔頭）。任何支援 AES-256-GCM 與 scrypt 的語言（Node.js、Python \`cryptography\`、OpenSSL）皆可獨立解密。
-8. **用現有程式從資料夾重建 \`archive.db\`**：
-   - 即使刪除 \`archive.db\`，只要執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\` 與 \`_assets/\` 完整重建資料庫、事件日誌與全文檢索索引。
+8. **不靠 Node.js 用 Python 3 獨立還原（\`_tools/standalone_restore.py\`）**：
+   - 僅使用 Python 3 內建標準函式庫（零第三方套件），可直接從封存資料夾重建標準 SQLite 資料庫與 CSV 匯出：
+     \`\`\`bash
+     python3 _tools/standalone_restore.py --archive . --out ./rebuilt.sqlite --csv ./rebuilt_messages.csv
+     \`\`\`
+9. **用現有程式從資料夾重建 \`archive.db\`**：
+   - 即使刪除 \`archive.db\`，只要解壓 \`_software/\` 內快照並執行 \`npm ci\` 安裝鎖定相依後，執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\`、\`_user_metadata/\` 與 \`_assets/\` 完整重建資料庫、人生階段、人物對照表、事件日誌與全文檢索索引。
 
 ---
 
 ## 4. 建置時執行環境與相依套件版本紀錄
 
-> **長期失效風險提示**：本程式執行時依賴 Node.js 22 內建的 \`node:sqlite\` 模組（\`DatabaseSync\`，需 Node.js \`>=22.13.0\`）。未來 Node.js 版本若變更或移除 \`node:sqlite\` API，可能導致程式無法直接啟動；但這**完全不影響封存資料本身**——\`conversation.md\`、\`raw.json\`、\`_audit_events.jsonl\`、\`_assets/\`、\`_imports_raw/\` 與標準 SQLite 3 格式的 \`archive.db\` 均可獨立於本程式長期讀取。
+> **長期失效風險提示**：本程式執行時依賴 Node.js 22 內建的 \`node:sqlite\` 模組（\`DatabaseSync\`，需 Node.js \`>=22.13.0\`）。未來 Node.js 版本若變更或移除 \`node:sqlite\` API，可能導致程式無法直接啟動；但這**完全不影響封存資料本身**——\`conversation.md\`、\`raw.json\`、\`_audit_events.jsonl\`、\`_assets/\`、\`_imports_raw/\`、\`_tools/standalone_restore.py\` 與標準 SQLite 3 格式的 \`archive.db\` 均可獨立於本程式長期讀取。重現當年 Node 環境時請使用 \`npm ci\`（搭配 \`package-lock.json\`）。
 
 - 執行時期內建模組：\`node:sqlite\`（Node.js \`${process.version}\`，最低需求 \`>=22.13.0\`）
 ${depsList || "- （無額外 npm 相依套件）"}

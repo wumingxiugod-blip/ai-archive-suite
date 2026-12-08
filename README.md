@@ -7,21 +7,28 @@
 ## v3.1.0 終身封存版核心特色（含 v3.0.0 全能力＋規模與生態升級）
 
 ### 1. 檔案保真、零依賴重建、大檔匯入與保險庫重解析
-- **從資料夾完整重建資料庫（Worker 背景執行）**：就算 `archive.db` 損毀或遺失，只要保留 `AI_Archive/` 資料夾即可透過 `npm run rebuild-db` 完整重建 SQLite 與 FTS5 索引（優先讀 `raw.json`，無 `raw.json` 時自動降級解析 `conversation.md`）。系統並透過 `worker_threads` 在背景執行定期完整性檢查與臨時 DB 重建比對驗證，不阻塞擴充側錄。
+- **從資料夾完整重建資料庫（Worker 背景執行）**：就算 `archive.db` 損毀或遺失，只要保留 `AI_Archive/` 資料夾即可透過 `npm run rebuild-db` 完整重建 SQLite、FTS5 索引與使用者人工標註（優先讀 `raw.json`，無 `raw.json` 時自動降級解析 `conversation.md`，並從 `_user_metadata/life_stages.json` 與 `people.json` 保留原 ID 還原人生階段、人物與別名）。系統並透過 `worker_threads` 在背景執行定期完整性檢查與臨時 DB 重建比對驗證，不阻塞擴充側錄。
+- **使用者人工標註純文字雙寫（`_user_metadata/`）**：每次建立、更新或刪除「人生階段」與「人物對照表（含 `is_self` 與別名）」時，系統會以原子寫入（暫存檔 + rename）同步輸出 `AI_Archive/_user_metadata/life_stages.json` 與 `people.json`，並納入異地備份與重建驗證，避免刪庫重建後遺失人工標註與隱私脫敏名單。
 - **圖片預設保留原檔**：`keep_original_images` 預設為 `true`，所有圖片按原格式、原位元組（bit-exact）永久存於 `AI_Archive/_assets/`，並可選產生衍生 `.webp` 縮圖供儀表板預覽。
 - **百 MB～4 GB 串流大檔匯入與 `_imports_raw/` 重解析**：`/api/import` 支援磁碟串流暫存與進度條（另提供 CLI `npm run import -- <檔案路徑>`）。所有匯入的官方原始 ZIP / JSON / HTML / TXT / ICS 均以原位元組唯讀（`0444`）保存於 `AI_Archive/_imports_raw/<platform>/`，日後可透過儀表板或 `npm run reparse-vault` 一鍵用新版解析器重新解析。
-- **零伺服器離線瀏覽器 (`AI_Archive/offline_viewer.html`)**：單檔純 HTML（零外部 CDN），無須 Node.js，數十年後直接以任何瀏覽器開啟並選擇 `AI_Archive/` 資料夾，即可搜尋、篩選與閱讀所有對話與圖片。
+- **零伺服器離線瀏覽器（含分片全文搜尋 `AI_Archive/_viewer_index/`）**：單檔純 HTML（零外部 CDN），無須 Node.js，數十年後直接以任何瀏覽器開啟並選擇 `AI_Archive/` 資料夾，即可瀏覽並對數十萬則訊息全文搜尋（自動依年份／月份切分 5 MB 以內索引片）。
+- **本機批次變更前安全快照（`_pre_change_snapshots/`）**：執行「本人發言重分類」或 `_imports_raw/` 重解析前自動保存受影響的 `conversation.md` 與 `raw.json`（保留近 5 份，不複製 `_assets/`）。
 
-### 2. 完整異地備份、SHA-256 驗證、解密演練與長期可讀性
-- **非阻塞串流備份與進階鏡像策略**：無論是瀏覽器一鍵下載 ZIP（`GET /api/backup`）或本機異地鏡像（`POST /api/backup/run`），均完整涵蓋 `archive.db`（WAL 安全快照）、所有 `conversation.md`、`raw.json`、`offline_viewer.html`、`_assets/`、`_imports_raw/`、`README_FOR_FUTURE_ME.md`、已剝離 `api_token` 的 `config.json` 與逐檔 SHA-256 `backup_manifest.json`。支援 `mirror_db_policy`（`always` / `weekly` / `skip`）節省雲端同步流量，以及 `mirror_prune_orphans` 將異地孤兒檔案安全移至 `_archived_removed/<YYYY-MM-DD>/`（絕不硬刪）。
-- **排程異地備份、每季雜湊抽檢、加密子集解密演練與 5 年介質遷移提醒**：
-  - 於「儲存設定」填入一或多個異地目標路徑，即可定時鏡像備份並每 90 天逐檔驗證 SHA-256，偵測到遺失或位元損毀（bit-rot）時立即發出紅色嚴重警示。
-  - 可選開啟敏感對話子集加密（搭配環境變數 `ARCHIVE_BACKUP_PASSPHRASE`，採標準 AES-256-GCM + scrypt 封裝），並可在「封存維護中心」執行一鍵解密演練確認密語可用。
+### 2. 完整異地備份、歷史版本保護、自動修復、獨立 Python 還原與長期可讀性
+- **資料預設與程式碼分離**：全新安裝預設將封存資料夾放在程式碼目錄外（Windows：`%USERPROFILE%\Documents\AI_Archive`；macOS / Linux：`~/AI_Archive`），避免重新 clone 或 `git clean` 誤刪封存。既有安裝不會被自動搬移；若目前封存位於 Git 目錄內，「封存維護中心」會發出 `archive_inside_repo` 警告並提供「搬移封存資料夾」引導（逐檔 SHA-256 驗證後更新設定，並保留舊資料夾待手動確認）。
+- **覆寫前歷史版本保護（`_versions/`）**：異地鏡像備份在覆寫任何既有檔案前，會先將舊檔備份到副本的 `_versions/<YYYY-MM-DD>/<相對路徑>`（同日僅保留第一份，避免同日連續寫壞沖掉早上好版本），保留近 30 天每日版本＋更早每季 1 份，且 `archive.db` 歷史副本上限 3 份。
+- **非阻塞串流備份、權威雜湊防護與自動副本修復**：無論是瀏覽器一鍵下載 ZIP（`GET /api/backup`）或本機異地鏡像（`POST /api/backup/run`），均完整涵蓋 `archive.db`（WAL 安全快照）、所有 `conversation.md`、`raw.json`、`offline_viewer.html`、`_viewer_index/`、`_reviews/`、`_assets/`、`_imports_raw/`、`_user_metadata/`、`_software/`、`_tools/standalone_restore.py`、`README_FOR_FUTURE_ME.md`、已剝離 `api_token` 與 `heartbeat_url` 的 `config.json` 與逐檔 SHA-256 `backup_manifest.json`。支援 `mirror_db_policy`（`always` / `weekly` / `skip`）與 `mirror_prune_orphans`（移至 `_archived_removed/`）。每季校驗不僅檢查逐檔 SHA-256 與檔案名權威雜湊，也實際以唯讀方式驗證副本能否完整重建 SQLite；若偵測到副本損毀，會自動嘗試從來源封存或其他健康副本修復並重新校驗。
+- **可重現軟體快照（`_software/`）＋零依賴 Python 3 獨立還原工具（`_tools/standalone_restore.py`）**：備份時自動將本專案原始碼與 `package-lock.json` 打包至 `_software/`（保留最新 3 份＋各主版號最新 1 份），並寫入僅用 Python 3 標準函式庫的 `_tools/standalone_restore.py`，未來不需 Node.js 也能從封存重建 SQLite 與 CSV。
+- **主動失敗通知、外部選用死人開關與全平台靜默警示**：
+  - 建庫滿 7 天未設異地備份、副本無法修復或全平台長期停收時，會於桌面（或封存目錄）建立持久純文字提醒檔 `!AI_Archive需要處理.txt`（問題解決後自動刪除），並讓系統匣每 `alert_renotify_hours` 小時重複提醒。
+  - 可於「儲存設定」選填外部心跳網址（如 Healthchecks.io；預設停用完全不對外連線，啟用時僅送空 GET 訊號且不含任何私人資料）。
   - 距建庫或上次介質遷移滿 5 年時自動提醒複製資料至新硬碟並標記已遷移。
 - **給 20 年後自己的說明文件與 Schema v4**：自動於 `AI_Archive/README_FOR_FUTURE_ME.md` 維護純文字繁中指南；`schema_version: 4` 統一寫入 SQLite `PRAGMA user_version`、`conversation.md` frontmatter、`raw.json` 與 `backup_manifest.json`。
-- **各平台蒐集健康監控、重複偵測與年度活動統計**：於「封存維護中心」檢視平台健康度、官方匯出提醒、跨平台相似／重複對話（可關聯或合併）與年度活動熱圖。
+- **各平台蒐集健康監控、擴充版本相容檢查、重複偵測與年度活動統計**：於「封存維護中心」檢視平台健康度、Chrome 擴充版本相容性（`X-Extension-Version`）、官方匯出收件匣狀態、跨平台相似／重複對話（可關聯或合併）與年度活動熱圖。
 
 ### 3. 個人回憶瀏覽、標註、寫作與本機生態整合
+- **那年今天（On This Day）與年度回顧離線報告（`_reviews/<YYYY>.html`）**：首頁直接呈現往年今日（台北時間）的跨平台紀錄（自動標記 `captured` 時間不確定性），每年並自動產生零外部連線的靜態年度回顧頁（亦可於維護中心隨時手動產生與檢視）。
+- **官方匯出收件匣（`AI_Archive/_inbox/`）**：下載各平台官方備份 ZIP/JSON/TXT/ICS 後直接拖進 `_inbox/`（或 `<account_id>/` 子資料夾），系統待寫入穩定後自動偵測平台、SHA-256 去重、匯入並歸檔至 `_imports_raw/`；失敗檔案移至 `_inbox/_failed/` 並發出警告。
 - **按日期瀏覽（索引化台北時間 `Asia/Taipei`）**：透過 `messages.taipei_date` 索引快速分頁瀏覽每日跨平台互動，並完整渲染圖片與附件。
 - **人生階段標籤與人物對照表（含「這是本人」重分類）**：自訂日期區間標籤，合併跨平台暱稱並支援標記「這是本人」（自動保護本人姓名不被隱私脫敏，並可一鍵回溯重分類既有訊息角色）。
 - **個人寫作與筆記資料夾監控（增量快取）**：監控 `.md`、`.txt` 與 `.docx` 並以 `notes` 平台入庫，使用 `stampCache` 跳過未異動檔案，並保留 `previous_versions` 完整修改史。
@@ -47,10 +54,11 @@
 
 需要 **Node.js 22.13+**（內建免旗標 `node:sqlite`）。
 
-1. **安裝依賴**：
+1. **安裝依賴（含鎖定版 `package-lock.json`）**：
    ```bash
-   npm install
+   npm ci
    ```
+   *(若尚未建立或更新鎖定檔，亦可執行 `npm install`)*
 2. **啟動本機後台**（預設安全綁定 `127.0.0.1:18765`）：
    - **推薦（24 小時系統匣常駐＋開機自啟＋維護警示通知）**：雙擊 **`install_autostart.bat`**（登錄 Windows 工作排程器並啟動 `tray_daemon.ps1`，支援斷線重啟、每 10 分鐘輪詢維護警示並跳出系統匣氣球通知，右鍵可一鍵執行異地備份與雜湊驗證；純無圖示背景請執行 `install_autostart.bat --headless`，日誌統一輸出於 `logs/daemon.log`；移除請執行 `install_autostart.bat --uninstall`）。
    - **單次啟動系統匣**：雙擊 **`start_tray.vbs`**。
@@ -80,7 +88,10 @@ npm run reparse-vault -- --all
 # 啟動本機唯讀 MCP Server（stdio JSON-RPC 2.0，供 Claude Desktop / Cursor 使用）
 npm run mcp
 
-# 執行完整自動化測試（涵蓋 v2.2–v3.1 全部功能與安全驗證）
+# 不依賴 Node.js，用 Python 3 標準函式庫從資料夾獨立重建 SQLite 與 CSV
+python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt.csv
+
+# 執行完整自動化測試（涵蓋黃金檔回歸、跨平台安全、備份版本與自動修復等全套驗證）
 npm test
 
 # TypeScript 型別檢查

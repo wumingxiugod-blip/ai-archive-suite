@@ -1,4 +1,4 @@
-import { sanitizeExternalUrl } from "./storage.ts";
+import { sanitizeExternalUrl } from "./storage/utils.ts";
 
 export interface CitationItem {
   url: string;

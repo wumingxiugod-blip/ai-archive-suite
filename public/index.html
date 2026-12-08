@@ -492,6 +492,16 @@
             <h3>選擇左側對話開始檢視</h3>
             <p>支援 AI 平台、Meta (IG/FB/Messenger)、Discord、LINE、Google 日曆 (.ics) 官方備份匯入與個人筆記資料夾監控；切日一律使用台灣時間（Asia/Taipei）。</p>
           </div>
+          <div class="card" id="onThisDayCard" style="max-width:860px;width:100%;margin:0 auto;">
+            <h3 style="flex-wrap:wrap;gap:8px;">
+              <span>那年今天（On This Day · Asia/Taipei）</span>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <input type="date" id="onThisDayDateInput" class="inline-input" style="padding:4px 8px;font-size:12px;" title="切換查詢日期（預設台灣今日）" />
+                <button type="button" id="btnRefreshOnThisDay" style="padding:4px 9px;font-size:12px;">查詢</button>
+              </div>
+            </h3>
+            <div id="onThisDayList" style="font-size:12.5px;color:var(--muted);">載入往年今日紀錄中...</div>
+          </div>
         </div>
       </main>
     </div>
@@ -606,8 +616,8 @@
     <div class="page-scroll">
       <div class="page-inner">
         <div class="card">
-          <h3>
-            <span>終身封存維護與警示中心</span>
+          <h3 style="flex-wrap:wrap;gap:10px;">
+            <span style="white-space:nowrap;">終身封存維護與警示中心</span>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="primary" id="btnRunMirrorBackup">立即備份到異地</button>
               <button id="btnVerifyReplicas">校驗所有副本 SHA-256</button>
@@ -616,11 +626,28 @@
               <button id="btnOpenDecryptDrill" title="演練解密異地敏感備份檔">加密備份解密演練</button>
               <button id="btnRunOcrScan" title="擷取 .txt/.md/.docx 附件文字與選用 Windows 圖片 OCR">掃描附件文字／OCR</button>
               <button id="btnReindexEmbeddings" title="透過本機 Embedding 服務建立語意搜尋索引">重建語意索引</button>
+              <button id="btnOpenMoveArchive" title="將封存資料夾安全複製至專案目錄外並逐檔進行 SHA-256 驗證">搬移封存資料夾</button>
               <button id="btnMarkMigrated" title="完成硬碟或儲存媒體轉移後點擊以重設 5 年提醒">標記已完成媒體遷移</button>
             </div>
           </h3>
+          <div id="maintArchivePathBar" style="font-size:12px;color:var(--muted);margin-bottom:8px;display:flex;flex-wrap:wrap;align-items:center;gap:8px;"></div>
+          <div id="maintInboxBar" style="font-size:12px;color:var(--muted);margin-bottom:10px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:var(--panel-2);border:1px solid var(--border);border-radius:8px;">
+            <div id="maintInboxInfo">官方匯出收件匣（_inbox/）：載入中...</div>
+            <button type="button" id="btnScanInbox" style="padding:4px 10px;font-size:12px;">立即掃描收件匣</button>
+          </div>
           <div id="maintAlertsBox"></div>
           <div class="grid-3" id="maintSummaryCards" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="card">
+          <h3 style="flex-wrap:wrap;gap:8px;">
+            <span>年度回顧離線報告（_reviews/）</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <select id="reviewYearSelect" class="inline-input" style="padding:4px 8px;font-size:12px;"></select>
+              <button type="button" class="primary" id="btnGenerateReview" style="padding:4px 10px;font-size:12px;">產生年度回顧</button>
+            </div>
+          </h3>
+          <div id="yearlyReviewsBox" style="font-size:12.5px;color:var(--muted);">載入年度回顧清單中...</div>
         </div>
 
         <div class="card">
@@ -739,6 +766,29 @@
     </div>
   </div>
 
+  <!-- Move Archive Folder Modal (M4) -->
+  <div class="modal-backdrop" id="moveArchiveModal">
+    <div class="modal">
+      <h3>搬移封存資料夾（SHA-256 驗證）</h3>
+      <p style="font-size:12px;color:var(--muted);margin-top:0;line-height:1.5;">
+        安全流程：1. 完整複製至目標資料夾 → 2. 逐檔比對 SHA-256 與檢查 <code>archive.db</code> 完整性 → 3. 更新 <code>config.json</code> → 4. <strong>保留舊資料夾不自動刪除</strong>，待你重啟並確認無誤後再手動移除。
+      </p>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <label>目前封存資料夾</label>
+        <div id="moveArchiveCurrentPath" style="font-size:12px;font-family:monospace;padding:6px 8px;background:var(--bg);border:1px solid var(--border);border-radius:6px;word-break:break-all;"></div>
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label for="moveArchiveTargetPath">新封存資料夾路徑（建議放在程式碼目錄外）</label>
+        <input type="text" id="moveArchiveTargetPath" placeholder="例：C:\Users\你的名字\Documents\AI_Archive 或 ~/AI_Archive" style="width:100%;" />
+      </div>
+      <div class="import-result" id="moveArchiveResultBox"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
+        <button type="button" data-close-modal="1">關閉</button>
+        <button class="primary" id="btnDoMoveArchive">複製、驗證並更新設定</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Settings Modal -->
   <div class="modal-backdrop" id="settingsModal">
     <div class="modal">
@@ -781,6 +831,40 @@
       <div class="field">
         <label for="setMirrorPruneOrphans">異地備份自動隔離舊孤兒檔至 _archived_removed/</label>
         <input type="checkbox" id="setMirrorPruneOrphans" />
+      </div>
+      <div class="field">
+        <label>異地備份歷史版本保留：每日（天） / archive.db 上限（份）</label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="number" id="setBackupVersionDailyDays" min="1" max="3650" value="30" style="width:72px;" title="每日版本保留天數" />
+          <input type="number" id="setBackupVersionDbMaxKeep" min="1" max="100" value="3" style="width:68px;" title="archive.db 歷史副本最多保留份數" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="setBackupVersionQuarterlyKeep">超過每日天數後，保留每季 1 份歷史版本（_versions/）</label>
+        <input type="checkbox" id="setBackupVersionQuarterlyKeep" checked />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <label for="setHeartbeatUrl">外部心跳網址（選填，例如 Healthchecks.io；<strong>設定後將僅發送空 GET 請求對外連線，不含任何私人資料</strong>）</label>
+        <input type="text" id="setHeartbeatUrl" placeholder="留空表示停用（完全不對外連線）" style="width:100%;font-family:monospace;font-size:12px;" />
+      </div>
+      <div class="field">
+        <label for="setAlertFilePath">嚴重警示檔案路徑（留空預設桌面 !AI_Archive需要處理.txt）</label>
+        <input type="text" id="setAlertFilePath" placeholder="留空自動選桌面或封存目錄" style="width:230px;font-size:12px;" />
+      </div>
+      <div class="field">
+        <label>系統匣重複提醒間隔（小時） / 收件匣穩定等待（秒）</label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="number" id="setAlertRenotifyHours" min="1" max="720" value="24" style="width:70px;" title="未處理嚴重警示每 N 小時重提一次" />
+          <input type="number" id="setInboxSettleSeconds" min="1" max="3600" value="30" style="width:72px;" title="收件匣檔案大小穩定等待秒數" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="setInboxDir">官方匯出收件匣路徑（留空預設 AI_Archive/_inbox）</label>
+        <input type="text" id="setInboxDir" placeholder="留空使用 AI_Archive/_inbox" style="width:230px;font-size:12px;" />
+      </div>
+      <div class="field">
+        <label for="setOnThisDayTrayNotify">系統匣每日提醒「那年今天」回顧（預設關閉）</label>
+        <input type="checkbox" id="setOnThisDayTrayNotify" />
       </div>
       <div class="field">
         <label for="setEnableAssetOcr">啟用本機附件圖片 OCR（Windows 內建，預設關閉）</label>
@@ -910,6 +994,17 @@
           <button type="button" data-close-modal="1">關閉</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Yearly Review Viewer Modal (U2) -->
+  <div class="modal-backdrop" id="reviewViewerModal">
+    <div class="modal" style="width:min(960px,95vw);max-height:90vh;display:flex;flex-direction:column;">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <h3 id="reviewViewerTitle" style="margin:0;">年度回顧</h3>
+        <button type="button" data-close-modal="1">關閉</button>
+      </div>
+      <iframe id="reviewViewerFrame" sandbox="" style="flex:1;min-height:70vh;width:100%;border:1px solid var(--border);border-radius:10px;background:#0f172a;"></iframe>
     </div>
   </div>
 
@@ -1255,6 +1350,7 @@
         loadPeopleAndSuggestions();
       } else if (viewName === "maintenance") {
         loadMaintenanceCenter();
+        loadYearlyReviews();
         loadAnalytics();
         loadDuplicates();
       }
@@ -1367,6 +1463,15 @@
         document.getElementById("setExportReminderDays").value = data.settings.export_reminder_days || 120;
         document.getElementById("setMirrorDbPolicy").value = data.settings.mirror_db_policy || "weekly";
         document.getElementById("setMirrorPruneOrphans").checked = !!data.settings.mirror_prune_orphans;
+        document.getElementById("setBackupVersionDailyDays").value = data.settings.backup_version_daily_days ?? 30;
+        document.getElementById("setBackupVersionDbMaxKeep").value = data.settings.backup_version_db_max_keep ?? 3;
+        document.getElementById("setBackupVersionQuarterlyKeep").checked = data.settings.backup_version_quarterly_keep !== false;
+        document.getElementById("setHeartbeatUrl").value = data.settings.heartbeat_url || "";
+        document.getElementById("setAlertFilePath").value = data.settings.alert_file_path || "";
+        document.getElementById("setAlertRenotifyHours").value = data.settings.alert_renotify_hours ?? 24;
+        document.getElementById("setInboxDir").value = data.settings.inbox_dir || "";
+        document.getElementById("setInboxSettleSeconds").value = data.settings.inbox_settle_seconds ?? 30;
+        document.getElementById("setOnThisDayTrayNotify").checked = !!data.settings.on_this_day_tray_notify;
         document.getElementById("setEnableAssetOcr").checked = !!data.settings.enable_asset_ocr;
         document.getElementById("setSemanticEnabled").checked = !!data.settings.semantic_search_enabled;
         document.getElementById("setEmbeddingEndpoint").value = data.settings.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings";
@@ -2250,6 +2355,27 @@
       ]);
       if (!mRes.ok) return;
       const st = await mRes.json();
+      window.__lastMaintStatus = st;
+      const pathBar = document.getElementById("maintArchivePathBar");
+      if (pathBar && st.archive_dir) {
+        const repoBadge = st.archive_inside_repo
+          ? `<span class="sens-pill">位於程式碼目錄內，建議搬移</span>`
+          : `<span class="badge">位於程式碼目錄外</span>`;
+        const hbBadge = st.heartbeat_enabled
+          ? `<span class="badge amber" title="已設定外部心跳網址，僅發送空 GET 存活訊號，不含任何私人資料">外部心跳已啟用（會對外連線）</span>`
+          : `<span class="badge">純本機模式（外部心跳未啟用）</span>`;
+        const extBadge = st.extension_version
+          ? `<span class="acct-pill" title="最低相容版本 v${escapeHtml(st.min_compatible_extension_version || '3.1.0')}">Chrome 擴充 v${escapeHtml(st.extension_version)}</span>`
+          : `<span class="meta-pill">Chrome 擴充尚未連線</span>`;
+        pathBar.innerHTML = `<span>目前封存位置：<code>${escapeHtml(st.archive_dir)}</code></span>${repoBadge}${hbBadge}${extBadge}`;
+      }
+      const inboxInfo = document.getElementById("maintInboxInfo");
+      if (inboxInfo) {
+        const failedBadge = (st.inbox_failed_count || 0) > 0
+          ? ` <span class="sens-pill" style="margin-left:6px;">${st.inbox_failed_count} 個失敗檔待處理（_failed/）</span>`
+          : ` <span class="badge" style="margin-left:6px;">無異常檔</span>`;
+        inboxInfo.innerHTML = `官方匯出收件匣：<code>${escapeHtml(st.inbox_dir || "_inbox")}</code>（下載官方備份放進此資料夾即自動匯入）${failedBadge}`;
+      }
 
       const alertsBox = document.getElementById("maintAlertsBox");
       if (!st.alerts || !st.alerts.length) {
@@ -2405,11 +2531,139 @@
       const btn = e.currentTarget;
       setBtnBusy(btn, true, "校驗中...");
       try {
-        showToast("正在串流校驗所有副本檔案 SHA-256...");
+        showToast("正在串流校驗所有副本檔案 SHA-256（若損毀將自動嘗試修復）...");
         const res = await fetch("/api/backup/verify", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
         const data = await res.json();
-        showToast(data.ok ? "所有副本 SHA-256 校驗通過！" : "偵測到副本遺失或雜湊損毀！");
+        const repairedTotal = (data.repairs || []).reduce((acc, r) => acc + (r.repaired_files ? r.repaired_files.length : 0), 0);
+        if (data.ok) {
+          showToast(repairedTotal > 0 ? `校驗完成並已自動修復 ${repairedTotal} 個損毀／遺失檔案！` : "所有副本 SHA-256 與重建校驗通過！");
+        } else {
+          showToast("偵測到副本異常或無法自動修復的檔案，請檢視上方警示！");
+        }
         loadMaintenanceCenter();
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnScanInbox").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      setBtnBusy(btn, true, "掃描中...");
+      try {
+        const res = await fetch("/api/inbox/scan", { method: "POST", headers: authHeaders() });
+        const d = await res.json();
+        if (!res.ok) { showToast(d.detail || "掃描收件匣失敗"); return; }
+        showToast(`收件匣掃描完成：匯入 ${d.imported_files?.length || 0}、去重略過 ${d.skipped_duplicates?.length || 0}、失敗 ${d.failed_files?.length || 0}`);
+        loadStats(); loadConversations(false); loadMaintenanceCenter();
+      } finally { setBtnBusy(btn, false); }
+    });
+
+    // ==================== U2: On This Day & Yearly Reviews ====================
+    async function loadOnThisDay(dateStr) {
+      const box = document.getElementById("onThisDayList");
+      if (!box) return;
+      try {
+        const qs = dateStr ? `?date=${encodeURIComponent(dateStr)}` : "";
+        const res = await fetch("/api/memories/on-this-day" + qs, { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        const dateInput = document.getElementById("onThisDayDateInput");
+        if (dateInput && !dateInput.value && data.date) dateInput.value = data.date;
+        const years = data.years || [];
+        if (!years.length) {
+          box.innerHTML = `<div style="color:var(--muted);">台灣時間 <strong>${escapeHtml(data.month_day || "")}</strong> 在往年尚無封存對話紀錄。</div>`;
+          return;
+        }
+        box.innerHTML = "";
+        years.forEach(group => {
+          const convs = group.conversations || [];
+          const sec = document.createElement("div");
+          sec.style.marginBottom = "10px";
+          sec.innerHTML = `<div style="font-weight:700;color:#93c5fd;margin-bottom:5px;">${group.year} 年（${group.years_ago} 年前 · ${convs.length} 篇）</div>`;
+          convs.forEach(item => {
+            const row = document.createElement("div");
+            row.className = "alert-card";
+            row.style.cursor = "pointer";
+            const uncertainBadge = item.has_uncertain_timestamps
+              ? `<span class="sens-pill" style="margin-left:6px;" title="時間來源為首次側錄 (captured)">時間可能不精確</span>` : "";
+            const excerpt = (item.previews && item.previews[0] && item.previews[0].snippet) ? item.previews[0].snippet : "";
+            row.innerHTML = `
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span><strong>${escapeHtml(item.title)}</strong> <span class="acct-pill">${escapeHtml(item.platform)}</span>${uncertainBadge}</span>
+                <span style="font-size:11px;color:var(--muted);">${escapeHtml(group.taipei_date || "")} · ${item.message_count} 則</span>
+              </div>
+              <div style="font-size:12px;color:var(--muted);margin-top:4px;">${escapeHtml(excerpt)}</div>
+            `;
+            row.addEventListener("click", () => { openConversation(item.id); });
+            sec.appendChild(row);
+          });
+          box.appendChild(sec);
+        });
+      } catch (_) {
+        box.textContent = "無法載入那年今天紀錄";
+      }
+    }
+    document.getElementById("btnRefreshOnThisDay").addEventListener("click", () => {
+      loadOnThisDay(document.getElementById("onThisDayDateInput").value);
+    });
+
+    async function openYearlyReviewModal(year) {
+      const res = await fetch(`/api/reviews/${year}`, { headers: authHeaders() });
+      if (!res.ok) { showToast(`尚未產生 ${year} 年度回顧`); return; }
+      const html = await res.text();
+      document.getElementById("reviewViewerTitle").textContent = `${year} 年度回顧（離線報告）`;
+      document.getElementById("reviewViewerFrame").srcdoc = html;
+      document.getElementById("reviewViewerModal").classList.add("open");
+    }
+
+    async function loadYearlyReviews() {
+      const box = document.getElementById("yearlyReviewsBox");
+      const sel = document.getElementById("reviewYearSelect");
+      if (!box || !sel) return;
+      try {
+        const res = await fetch("/api/reviews", { headers: authHeaders() });
+        if (!res.ok) return;
+        const data = await res.json();
+        const avail = data.available_years || [];
+        const gen = data.generated_years || [];
+        const curYear = new Date().getFullYear();
+        const yearChoices = Array.from(new Set([...avail, ...gen, curYear - 1, curYear])).sort((a, b) => b - a);
+        sel.innerHTML = yearChoices.map(y => `<option value="${y}">${y} 年</option>`).join("");
+        if (!gen.length) {
+          box.innerHTML = `<span style="color:var(--muted);">尚未產生任何年度回顧離線頁。選擇年份並點擊「產生年度回顧」，將輸出至 <code>AI_Archive/_reviews/&lt;年份&gt;.html</code>（純靜態零外連）。</span>`;
+          return;
+        }
+        box.innerHTML = "";
+        const wrap = document.createElement("div");
+        wrap.style.display = "flex";
+        wrap.style.flexWrap = "wrap";
+        wrap.style.gap = "8px";
+        gen.forEach(y => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = `檢視 ${y} 年度回顧`;
+          btn.addEventListener("click", () => openYearlyReviewModal(y));
+          wrap.appendChild(btn);
+        });
+        box.appendChild(wrap);
+      } catch (_) {
+        box.textContent = "無法載入年度回顧清單";
+      }
+    }
+
+    document.getElementById("btnGenerateReview").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const yr = Number(document.getElementById("reviewYearSelect").value);
+      setBtnBusy(btn, true, "產生中...");
+      try {
+        const res = await fetch("/api/reviews/generate", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ year: yr })
+        });
+        const d = await res.json();
+        if (!res.ok) { showToast(d.detail || "產生年度回顧失敗"); return; }
+        showToast(`已產生 ${yr} 年度回顧：${d.rel_path}`);
+        await loadYearlyReviews();
+        await openYearlyReviewModal(yr);
       } finally { setBtnBusy(btn, false); }
     });
 
@@ -2491,6 +2745,53 @@
         if (!res.ok || !d.ok) { showToast(d.error || d.detail || "重建語意索引失敗"); return; }
         showToast(`語意索引完成：更新 ${d.indexed} 篇（模型 ${d.model}）`);
       } finally { setBtnBusy(btn, false); }
+    });
+
+    document.getElementById("btnOpenMoveArchive").addEventListener("click", () => {
+      const st = window.__lastMaintStatus || {};
+      document.getElementById("moveArchiveCurrentPath").textContent = st.archive_dir || "(未知)";
+      const targetInput = document.getElementById("moveArchiveTargetPath");
+      if (!targetInput.value.trim() && st.suggested_archive_dir && st.suggested_archive_dir !== st.archive_dir) {
+        targetInput.value = st.suggested_archive_dir;
+      }
+      const box = document.getElementById("moveArchiveResultBox");
+      box.className = "import-result";
+      box.textContent = "";
+      document.getElementById("moveArchiveModal").classList.add("open");
+    });
+
+    document.getElementById("btnDoMoveArchive").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const targetDir = document.getElementById("moveArchiveTargetPath").value.trim();
+      const box = document.getElementById("moveArchiveResultBox");
+      if (!targetDir) {
+        box.className = "import-result err";
+        box.textContent = "請輸入新的目標資料夾路徑。";
+        return;
+      }
+      setBtnBusy(btn, true, "複製與 SHA-256 驗證中...");
+      try {
+        const res = await fetch("/api/archive/move", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify({ target_dir: targetDir })
+        });
+        const d = await res.json();
+        if (!res.ok || !d.ok) {
+          box.className = "import-result err";
+          box.textContent = d.detail || "搬移失敗，原設定與舊資料夾未被更動。";
+          return;
+        }
+        box.className = "import-result ok";
+        box.textContent =
+          `搬移驗證完成！\n已逐檔通過 SHA-256 驗證：${d.verified_files} 檔（${formatBytes(d.total_bytes)}）\n` +
+          `新路徑已寫入 config.json：${d.target_dir}\n` +
+          `舊資料夾仍完整保留：${d.source_dir}\n` +
+          `請重新啟動本程式以切換至新封存資料夾，確認正常後再手動刪除舊資料夾。`;
+        loadMaintenanceCenter();
+      } finally {
+        setBtnBusy(btn, false);
+      }
     });
 
     document.getElementById("btnMarkMigrated").addEventListener("click", async () => {
@@ -2761,6 +3062,15 @@
         export_reminder_days: parseInt(document.getElementById("setExportReminderDays").value, 10) || 120,
         mirror_db_policy: document.getElementById("setMirrorDbPolicy").value || "weekly",
         mirror_prune_orphans: document.getElementById("setMirrorPruneOrphans").checked,
+        backup_version_daily_days: parseInt(document.getElementById("setBackupVersionDailyDays").value, 10) || 30,
+        backup_version_db_max_keep: parseInt(document.getElementById("setBackupVersionDbMaxKeep").value, 10) || 3,
+        backup_version_quarterly_keep: document.getElementById("setBackupVersionQuarterlyKeep").checked,
+        heartbeat_url: document.getElementById("setHeartbeatUrl").value.trim(),
+        alert_file_path: document.getElementById("setAlertFilePath").value.trim(),
+        alert_renotify_hours: parseInt(document.getElementById("setAlertRenotifyHours").value, 10) || 24,
+        inbox_dir: document.getElementById("setInboxDir").value.trim(),
+        inbox_settle_seconds: parseInt(document.getElementById("setInboxSettleSeconds").value, 10) || 30,
+        on_this_day_tray_notify: document.getElementById("setOnThisDayTrayNotify").checked,
         enable_asset_ocr: document.getElementById("setEnableAssetOcr").checked,
         semantic_search_enabled: document.getElementById("setSemanticEnabled").checked,
         embedding_endpoint: document.getElementById("setEmbeddingEndpoint").value.trim(),
@@ -2819,6 +3129,7 @@
     loadStages();
     loadConversations(false);
     loadMaintenanceBadge();
+    loadOnThisDay();
   </script>
 </body>
 </html>

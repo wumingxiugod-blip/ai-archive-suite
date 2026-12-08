@@ -7,20 +7,32 @@ import { fileURLToPath } from "node:url";
 import cors from "cors";
 import express from "express";
 import multer from "multer";
-import { streamArchiveBackupZip, verifyEncryptedBackupDecrypt } from "./src/backup.ts";
+import {
+  migrateArchiveDirectory,
+  repairReplica,
+  streamArchiveBackupZip,
+  verifyEncryptedBackupDecrypt,
+} from "./src/backup.ts";
 import { CONFIG_PATH, isLoopbackHttpUrl, loadConfig, saveConfig } from "./src/config.ts";
 import type { AppConfig, MirrorDbPolicy } from "./src/config.ts";
 import { hybridSearch, reindexConversationEmbeddings } from "./src/embeddings.ts";
 import { importArchiveFile } from "./src/importers.ts";
+import { InboxWatcher, resolveInboxDir } from "./src/inbox.ts";
 import { scanPendingAssetsForOcr } from "./src/ocr.ts";
-import { MaintenanceScheduler } from "./src/scheduler.ts";
+import { MaintenanceScheduler, MIN_COMPATIBLE_EXTENSION_VERSION } from "./src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
 import { writeOfflineViewer } from "./src/static_viewer.ts";
 import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
 import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
 import { todayTaipei } from "./src/time.ts";
+import { createPreChangeSnapshot } from "./src/versioning.ts";
 import { DesktopWatcherManager } from "./src/watchers.ts";
 import { checkIntegrityAsync } from "./src/workers/task_worker.ts";
+import {
+  getYearlyReviewPath,
+  listGeneratedReviewYears,
+  writeYearlyReviewHtml,
+} from "./src/yearly_review.ts";
 
 export const APP_VERSION = "3.1.0";
 const MIN_NODE_MAJOR = 22;
@@ -183,6 +195,11 @@ export function createApp(options?: {
 
   const watcher = options?.watcherMgr || new DesktopWatcherManager(cfg, storage);
   const scheduler = new MaintenanceScheduler(storage, () => cfg, configPath);
+  const inboxWatcher = new InboxWatcher(
+    storage,
+    () => resolveInboxDir(storage.archive_dir, cfg.inbox_dir),
+    () => Math.max(1, cfg.inbox_settle_seconds || 30) * 1000
+  );
 
   const getAllowedExtIds = (): string[] => {
     const out: string[] = [];
@@ -249,7 +266,7 @@ export function createApp(options?: {
         }
       },
       credentials: false,
-      allowedHeaders: ["Content-Type", "X-Archive-Token", "Authorization"],
+      allowedHeaders: ["Content-Type", "X-Archive-Token", "X-Extension-Version", "Authorization"],
       exposedHeaders: [
         "X-Record-Count",
         "X-Excluded-Sensitive",
@@ -259,6 +276,15 @@ export function createApp(options?: {
       ],
     })
   );
+
+  // S4: Record extension version whenever Chrome extension sends X-Extension-Version header
+  app.use((req, _res, next) => {
+    const extVer = String(req.headers["x-extension-version"] || "").trim();
+    if (extVer) {
+      storage.recordExtensionVersion(extVer);
+    }
+    next();
+  });
 
   app.use(express.json({ limit: "60mb" }));
 
@@ -292,11 +318,19 @@ export function createApp(options?: {
 
   // ==================== Health & Auth Bootstrap ====================
 
-  app.get("/api/health", (_req, res) => {
+  app.get("/api/health", (req, res) => {
+    const queryExtVer = String(req.query.extension_version || "").trim();
+    if (queryExtVer) {
+      storage.recordExtensionVersion(queryExtVer);
+    }
+    const extInfo = storage.getLatestExtensionVersion();
     res.json({
       status: "ok",
       version: APP_VERSION,
       schema_version: ARCHIVE_SCHEMA_VERSION,
+      extension_version: extInfo?.version || null,
+      extension_version_recorded_at: extInfo?.recorded_at || null,
+      min_compatible_extension_version: MIN_COMPATIBLE_EXTENSION_VERSION,
       integrity_ok: storage.lastIntegrityCheck.ok,
       db_integrity_ok: storage.lastIntegrityCheck.ok,
     });
@@ -403,18 +437,103 @@ export function createApp(options?: {
     }
   });
 
-  // A4: Verify SHA-256 manifests across all backup replicas
+  // A4 + M6 + S2: Verify SHA-256 manifests (+ auto-repair + replica rebuild check) across all backup replicas
   app.post("/api/backup/verify", requireApiToken, async (req, res) => {
     try {
-      const body = (req.body || {}) as { destinations?: string[] };
+      const body = (req.body || {}) as { destinations?: string[]; auto_repair?: boolean };
       const dests = Array.isArray(body.destinations)
         ? parsePathList(body.destinations)
         : cfg.backup_destinations;
-      const result = await scheduler.verifyAllReplicas(dests);
+      const result = await scheduler.verifyAllReplicas(dests, {
+        autoRepair: body.auto_repair !== false,
+      });
       res.json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // M6: Manual trigger to repair a specific backup replica from active source or sibling replicas
+  app.post("/api/backup/repair", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as { destination?: string; other_destinations?: string[] };
+      const dest = String(body.destination || "").trim();
+      if (!dest) {
+        res.status(400).json({ detail: "請指定要修復的備份副本路徑。" });
+        return;
+      }
+      const others = Array.isArray(body.other_destinations)
+        ? parsePathList(body.other_destinations)
+        : cfg.backup_destinations.filter((d) => path.resolve(d) !== path.resolve(dest));
+      const result = await repairReplica(storage, dest, {
+        otherDestinations: others,
+        configPath,
+        recordRun: true,
+      });
+      res.status(result.ok ? 200 : 207).json(result);
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // U3: Manual trigger to scan official export _inbox/ immediately
+  app.post("/api/inbox/scan", requireApiToken, async (_req, res) => {
+    try {
+      const result = await inboxWatcher.scanNow();
+      res.json({ status: "ok", ...result });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // U2: "On This Day" (那年今天)
+  app.get("/api/memories/on-this-day", requireApiToken, (req, res) => {
+    const dateParam = String(req.query.date || "").trim() || undefined;
+    res.json(storage.getOnThisDayMemories(dateParam));
+  });
+
+  // U2: Yearly reviews list, manual generate, and static HTML viewer
+  app.get("/api/reviews", requireApiToken, (_req, res) => {
+    res.json({
+      available_years: storage.getAvailableArchiveYears(),
+      generated_years: listGeneratedReviewYears(storage.archive_dir),
+    });
+  });
+
+  app.post("/api/reviews/generate", requireApiToken, (req, res) => {
+    try {
+      const body = (req.body || {}) as { year?: number };
+      const fallbackYear = Number(todayTaipei().slice(0, 4)) - 1;
+      const yr = Number(body.year || fallbackYear);
+      if (!Number.isInteger(yr) || yr < 1970 || yr > 2200) {
+        res.status(400).json({ detail: "年份格式無效" });
+        return;
+      }
+      const generated = writeYearlyReviewHtml(storage, yr);
+      storage.recordMaintenanceRun({
+        task_type: "yearly_review",
+        status: "ok",
+        summary: `已產生 ${yr} 年度回顧離線網頁（${generated.rel_path}）`,
+        details: { year: yr, rel_path: generated.rel_path },
+      });
+      res.json({ ok: true, ...generated });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get("/api/reviews/:year", requireApiToken, (req, res) => {
+    const yr = Number(req.params.year);
+    if (!Number.isInteger(yr) || yr < 1970 || yr > 2200) {
+      res.status(400).json({ detail: "年份格式無效" });
+      return;
+    }
+    const reviewPath = getYearlyReviewPath(storage.archive_dir, yr);
+    if (!fs.existsSync(reviewPath)) {
+      res.status(404).json({ detail: `尚未產生 ${yr} 年度回顧` });
+      return;
+    }
+    res.type("text/html; charset=utf-8").send(fs.readFileSync(reviewPath, "utf8"));
   });
 
   // P3-6: Encrypted sensitive backup decrypt drill (never logs or echoes passphrase)
@@ -478,6 +597,34 @@ export function createApp(options?: {
     res.json({ status: "ok", last_media_migration_at: cfg.last_media_migration_at });
   });
 
+  // M4: Guided SHA-256 verified archive folder migration (keeps old directory until user confirms)
+  app.post("/api/archive/move", requireApiToken, async (req, res) => {
+    const body = (req.body || {}) as { target_dir?: string };
+    const targetDir = String(body.target_dir || "").trim();
+    if (!targetDir) {
+      res.status(400).json({ detail: "請輸入目標封存資料夾路徑。" });
+      return;
+    }
+    try {
+      const result = await migrateArchiveDirectory(storage, targetDir, {
+        updateConfig: (nextArchiveDir) => {
+          cfg.archive_dir = nextArchiveDir;
+          saveConfig(cfg, configPath);
+        },
+      });
+      storage.recordMaintenanceRun({
+        task_type: "archive_move",
+        status: "ok",
+        summary: `已複製並完成 SHA-256 驗證（${result.verified_files} 檔），新封存路徑：${result.target_dir}（舊資料夾已保留）`,
+        details: result,
+        ran_at: result.migrated_at,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // B2: Record adapter health event (e.g. 0 messages captured on a supported chat URL)
   app.post("/api/health/adapter-event", requireApiToken, (req, res) => {
     const body = (req.body || {}) as {
@@ -535,6 +682,14 @@ export function createApp(options?: {
       const body = (req.body || {}) as { self_names?: string; platform?: string };
       const platformArg = typeof body.platform === "string" && body.platform.trim() ? body.platform.trim() : rec.platform || "auto";
       const selfNames = typeof body.self_names === "string" ? body.self_names.trim() : "";
+      // M2: Snapshot existing text files before reparsing from _imports_raw vault
+      const affectedFolders = storage.getConversationFolderRelpaths({
+        platform: platformArg,
+        account_id: rec.account_id || "default",
+      });
+      if (affectedFolders.length > 0) {
+        createPreChangeSnapshot(storage.archive_dir, "reparse_vault", affectedFolders);
+      }
       const summary = await importArchiveFile(
         storage,
         absPath,
@@ -580,6 +735,15 @@ export function createApp(options?: {
         backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
         mirror_db_policy: cfg.mirror_db_policy || "weekly",
         mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+        backup_version_daily_days: cfg.backup_version_daily_days ?? 30,
+        backup_version_quarterly_keep: cfg.backup_version_quarterly_keep !== false,
+        backup_version_db_max_keep: cfg.backup_version_db_max_keep ?? 3,
+        heartbeat_url: cfg.heartbeat_url || "",
+        alert_file_path: cfg.alert_file_path || "",
+        alert_renotify_hours: cfg.alert_renotify_hours ?? 24,
+        inbox_dir: cfg.inbox_dir || "",
+        inbox_settle_seconds: cfg.inbox_settle_seconds ?? 30,
+        on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
         semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
         embedding_endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
@@ -699,6 +863,48 @@ export function createApp(options?: {
     if (typeof body.mirror_prune_orphans === "boolean") {
       cfg.mirror_prune_orphans = body.mirror_prune_orphans;
     }
+    if (typeof body.backup_version_daily_days === "number" && Number.isFinite(body.backup_version_daily_days)) {
+      cfg.backup_version_daily_days = Math.max(1, Math.min(3650, Math.round(body.backup_version_daily_days)));
+    }
+    if (typeof body.backup_version_quarterly_keep === "boolean") {
+      cfg.backup_version_quarterly_keep = body.backup_version_quarterly_keep;
+    }
+    if (typeof body.backup_version_db_max_keep === "number" && Number.isFinite(body.backup_version_db_max_keep)) {
+      cfg.backup_version_db_max_keep = Math.max(1, Math.min(100, Math.round(body.backup_version_db_max_keep)));
+    }
+    if (typeof body.heartbeat_url === "string") {
+      const trimmedHb = body.heartbeat_url.trim();
+      if (trimmedHb) {
+        try {
+          const parsed = new URL(trimmedHb);
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+            res.status(400).json({ detail: "外部心跳網址僅支援 http:// 或 https://" });
+            return;
+          }
+          cfg.heartbeat_url = trimmedHb;
+        } catch {
+          res.status(400).json({ detail: "外部心跳網址格式無效" });
+          return;
+        }
+      } else {
+        cfg.heartbeat_url = "";
+      }
+    }
+    if (typeof body.alert_file_path === "string") {
+      cfg.alert_file_path = body.alert_file_path.trim();
+    }
+    if (typeof body.alert_renotify_hours === "number" && Number.isFinite(body.alert_renotify_hours)) {
+      cfg.alert_renotify_hours = Math.max(1, Math.min(720, Math.round(body.alert_renotify_hours)));
+    }
+    if (typeof body.inbox_dir === "string") {
+      cfg.inbox_dir = body.inbox_dir.trim();
+    }
+    if (typeof body.inbox_settle_seconds === "number" && Number.isFinite(body.inbox_settle_seconds)) {
+      cfg.inbox_settle_seconds = Math.max(1, Math.min(3600, Math.round(body.inbox_settle_seconds)));
+    }
+    if (typeof body.on_this_day_tray_notify === "boolean") {
+      cfg.on_this_day_tray_notify = body.on_this_day_tray_notify;
+    }
     if (typeof body.convert_images_to_webp === "boolean") {
       cfg.convert_images_to_webp = body.convert_images_to_webp;
       storage.convert_images_to_webp = cfg.convert_images_to_webp;
@@ -775,6 +981,15 @@ export function createApp(options?: {
         backup_encrypt_sensitive: cfg.backup_encrypt_sensitive,
         mirror_db_policy: cfg.mirror_db_policy || "weekly",
         mirror_prune_orphans: Boolean(cfg.mirror_prune_orphans),
+        backup_version_daily_days: cfg.backup_version_daily_days ?? 30,
+        backup_version_quarterly_keep: cfg.backup_version_quarterly_keep !== false,
+        backup_version_db_max_keep: cfg.backup_version_db_max_keep ?? 3,
+        heartbeat_url: cfg.heartbeat_url || "",
+        alert_file_path: cfg.alert_file_path || "",
+        alert_renotify_hours: cfg.alert_renotify_hours ?? 24,
+        inbox_dir: cfg.inbox_dir || "",
+        inbox_settle_seconds: cfg.inbox_settle_seconds ?? 30,
+        on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
         semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
         embedding_endpoint: cfg.embedding_endpoint,
@@ -1355,7 +1570,7 @@ export function createApp(options?: {
 
   app.use(express.static(publicDir, { index: false }));
 
-  return { app, storage, watcher, scheduler, config: cfg };
+  return { app, storage, watcher, scheduler, inboxWatcher, config: cfg };
 }
 
 export function createArchiveApp(options?: Parameters<typeof createApp>[0]) {
@@ -1370,7 +1585,7 @@ if (isDirectEntry) {
   const cfg = loadConfig(CONFIG_PATH);
   const host = process.env.HOST || cfg.host || "127.0.0.1";
   const port = Number(process.env.PORT || cfg.port || 18765);
-  const { app, storage, watcher, scheduler } = createApp({
+  const { app, storage, watcher, scheduler, inboxWatcher } = createApp({
     config: cfg,
     configPath: CONFIG_PATH,
     host,
@@ -1381,6 +1596,7 @@ if (isDirectEntry) {
   if (cfg.desktop_watch_enabled && cfg.watch_desktop_apps) {
     watcher.start();
   }
+  inboxWatcher.start();
   scheduler.start();
 
   app.listen(port, host, () => {

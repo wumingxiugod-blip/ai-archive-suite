@@ -70,6 +70,7 @@ function executeTaskLocally(payload: WorkerTaskPayload): RebuildWorkerResult | I
     db_path: payload.targetDbPath,
     skip_readme_write: true,
     skip_audit_log_write: true,
+    skip_user_metadata_sync: true,
   });
   try {
     const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot();

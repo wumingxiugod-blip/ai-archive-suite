@@ -19,6 +19,7 @@ import type {
   StoredAttachmentMeta,
   StoredMessage,
 } from "./storage.ts";
+import { readLifeStagesMetadataFile, readPeopleMetadataFile } from "./user_metadata.ts";
 
 export interface RebuildResult {
   ok: boolean;
@@ -30,6 +31,9 @@ export interface RebuildResult {
   deleted_messages_rebuilt: number;
   events_rebuilt: number;
   assets_indexed: number;
+  life_stages_rebuilt: number;
+  people_rebuilt: number;
+  person_aliases_rebuilt: number;
   from_raw_json: number;
   from_markdown_fallback: number;
   errors: string[];
@@ -45,6 +49,9 @@ export interface RebuildVerifyResult {
     active_messages: number;
     deleted_messages: number;
     total_events: number;
+    life_stages: number;
+    people: number;
+    person_aliases: number;
   };
   rebuilt: {
     active_conversations: number;
@@ -52,6 +59,9 @@ export interface RebuildVerifyResult {
     active_messages: number;
     deleted_messages: number;
     total_events: number;
+    life_stages: number;
+    people: number;
+    person_aliases: number;
     from_raw_json: number;
     from_markdown_fallback: number;
   };
@@ -353,8 +363,7 @@ export function parseMarkdownConversation(
   };
 }
 
-function discoverConversationDirs(archiveDir: string): Array<{ absDir: string; relPath: string }> {
-  const skipTop = new Set(["_assets", "_imports_raw"]);
+export function discoverConversationDirs(archiveDir: string): Array<{ absDir: string; relPath: string }> {
   const found: Array<{ absDir: string; relPath: string }> = [];
 
   const walk = (dirPath: string, relPrefix: string) => {
@@ -375,7 +384,10 @@ function discoverConversationDirs(archiveDir: string): Array<{ absDir: string; r
 
     for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      if (!relPrefix && skipTop.has(entry.name)) continue;
+      // Unified rule: skip ALL top-level underscore-prefixed system/backup directories
+      // (_assets, _imports_raw, _user_metadata, _software, _tools, _viewer_index,
+      //  _reviews, _inbox, _pre_change_snapshots, _versions, _archived_removed, etc.)
+      if (!relPrefix && entry.name.startsWith("_")) continue;
       const nextRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       walk(path.join(dirPath, entry.name), nextRel);
     }
@@ -550,6 +562,7 @@ export function rebuildDatabaseFromArchiveDir(
     db_path: targetDbPath,
     skip_readme_write: true,
     skip_audit_log_write: true,
+    skip_user_metadata_sync: true,
   });
 
   let conversationsRebuilt = 0;
@@ -560,6 +573,9 @@ export function rebuildDatabaseFromArchiveDir(
   let fromRawJson = 0;
   let fromMarkdownFallback = 0;
   let assetsIndexed = 0;
+  let lifeStagesRebuilt = 0;
+  let peopleRebuilt = 0;
+  let personAliasesRebuilt = 0;
 
   try {
     // 1. Re-index _assets
@@ -635,6 +651,21 @@ export function rebuildDatabaseFromArchiveDir(
     }
     eventsRebuilt = rebuiltStorage.importRebuiltAuditEvents(mergedEvents);
 
+    // 4. M1: Restore user manual metadata (_user_metadata/life_stages.json & people.json) preserving exact IDs
+    const stagesMeta = readLifeStagesMetadataFile(resolvedArchive);
+    if (stagesMeta.error) errors.push(stagesMeta.error);
+    const peopleMeta = readPeopleMetadataFile(resolvedArchive);
+    if (peopleMeta.error) errors.push(peopleMeta.error);
+    if (!stagesMeta.error || !peopleMeta.error) {
+      const restoredMeta = rebuiltStorage.importRebuiltUserMetadata({
+        life_stages: stagesMeta.error ? [] : stagesMeta.items,
+        people: peopleMeta.error ? [] : peopleMeta.items,
+      });
+      lifeStagesRebuilt = restoredMeta.life_stages;
+      peopleRebuilt = restoredMeta.people;
+      personAliasesRebuilt = restoredMeta.person_aliases;
+    }
+
     return {
       ok: errors.length === 0,
       archive_dir: resolvedArchive,
@@ -645,6 +676,9 @@ export function rebuildDatabaseFromArchiveDir(
       deleted_messages_rebuilt: deletedMessagesRebuilt,
       events_rebuilt: eventsRebuilt,
       assets_indexed: assetsIndexed,
+      life_stages_rebuilt: lifeStagesRebuilt,
+      people_rebuilt: peopleRebuilt,
+      person_aliases_rebuilt: personAliasesRebuilt,
       from_raw_json: fromRawJson,
       from_markdown_fallback: fromMarkdownFallback,
       errors,
@@ -708,6 +742,26 @@ function compareRebuildSnapshots(
     }
   }
 
+  // M1: Compare life_stages, people, and person_aliases (including exact IDs, notes, is_self, aliases)
+  if (liveSnap.life_stages_count !== rebuiltSnap.life_stages_count) {
+    mismatches.push(
+      `人生階段數量不一致：live=${liveSnap.life_stages_count}, rebuilt=${rebuiltSnap.life_stages_count}`
+    );
+  } else if (liveSnap.life_stages_hash !== rebuiltSnap.life_stages_hash) {
+    mismatches.push("人生階段（_user_metadata/life_stages.json）內容或 ID 與資料庫不一致");
+  }
+  if (liveSnap.people_count !== rebuiltSnap.people_count) {
+    mismatches.push(
+      `人物對照數量不一致：live=${liveSnap.people_count}, rebuilt=${rebuiltSnap.people_count}`
+    );
+  } else if (liveSnap.person_aliases_count !== rebuiltSnap.person_aliases_count) {
+    mismatches.push(
+      `人物別名數量不一致：live=${liveSnap.person_aliases_count}, rebuilt=${rebuiltSnap.person_aliases_count}`
+    );
+  } else if (liveSnap.people_hash !== rebuiltSnap.people_hash) {
+    mismatches.push("人物對照（_user_metadata/people.json）內容、ID、is_self 或別名與資料庫不一致");
+  }
+
   const result: RebuildVerifyResult = {
     ok: mismatches.length === 0,
     checked_at: checkedAt,
@@ -717,6 +771,9 @@ function compareRebuildSnapshots(
       active_messages: liveSnap.active_messages,
       deleted_messages: liveSnap.deleted_messages,
       total_events: liveSnap.total_events,
+      life_stages: liveSnap.life_stages_count,
+      people: liveSnap.people_count,
+      person_aliases: liveSnap.person_aliases_count,
     },
     rebuilt: {
       active_conversations: rebuiltSnap.active_conversations,
@@ -724,6 +781,9 @@ function compareRebuildSnapshots(
       active_messages: rebuiltSnap.active_messages,
       deleted_messages: rebuiltSnap.deleted_messages,
       total_events: rebuiltSnap.total_events,
+      life_stages: rebuiltSnap.life_stages_count,
+      people: rebuiltSnap.people_count,
+      person_aliases: rebuiltSnap.person_aliases_count,
       from_raw_json: rebuildSummary.from_raw_json,
       from_markdown_fallback: rebuildSummary.from_markdown_fallback,
     },
@@ -734,7 +794,7 @@ function compareRebuildSnapshots(
     task_type: "rebuild_verify",
     status: result.ok ? "ok" : "error",
     summary: result.ok
-      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件一致）`
+      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件 / ${result.rebuilt.life_stages} 階段 / ${result.rebuilt.people} 人物一致）`
       : `重建驗證發現 ${mismatches.length} 項不一致`,
     details: result,
     ran_at: checkedAt,
@@ -745,7 +805,7 @@ function compareRebuildSnapshots(
 
 /**
  * A1: Scheduled / on-demand verification that rebuilds AI_Archive/ into a temporary DB
- * and compares conversation counts, message counts, audit events, and per-conversation message hashes against live DB.
+ * and compares conversation counts, message counts, audit events, user metadata, and per-conversation message hashes against live DB.
  */
 export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerifyResult {
   const checkedAt = utcNowIso();
@@ -763,6 +823,7 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
       db_path: tmpDbPath,
       skip_readme_write: true,
       skip_audit_log_write: true,
+      skip_user_metadata_sync: true,
     });
 
     try {
@@ -817,4 +878,166 @@ export async function verifyArchiveRebuildAsync(
     }
   }
 }
+
+export interface ReplicaRebuildVerifyResult {
+  ok: boolean;
+  destination: string;
+  checked_at: string;
+  expected_conversation_folders: number;
+  rebuilt_conversations: number;
+  rebuilt_messages: number;
+  parse_errors: number;
+  user_metadata_ok: boolean;
+  errors: string[];
+}
+
+/**
+ * S2: Verifies that a backup replica directory can actually be rebuilt (read-only) into a
+ * temporary SQLite DB with 0 parse errors, matching manifest conversation folder count,
+ * and valid M1 `_user_metadata/` restoration.
+ */
+export function verifyReplicaRebuild(replicaDir: string): ReplicaRebuildVerifyResult {
+  const checkedAt = utcNowIso();
+  const resolvedReplica = path.resolve(String(replicaDir || "").trim());
+  const manifestPath = path.join(resolvedReplica, "backup_manifest.json");
+  const errors: string[] = [];
+
+  if (!fs.existsSync(manifestPath)) {
+    return {
+      ok: false,
+      destination: resolvedReplica,
+      checked_at: checkedAt,
+      expected_conversation_folders: 0,
+      rebuilt_conversations: 0,
+      rebuilt_messages: 0,
+      parse_errors: 0,
+      user_metadata_ok: false,
+      errors: ["找不到 backup_manifest.json"],
+    };
+  }
+
+  let expectedFolders = new Set<string>();
+  try {
+    const parsedManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as {
+      files?: Array<{ path?: string }>;
+    };
+    for (const f of parsedManifest.files || []) {
+      const rel = String(f?.path || "").replace(/\\/g, "/");
+      if (!rel || rel.startsWith("_")) continue;
+      const base = path.posix.basename(rel);
+      if (base === "raw.json" || base === "conversation.md") {
+        const folder = path.posix.dirname(rel);
+        if (folder && folder !== "." && !folder.startsWith("_")) {
+          expectedFolders.add(folder);
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`manifest 解析失敗：${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  // Validate M1 _user_metadata files if present in replica
+  let userMetadataOk = true;
+  const metaDir = path.join(resolvedReplica, "_user_metadata");
+  const peopleFile = path.join(metaDir, "people.json");
+  const stagesFile = path.join(metaDir, "life_stages.json");
+  let expectedPeopleCount: number | null = null;
+  let expectedStagesCount: number | null = null;
+
+  if (fs.existsSync(peopleFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(peopleFile, "utf8")) as { people?: unknown };
+      if (!parsed || !Array.isArray(parsed.people)) {
+        userMetadataOk = false;
+        errors.push("_user_metadata/people.json 格式無效");
+      } else {
+        expectedPeopleCount = parsed.people.length;
+      }
+    } catch (err) {
+      userMetadataOk = false;
+      errors.push(
+        `_user_metadata/people.json 解析失敗：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  if (fs.existsSync(stagesFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(stagesFile, "utf8")) as { life_stages?: unknown };
+      if (!parsed || !Array.isArray(parsed.life_stages)) {
+        userMetadataOk = false;
+        errors.push("_user_metadata/life_stages.json 格式無效");
+      } else {
+        expectedStagesCount = parsed.life_stages.length;
+      }
+    } catch (err) {
+      userMetadataOk = false;
+      errors.push(
+        `_user_metadata/life_stages.json 解析失敗：${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-replica-rebuild-"));
+  const tmpDbPath = path.join(tmpDir, "replica_rebuilt.db");
+  try {
+    const summary = rebuildDatabaseFromArchiveDir(resolvedReplica, {
+      targetDbPath: tmpDbPath,
+      replaceExisting: true,
+    });
+    if (summary.errors.length > 0) {
+      errors.push(...summary.errors);
+    }
+    const rebuiltTotalConvs =
+      summary.conversations_rebuilt + summary.deleted_conversations_rebuilt;
+    if (rebuiltTotalConvs !== expectedFolders.size) {
+      errors.push(
+        `副本重建對話數（${rebuiltTotalConvs}）與 manifest 對話資料夾數（${expectedFolders.size}）不符`
+      );
+    }
+    if (expectedPeopleCount !== null && summary.people_rebuilt !== expectedPeopleCount) {
+      userMetadataOk = false;
+      errors.push(
+        `副本還原人物數（${summary.people_rebuilt}）與 _user_metadata/people.json（${expectedPeopleCount}）不符`
+      );
+    }
+    if (expectedStagesCount !== null && summary.life_stages_rebuilt !== expectedStagesCount) {
+      userMetadataOk = false;
+      errors.push(
+        `副本還原人生階段數（${summary.life_stages_rebuilt}）與 _user_metadata/life_stages.json（${expectedStagesCount}）不符`
+      );
+    }
+
+    return {
+      ok: errors.length === 0 && userMetadataOk,
+      destination: resolvedReplica,
+      checked_at: checkedAt,
+      expected_conversation_folders: expectedFolders.size,
+      rebuilt_conversations: rebuiltTotalConvs,
+      rebuilt_messages: summary.messages_rebuilt,
+      parse_errors: summary.errors.length,
+      user_metadata_ok: userMetadataOk,
+      errors,
+    };
+  } catch (err) {
+    errors.push(err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      destination: resolvedReplica,
+      checked_at: checkedAt,
+      expected_conversation_folders: expectedFolders.size,
+      rebuilt_conversations: 0,
+      rebuilt_messages: 0,
+      parse_errors: errors.length,
+      user_metadata_ok: false,
+      errors,
+    };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 

@@ -12,6 +12,14 @@ const QUEUE_KEY = "offlineQueue";
 const QUEUE_META_KEY = "offlineQueueMeta";
 const MAX_QUEUE_ITEMS = 500;
 
+function getExtensionVersion() {
+  try {
+    return String((chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "3.1.0");
+  } catch (_) {
+    return "3.1.0";
+  }
+}
+
 function setTabBadge(tabId, text, color) {
   if (typeof tabId !== "number") return;
   try {
@@ -143,7 +151,10 @@ async function resolveWorkingApiBase() {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(`${base}/api/health`, { signal: controller.signal });
+      const res = await fetch(`${base}/api/health?extension_version=${encodeURIComponent(getExtensionVersion())}`, {
+        headers: { "X-Extension-Version": getExtensionVersion() },
+        signal: controller.signal
+      });
       clearTimeout(timer);
       if (res.ok) {
         const data = await res.json();
@@ -194,7 +205,8 @@ async function postJsonToDaemon(endpointPath, payload) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-Archive-Token": auth.token
+          "X-Archive-Token": auth.token,
+          "X-Extension-Version": getExtensionVersion()
         },
         body: JSON.stringify(payload)
       });
@@ -206,7 +218,8 @@ async function postJsonToDaemon(endpointPath, payload) {
             method: "POST",
             headers: {
               "Content-Type": "application/json",
-              "X-Archive-Token": auth.token
+              "X-Archive-Token": auth.token,
+              "X-Extension-Version": getExtensionVersion()
             },
             body: JSON.stringify(payload)
           });
@@ -252,7 +265,10 @@ async function getJsonFromDaemon(endpointPath) {
 
       let res = await fetch(`${base}${endpointPath}`, {
         method: "GET",
-        headers: { "X-Archive-Token": auth.token }
+        headers: {
+          "X-Archive-Token": auth.token,
+          "X-Extension-Version": getExtensionVersion()
+        }
       });
 
       if (res.status === 401 && !auth.manual) {
