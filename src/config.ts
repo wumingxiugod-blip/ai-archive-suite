@@ -217,7 +217,103 @@ function normalizeMirrorDbPolicy(val: unknown): MirrorDbPolicy {
   return "weekly";
 }
 
-export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
+export type ArchiveDirSource = "config_file" | "existing_project_dir" | "fresh_install";
+
+export function archiveDirSourceLabel(source: ArchiveDirSource): string {
+  if (source === "existing_project_dir") return "沿用既有資料夾";
+  if (source === "config_file") return "來自 config.json";
+  return "全新安裝";
+}
+
+function countConversationFoldersQuick(rootDir: string, maxDepth = 4): number {
+  if (!fs.existsSync(rootDir)) return 0;
+  let count = 0;
+  const walk = (dir: string, depth: number) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    let hasMarker = false;
+    for (const e of entries) {
+      if (e.isFile() && (e.name === "raw.json" || e.name === "conversation.md")) {
+        hasMarker = true;
+        break;
+      }
+    }
+    if (hasMarker) {
+      count += 1;
+      return;
+    }
+    if (depth >= maxDepth) return;
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      if (depth === 0 && e.name.startsWith("_")) continue;
+      walk(path.join(dir, e.name), depth + 1);
+    }
+  };
+  walk(rootDir, 0);
+  return count;
+}
+
+/**
+ * R7: Returns true if `dirPath` exists and contains either `archive.db`
+ * or at least one conversation folder (`raw.json` or `conversation.md`).
+ */
+export function hasExistingArchiveData(dirPath: string): boolean {
+  try {
+    if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
+      return false;
+    }
+    if (fs.existsSync(path.join(dirPath, "archive.db"))) {
+      return true;
+    }
+    return countConversationFoldersQuick(dirPath) > 0;
+  } catch {
+    return false;
+  }
+}
+
+export interface ArchiveDirMismatchInfo {
+  active_dir: string;
+  project_archive_dir: string;
+  active_conversations: number;
+  project_conversations: number;
+}
+
+/**
+ * R7: Detects when `projectRoot/AI_Archive` contains existing archive data
+ * while the active configured `archive_dir` points to a different directory.
+ */
+export function detectArchiveDirMismatch(
+  activeArchiveDir: string,
+  projectRoot: string = PROJECT_ROOT
+): ArchiveDirMismatchInfo | null {
+  const resolvedActive = path.resolve(activeArchiveDir);
+  const projectArchiveDir = path.resolve(path.join(projectRoot, "AI_Archive"));
+  const samePath =
+    process.platform === "win32"
+      ? resolvedActive.toLowerCase() === projectArchiveDir.toLowerCase()
+      : resolvedActive === projectArchiveDir;
+  if (samePath) return null;
+  if (!hasExistingArchiveData(projectArchiveDir)) return null;
+  return {
+    active_dir: resolvedActive,
+    project_archive_dir: projectArchiveDir,
+    active_conversations: countConversationFoldersQuick(resolvedActive),
+    project_conversations: countConversationFoldersQuick(projectArchiveDir),
+  };
+}
+
+export function loadConfigWithMeta(
+  configPath: string = CONFIG_PATH,
+  options?: { projectRoot?: string }
+): { config: AppConfig; archive_dir_source: ArchiveDirSource } {
+  const projectRoot = path.resolve(options?.projectRoot || PROJECT_ROOT);
+  const projectArchiveDir = path.join(projectRoot, "AI_Archive");
+  let archiveDirSource: ArchiveDirSource = "fresh_install";
+
   let merged: AppConfig = {
     ...DEFAULT_CONFIG,
     desktop_paths: { ...DEFAULT_CONFIG.desktop_paths },
@@ -304,11 +400,13 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
         allowed_extension_id: extIds.join(","),
       };
       // Preserve legacy in-repo archive_dir if an older config.json existed without archive_dir
-      if (
-        (typeof raw.archive_dir !== "string" || !raw.archive_dir.trim()) &&
-        fs.existsSync(path.join(PROJECT_ROOT, "AI_Archive"))
-      ) {
-        merged.archive_dir = path.join(PROJECT_ROOT, "AI_Archive");
+      if (typeof raw.archive_dir === "string" && raw.archive_dir.trim()) {
+        archiveDirSource = "config_file";
+      } else if (fs.existsSync(projectArchiveDir)) {
+        merged.archive_dir = projectArchiveDir;
+        archiveDirSource = "existing_project_dir";
+      } else {
+        archiveDirSource = "fresh_install";
       }
       // Ensure new v3.x defaults are applied cleanly when upgrading from older config.json
       if (typeof raw.keep_original_images !== "boolean") {
@@ -323,6 +421,14 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
       needsSave = true;
     }
   } else {
+    // R7: If config.json does not exist yet (e.g. re-cloned repo with restored AI_Archive/),
+    // reuse projectRoot/AI_Archive when it already contains archive.db or conversation folders.
+    if (hasExistingArchiveData(projectArchiveDir)) {
+      merged.archive_dir = projectArchiveDir;
+      archiveDirSource = "existing_project_dir";
+    } else {
+      archiveDirSource = "fresh_install";
+    }
     needsSave = true;
   }
 
@@ -350,7 +456,14 @@ export function loadConfig(configPath: string = CONFIG_PATH): AppConfig {
     saveConfig(merged, configPath);
   }
 
-  return merged;
+  return { config: merged, archive_dir_source: archiveDirSource };
+}
+
+export function loadConfig(
+  configPath: string = CONFIG_PATH,
+  options?: { projectRoot?: string }
+): AppConfig {
+  return loadConfigWithMeta(configPath, options).config;
 }
 
 export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): void {

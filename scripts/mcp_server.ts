@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
+import { assertSqliteFts5Available } from "../src/runtime_check.ts";
 import { ArchiveStorage } from "../src/storage.ts";
 
 export interface JsonRpcRequest {
@@ -348,5 +349,6 @@ function startStdioMcpServer() {
 const isMain =
   process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
+  assertSqliteFts5Available();
   startStdioMcpServer();
 }

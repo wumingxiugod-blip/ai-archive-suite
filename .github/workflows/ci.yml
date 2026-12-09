@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        node-version: ["22.13.0", "24"]
+        node-version: ["22.16.0", "24"]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -29,6 +29,12 @@ jobs:
 
       - name: Install dependencies (locked)
         run: npm ci --no-audit --no-fund
+
+      - name: Windows native binary smoke check (sharp & tsx)
+        if: matrix.os == 'windows-latest'
+        run: |
+          node -e "import('sharp').then(()=>console.log('sharp ok'))"
+          npx tsx --version
 
       - name: TypeScript typecheck
         run: npm run build

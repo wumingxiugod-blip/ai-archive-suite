@@ -2,9 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { importArchiveFile } from "../src/importers.ts";
+import { assertSqliteFts5Available } from "../src/runtime_check.ts";
 import { ArchiveStorage } from "../src/storage.ts";
 
 async function main(): Promise<void> {
+  assertSqliteFts5Available();
   const args = process.argv.slice(2);
   let filePath = "";
   let platform = "auto";

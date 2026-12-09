@@ -1397,18 +1397,68 @@ export interface ArchiveMigrationResult {
   old_dir_kept: boolean;
   restart_required: boolean;
   migrated_at: string;
+  phase2_synced_files?: number;
+}
+
+async function copyFilePreservingMetadata(
+  srcAbs: string,
+  destAbs: string
+): Promise<{ sha256: string; size_bytes: number }> {
+  await fsp.mkdir(path.dirname(destAbs), { recursive: true });
+  const srcStat = await fsp.stat(srcAbs);
+  const srcHash = await hashFileStream(srcAbs);
+
+  // If destination already exists and is read-only (e.g. 0444 in _imports_raw), temporarily make writable
+  if (fs.existsSync(destAbs)) {
+    try {
+      const destStat = await fsp.stat(destAbs);
+      if ((destStat.mode & 0o200) === 0) {
+        await fsp.chmod(destAbs, destStat.mode | 0o200);
+      }
+    } catch {
+      // ignore chmod prep error
+    }
+  }
+
+  await pipeline(
+    fs.createReadStream(srcAbs, { highWaterMark: 64 * 1024 }),
+    fs.createWriteStream(destAbs)
+  );
+  const dstHash = await hashFileStream(destAbs);
+  if (srcHash.sha256 !== dstHash.sha256 || srcHash.size_bytes !== dstHash.size_bytes) {
+    throw new Error(`檔案複製後 SHA-256 驗證失敗：${path.basename(srcAbs)}（已中止，原設定與舊資料夾未變更）`);
+  }
+
+  // R6(d): Preserve mtime/atime and POSIX file mode (including 0444 read-only _imports_raw files)
+  try {
+    await fsp.utimes(destAbs, srcStat.atime, srcStat.mtime);
+  } catch {
+    // best-effort on restricted filesystems
+  }
+  try {
+    await fsp.chmod(destAbs, srcStat.mode & 0o777);
+  } catch {
+    // best-effort on Windows / restricted filesystems
+  }
+
+  return { sha256: dstHash.sha256, size_bytes: dstHash.size_bytes };
 }
 
 /**
- * M4: Guided safe migration of AI_Archive/ to a new directory (typically outside the git repo).
- * Copies all files + WAL-safe archive.db snapshot, verifies every single file's SHA-256 & DB integrity,
- * then updates config via callback while preserving the original folder untouched until user confirmation.
+ * M4 + R6: Safe two-phase SHA-256 verified migration of AI_Archive/ to a new directory.
+ * Phase 1 copies files without blocking writes; Phase 2 enters a write lock, syncs any files
+ * added or modified since Phase 1, takes a WAL-safe archive.db snapshot, verifies integrity,
+ * preserves file mode & mtime, and writes MOVED_TO.txt / migrated_from.json breadcrumbs.
  */
 export async function migrateArchiveDirectory(
   storage: ArchiveStorage,
   targetDir: string,
   options?: {
     updateConfig?: (nextArchiveDir: string) => void;
+    onAfterPhase1?: () => void | Promise<void>;
+    onEnterWriteLock?: () => void | Promise<void>;
+    onLeaveWriteLock?: () => void;
+    onSuccessUnderLock?: (result: ArchiveMigrationResult) => void;
   }
 ): Promise<ArchiveMigrationResult> {
   const migratedAt = utcNowIso();
@@ -1443,86 +1493,161 @@ export async function migrateArchiveDirectory(
 
   await fsp.mkdir(resolvedTarget, { recursive: true });
 
-  const skipTopDbFiles = new Set([
+  const skipTopFiles = new Set([
     "archive.db",
     "archive.db-wal",
     "archive.db-shm",
     "archive.db-journal",
+    "MOVED_TO.txt",
+    "migrated_from.json",
   ]);
-  const filesToCopy: Array<{ relPath: string; absPath: string }> = [];
 
-  const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
-    const entries = await fsp.readdir(dirPath, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (entry.name === "." || entry.name === "..") continue;
-      if (!relPrefix && entry.isFile() && skipTopDbFiles.has(entry.name)) continue;
-      const absPath = path.join(dirPath, entry.name);
-      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        await fsp.mkdir(path.join(resolvedTarget, ...relPath.split("/")), { recursive: true });
-        await walk(absPath, relPath);
-      } else if (entry.isFile()) {
-        filesToCopy.push({ relPath, absPath });
+  const enumerateSourceFiles = async (): Promise<Array<{ relPath: string; absPath: string }>> => {
+    const out: Array<{ relPath: string; absPath: string }> = [];
+    const walk = async (dirPath: string, relPrefix: string): Promise<void> => {
+      const entries = await fsp.readdir(dirPath, { withFileTypes: true });
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.name === "." || entry.name === "..") continue;
+        if (!relPrefix && entry.isFile() && skipTopFiles.has(entry.name)) continue;
+        const absPath = path.join(dirPath, entry.name);
+        const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          await fsp.mkdir(path.join(resolvedTarget, ...relPath.split("/")), { recursive: true });
+          await walk(absPath, relPath);
+        } else if (entry.isFile()) {
+          out.push({ relPath, absPath });
+        }
+      }
+    };
+    await walk(sourceDir, "");
+    return out;
+  };
+
+  // Phase 1: Bulk copy while unlocked
+  const phase1Files = await enumerateSourceFiles();
+  const copiedIndex = new Map<string, { sha256: string; size_bytes: number }>();
+
+  for (const file of phase1Files) {
+    const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
+    const res = await copyFilePreservingMetadata(file.absPath, destAbs);
+    copiedIndex.set(file.relPath, res);
+  }
+
+  if (options?.onAfterPhase1) {
+    await options.onAfterPhase1();
+  }
+
+  // Phase 2: Acquire write lock, sync delta files, snapshot archive.db, verify, write breadcrumbs
+  let lockEntered = false;
+  try {
+    if (options?.onEnterWriteLock) {
+      await options.onEnterWriteLock();
+      lockEntered = true;
+    }
+
+    const phase2Files = await enumerateSourceFiles();
+    let phase2SyncedFiles = 0;
+
+    for (const file of phase2Files) {
+      const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
+      const prev = copiedIndex.get(file.relPath);
+      const srcStat = await fsp.stat(file.absPath);
+      let needsCopy = !prev || prev.size_bytes !== srcStat.size || !fs.existsSync(destAbs);
+      if (!needsCopy && prev) {
+        const freshHash = await hashFileStream(file.absPath);
+        if (freshHash.sha256 !== prev.sha256) {
+          needsCopy = true;
+        }
+      }
+      if (needsCopy) {
+        const res = await copyFilePreservingMetadata(file.absPath, destAbs);
+        copiedIndex.set(file.relPath, res);
+        phase2SyncedFiles += 1;
       }
     }
-  };
 
-  await walk(sourceDir, "");
-
-  let verifiedFiles = 0;
-  let totalBytes = 0;
-
-  for (const file of filesToCopy) {
-    const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
-    await fsp.mkdir(path.dirname(destAbs), { recursive: true });
-    const srcHash = await hashFileStream(file.absPath);
-    await pipeline(
-      fs.createReadStream(file.absPath, { highWaterMark: 64 * 1024 }),
-      fs.createWriteStream(destAbs)
-    );
-    const dstHash = await hashFileStream(destAbs);
-    if (srcHash.sha256 !== dstHash.sha256 || srcHash.size_bytes !== dstHash.size_bytes) {
-      throw new Error(`檔案複製後 SHA-256 驗證失敗：${file.relPath}（已中止，原設定與舊資料夾未變更）`);
+    // Create a clean online snapshot of archive.db and verify its SQLite integrity
+    const destDbPath = path.join(resolvedTarget, "archive.db");
+    storage.createVacuumSnapshot(destDbPath);
+    const verifyDb = new DatabaseSync(destDbPath, { readOnly: true });
+    let dbIntegrityOk = false;
+    try {
+      const rows = verifyDb.prepare("PRAGMA integrity_check;").all() as Array<Record<string, unknown>>;
+      const msgs = rows.map((r) => String(Object.values(r)[0] ?? "")).filter(Boolean);
+      dbIntegrityOk = msgs.length === 1 && msgs[0].toLowerCase() === "ok";
+    } finally {
+      verifyDb.close();
     }
-    verifiedFiles += 1;
-    totalBytes += dstHash.size_bytes;
-  }
+    if (!dbIntegrityOk) {
+      throw new Error("複製後的 archive.db 完整性檢查失敗（已中止，原設定與舊資料夾未變更）。");
+    }
+    const dbHash = await hashFileStream(destDbPath);
 
-  // Create a clean online snapshot of archive.db and verify its SQLite integrity
-  const destDbPath = path.join(resolvedTarget, "archive.db");
-  storage.createVacuumSnapshot(destDbPath);
-  const verifyDb = new DatabaseSync(destDbPath, { readOnly: true });
-  let dbIntegrityOk = false;
-  try {
-    const rows = verifyDb.prepare("PRAGMA integrity_check;").all() as Array<Record<string, unknown>>;
-    const msgs = rows.map((r) => String(Object.values(r)[0] ?? "")).filter(Boolean);
-    dbIntegrityOk = msgs.length === 1 && msgs[0].toLowerCase() === "ok";
+    let totalBytes = dbHash.size_bytes;
+    for (const info of copiedIndex.values()) {
+      totalBytes += info.size_bytes;
+    }
+    const verifiedFiles = copiedIndex.size + 1;
+
+    // R6(e): Write migration breadcrumb files to prevent accidental deletion of the wrong folder
+    const migratedFromPayload = {
+      schema_version: ARCHIVE_SCHEMA_VERSION,
+      migrated_at: migratedAt,
+      source_dir: sourceDir,
+      target_dir: resolvedTarget,
+      verified_files: verifiedFiles,
+      total_bytes: totalBytes,
+      phase2_synced_files: phase2SyncedFiles,
+    };
+    await fsp.writeFile(
+      path.join(resolvedTarget, "migrated_from.json"),
+      `${JSON.stringify(migratedFromPayload, null, 2)}\n`,
+      "utf8"
+    );
+
+    const movedNotice = [
+      "AI Archive Suite — 封存資料夾已搬移（MOVED）",
+      "============================================================",
+      `搬移時間：${migratedAt}`,
+      `舊位置（本資料夾）：${sourceDir}`,
+      `新位置（正式封存）：${resolvedTarget}`,
+      `已驗證檔案數：${verifiedFiles}（含 archive.db）`,
+      "",
+      "請注意：",
+      "1. 本舊資料夾僅保留作為搬移前的安全備份，在確認新位置與伺服器重啟皆正常運作前，請勿刪除。",
+      "2. 請勿誤刪新位置資料夾（內含 migrated_from.json）。",
+      "",
+    ].join("\n");
+    await fsp.writeFile(path.join(sourceDir, "MOVED_TO.txt"), movedNotice, "utf8");
+
+    if (options?.updateConfig) {
+      options.updateConfig(resolvedTarget);
+    }
+
+    const result: ArchiveMigrationResult = {
+      ok: true,
+      source_dir: sourceDir,
+      target_dir: resolvedTarget,
+      verified_files: verifiedFiles,
+      total_bytes: totalBytes,
+      db_integrity_ok: dbIntegrityOk,
+      target_inside_git_repo: isPathInsideGitRepo(resolvedTarget),
+      old_dir_kept: true,
+      restart_required: true,
+      migrated_at: migratedAt,
+      phase2_synced_files: phase2SyncedFiles,
+    };
+
+    if (options?.onSuccessUnderLock) {
+      options.onSuccessUnderLock(result);
+    }
+
+    return result;
   } finally {
-    verifyDb.close();
+    if (lockEntered && options?.onLeaveWriteLock) {
+      options.onLeaveWriteLock();
+    }
   }
-  if (!dbIntegrityOk) {
-    throw new Error("複製後的 archive.db 完整性檢查失敗（已中止，原設定與舊資料夾未變更）。");
-  }
-  const dbHash = await hashFileStream(destDbPath);
-  verifiedFiles += 1;
-  totalBytes += dbHash.size_bytes;
-
-  if (options?.updateConfig) {
-    options.updateConfig(resolvedTarget);
-  }
-
-  return {
-    ok: true,
-    source_dir: sourceDir,
-    target_dir: resolvedTarget,
-    verified_files: verifiedFiles,
-    total_bytes: totalBytes,
-    db_integrity_ok: dbIntegrityOk,
-    target_inside_git_repo: isPathInsideGitRepo(resolvedTarget),
-    old_dir_kept: true,
-    restart_required: true,
-    migrated_at: migratedAt,
-  };
 }
 

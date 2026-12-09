@@ -281,15 +281,22 @@ export class InboxWatcher {
   private storage: ArchiveStorage;
   private getInboxDir: () => string;
   private getSettleMs: () => number;
+  private isPaused?: () => boolean;
   private watcher: fs.FSWatcher | null = null;
   private debounceTimer: NodeJS.Timeout | null = null;
   private tracker = new Map<string, InboxTrackedFile>();
-  private scanning = false;
+  private activeScan: Promise<InboxScanResult> | null = null;
 
-  constructor(storage: ArchiveStorage, getInboxDir: () => string, getSettleMs: () => number) {
+  constructor(
+    storage: ArchiveStorage,
+    getInboxDir: () => string,
+    getSettleMs: () => number,
+    options?: { isPaused?: () => boolean }
+  ) {
     this.storage = storage;
     this.getInboxDir = getInboxDir;
     this.getSettleMs = getSettleMs;
+    this.isPaused = options?.isPaused;
   }
 
   ensureDir(): string {
@@ -302,8 +309,18 @@ export class InboxWatcher {
     return dir;
   }
 
+  async waitUntilIdle(): Promise<void> {
+    if (this.activeScan) {
+      try {
+        await this.activeScan;
+      } catch {
+        // ignore scan error
+      }
+    }
+  }
+
   async scanNow(nowMs?: number): Promise<InboxScanResult> {
-    if (this.scanning) {
+    if (this.activeScan || this.isPaused?.()) {
       return {
         inbox_dir: this.getInboxDir(),
         scanned_files: 0,
@@ -313,17 +330,18 @@ export class InboxWatcher {
         failed_files: [],
       };
     }
-    this.scanning = true;
-    try {
+    const run = (async () => {
       const dir = this.ensureDir();
       return await scanInboxOnce(this.storage, dir, {
         settleMs: this.getSettleMs(),
         nowMs,
         sizeTracker: this.tracker,
       });
-    } finally {
-      this.scanning = false;
-    }
+    })();
+    this.activeScan = run.finally(() => {
+      this.activeScan = null;
+    });
+    return this.activeScan;
   }
 
   start(): void {

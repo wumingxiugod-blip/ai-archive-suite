@@ -1077,13 +1077,34 @@ export class DesktopWatcherManager {
   private started = false;
   private activeScan: Promise<Record<string, WatcherScanResult>> | null = null;
   private stampCache = new Map<string, string>();
+  private isPaused?: () => boolean;
 
-  constructor(config: import("./config.ts").AppConfig, storage: ArchiveStorage) {
+  constructor(
+    config: import("./config.ts").AppConfig,
+    storage: ArchiveStorage,
+    options?: { isPaused?: () => boolean }
+  ) {
     this.config = config;
     this.storage = storage;
+    this.isPaused = options?.isPaused;
+  }
+
+  setPauseGuard(isPaused: () => boolean): void {
+    this.isPaused = isPaused;
+  }
+
+  async waitUntilIdle(): Promise<void> {
+    if (this.activeScan) {
+      try {
+        await this.activeScan;
+      } catch {
+        // ignore scan error
+      }
+    }
   }
 
   async scanAll(): Promise<Record<string, WatcherScanResult>> {
+    if (this.isPaused?.()) return {};
     if (this.activeScan) return this.activeScan;
     this.activeScan = this.runScanAll().finally(() => {
       this.activeScan = null;

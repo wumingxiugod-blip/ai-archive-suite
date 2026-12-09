@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { importArchiveFile } from "../src/importers.ts";
+import { assertSqliteFts5Available } from "../src/runtime_check.ts";
 import { ArchiveStorage } from "../src/storage.ts";
 import { createPreChangeSnapshot } from "../src/versioning.ts";
 
@@ -39,6 +40,7 @@ function parseArgs(argv: string[]) {
 }
 
 async function main() {
+  assertSqliteFts5Available();
   const args = parseArgs(process.argv.slice(2));
   if (!args.all && (args.id === null || !Number.isFinite(args.id)) && !args.platform) {
     console.log(

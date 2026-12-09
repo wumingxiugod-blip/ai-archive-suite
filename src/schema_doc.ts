@@ -143,6 +143,7 @@ AI_Archive/
   - 若時間旁標註 \`(captured)\`，代表原平台當時未暴露精確發送時間，該時間是「首次被系統看到的時間」，**未必等於真實發送日**。
   - 若訊息曾被修改，下方 \`<details><summary>Previous Versions</summary>\` 保留所有舊版本。
   - 若有替代分支（例如 ChatGPT 重新生成）或已刪除訊息，會列於文末 \`Alternate Branches\` 與 \`Deleted Messages Archive\` 區塊。
+  - **降級解析限制提醒**：若缺少 \`raw.json\` 而改由 \`conversation.md\` 降級重建，當某則訊息正文裡剛好包含長得像訊息標題的獨立行（例如 \`## Speaker · 2025-01-01T00:00:00Z\`）時，降級解析器可能會誤切分訊息（重建報告會列出 \`parse_warnings\` 提示）；因此 **\`raw.json\` 才是結構無損的權威主檔**，請務必妥善保留。
 
 ### 2.2 \`raw.json\`（機器可精準重建的主檔）
 - 編碼：**UTF-8 JSON**。
@@ -203,20 +204,21 @@ AI_Archive/
 7. **若曾經啟用敏感子集加密（\`sensitive_encrypted.enc.json\`）**：
    - 演算法為標準 **AES-256-GCM**，金鑰派生使用 **scrypt**（參數 \`N=16384, r=8, p=1, keylen=32\`，salt 與 iv 與 authTag 皆以 base64 明文記載於封包 JSON 檔頭）。任何支援 AES-256-GCM 與 scrypt 的語言（Node.js、Python \`cryptography\`、OpenSSL）皆可獨立解密。
 8. **不靠 Node.js 用 Python 3 獨立還原（\`_tools/standalone_restore.py\`）**：
-   - 僅使用 Python 3 內建標準函式庫（零第三方套件），可直接從封存資料夾重建標準 SQLite 資料庫與 CSV 匯出：
+   - 僅使用 Python 3 內建標準函式庫（零第三方套件），可直接從封存資料夾重建標準 SQLite 資料庫與 CSV 匯出（\`--csv\` 參數為**輸出資料夾路徑**，執行後會在該資料夾內產生 \`conversations.csv\` 與 \`messages.csv\`）：
      \`\`\`bash
-     python3 _tools/standalone_restore.py --archive . --out ./rebuilt.sqlite --csv ./rebuilt_messages.csv
+     python3 _tools/standalone_restore.py --archive . --out ./rebuilt.sqlite --csv ./rebuilt_csv
      \`\`\`
-9. **用現有程式從資料夾重建 \`archive.db\`**：
+9. **用現有程式從資料夾重建 \`archive.db\` 與還原設定**：
    - 即使刪除 \`archive.db\`，只要解壓 \`_software/\` 內快照並執行 \`npm ci\` 安裝鎖定相依後，執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\`、\`_user_metadata/\` 與 \`_assets/\` 完整重建資料庫、人生階段、人物對照表、事件日誌與全文檢索索引。
+   - **從備份還原後的路徑設定**：啟動程式前，請確認專案目錄 \`config.json\` 內的 \`archive_dir\` 指向你還原出來的封存資料夾路徑（或直接將封存內容放在專案根目錄下的 \`AI_Archive/\`，首次無 \`config.json\` 啟動時程式會自動偵測既有資料並沿用，避免另建空資料夾）。
 
 ---
 
 ## 4. 建置時執行環境與相依套件版本紀錄
 
-> **長期失效風險提示**：本程式執行時依賴 Node.js 22 內建的 \`node:sqlite\` 模組（\`DatabaseSync\`，需 Node.js \`>=22.13.0\`）。未來 Node.js 版本若變更或移除 \`node:sqlite\` API，可能導致程式無法直接啟動；但這**完全不影響封存資料本身**——\`conversation.md\`、\`raw.json\`、\`_audit_events.jsonl\`、\`_assets/\`、\`_imports_raw/\`、\`_tools/standalone_restore.py\` 與標準 SQLite 3 格式的 \`archive.db\` 均可獨立於本程式長期讀取。重現當年 Node 環境時請使用 \`npm ci\`（搭配 \`package-lock.json\`）。
+> **長期失效風險提示**：本程式執行時依賴 Node.js 22 內建的 \`node:sqlite\` 模組（\`DatabaseSync\` 及內建 FTS5 trigram 分詞器，需 Node.js \`>=22.16.0\`）。未來 Node.js 版本若變更或移除 \`node:sqlite\` API，可能導致程式無法直接啟動；但這**完全不影響封存資料本身**——\`conversation.md\`、\`raw.json\`、\`_audit_events.jsonl\`、\`_assets/\`、\`_imports_raw/\`、\`_tools/standalone_restore.py\` 與標準 SQLite 3 格式的 \`archive.db\` 均可獨立於本程式長期讀取。重現當年 Node 環境時請使用 \`npm ci\`（搭配跨平台 \`package-lock.json\`）。
 
-- 執行時期內建模組：\`node:sqlite\`（Node.js \`${process.version}\`，最低需求 \`>=22.13.0\`）
+- 執行時期內建模組：\`node:sqlite\`（Node.js \`${process.version}\`，最低需求 \`>=22.16.0\`）
 ${depsList || "- （無額外 npm 相依套件）"}
 
 ---

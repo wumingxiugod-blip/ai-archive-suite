@@ -4,12 +4,13 @@ import path from "node:path";
 import { repairReplica, runDirectoryMirrorBackup, verifyBackupReplica } from "./backup.ts";
 import type { DirectoryBackupResult, ReplicaRepairResult, ReplicaVerifyResult } from "./backup.ts";
 import {
+  detectArchiveDirMismatch,
   findEnclosingGitRepo,
   getDefaultArchiveDir,
   isPathInsideDir,
   PROJECT_ROOT,
 } from "./config.ts";
-import type { AppConfig, MirrorDbPolicy } from "./config.ts";
+import type { AppConfig, ArchiveDirMismatchInfo, MirrorDbPolicy } from "./config.ts";
 import { listInboxFailedFiles, resolveInboxDir, scanInboxOnce } from "./inbox.ts";
 import type { InboxTrackedFile } from "./inbox.ts";
 import {
@@ -19,6 +20,7 @@ import {
 } from "./rebuild.ts";
 import type { RebuildVerifyResult, ReplicaRebuildVerifyResult } from "./rebuild.ts";
 import { ArchiveStorage, utcNowIso } from "./storage.ts";
+import { getSharpLoadError, isSharpUnavailable } from "./storage/sharp_loader.ts";
 import type { ExportReminderItem, MaintenanceRunRecord, PlatformHealthItem } from "./storage.ts";
 import { parseTimestampMs, todayTaipei } from "./time.ts";
 import { getYearlyReviewPath, writeYearlyReviewHtml } from "./yearly_review.ts";
@@ -88,6 +90,7 @@ export interface MaintenanceStatus {
     export_reminders: ExportReminderItem[];
     overdue_exports: ExportReminderItem[];
   };
+  archive_dir_mismatch?: ArchiveDirMismatchInfo | null;
   alerts: MaintenanceAlert[];
 }
 
@@ -194,11 +197,20 @@ export class MaintenanceScheduler {
   private timer: NodeJS.Timeout | null = null;
   private busy = false;
   private inboxTracker = new Map<string, InboxTrackedFile>();
+  private projectRoot: string;
+  private isWriteLocked?: () => boolean;
 
-  constructor(storage: ArchiveStorage, getConfig: () => AppConfig, configPath: string) {
+  constructor(
+    storage: ArchiveStorage,
+    getConfig: () => AppConfig,
+    configPath: string,
+    options?: { projectRoot?: string; isWriteLocked?: () => boolean }
+  ) {
     this.storage = storage;
     this.getConfig = getConfig;
     this.configPath = configPath;
+    this.projectRoot = path.resolve(options?.projectRoot || PROJECT_ROOT);
+    this.isWriteLocked = options?.isWriteLocked;
   }
 
   async runMultiLocationBackup(options?: {
@@ -436,15 +448,26 @@ export class MaintenanceScheduler {
     }
 
     const enclosingGitRepo = findEnclosingGitRepo(this.storage.archive_dir);
-    const insideProjectRoot = isPathInsideDir(this.storage.archive_dir, PROJECT_ROOT);
+    const insideProjectRoot = isPathInsideDir(this.storage.archive_dir, this.projectRoot);
     const archiveInsideRepoOrApp = enclosingGitRepo !== null || insideProjectRoot;
     if (archiveInsideRepoOrApp) {
-      const containerPath = enclosingGitRepo || PROJECT_ROOT;
+      const containerPath = enclosingGitRepo || this.projectRoot;
       alerts.push({
         severity: "warning",
         code: "archive_inside_repo",
         title: enclosingGitRepo ? "封存資料夾位於 Git 程式碼目錄內" : "封存資料夾位於程式專案目錄內",
         detail: `目前封存路徑（${this.storage.archive_dir}）位於程式碼目錄（${containerPath}）內，重新 clone、git clean 或刪除專案資料夾都可能連帶刪除封存；請點擊「搬移封存資料夾」將資料移至專案目錄外。`,
+      });
+    }
+
+    // R7: Detect split-brain when projectRoot/AI_Archive has data while active archive_dir is elsewhere
+    const archiveMismatch = detectArchiveDirMismatch(this.storage.archive_dir, this.projectRoot);
+    if (archiveMismatch) {
+      alerts.push({
+        severity: "critical",
+        code: "archive_dir_mismatch",
+        title: "偵測到兩處封存資料夾（可能造成資料分岔）",
+        detail: `目前啟用的封存路徑（${archiveMismatch.active_dir}，約 ${archiveMismatch.active_conversations} 篇對話）與專案目錄內的既有 AI_Archive（${archiveMismatch.project_archive_dir}，約 ${archiveMismatch.project_conversations} 篇對話）不同。請立即確認要沿用哪一份資料，並在 config.json 指定正確的 archive_dir，避免資料分散寫入兩處。`,
       });
     }
 
@@ -607,6 +630,17 @@ export class MaintenanceScheduler {
       });
     }
 
+    // R1: Warn if optional native sharp library failed to load (original images are still saved)
+    if (isSharpUnavailable()) {
+      const sharpErr = getSharpLoadError();
+      alerts.push({
+        severity: "warning",
+        code: "sharp_unavailable",
+        title: "影像處理套件（sharp）無法載入，縮圖轉換已暫停",
+        detail: `原始圖片仍會完整逐位元保存，核心封存功能不受影響，但 WebP 縮圖與尺寸解析已暫停${sharpErr ? `（原因：${sharpErr}）` : ""}。建議於該平台重新執行 npm ci 或 npm install 以補齊原生二進位檔。`,
+      });
+    }
+
     // M3: Maintain persistent critical alert file (`!AI_Archive需要處理.txt`)
     const alertFilePath = resolveCriticalAlertFilePath(
       this.storage.archive_dir,
@@ -640,12 +674,13 @@ export class MaintenanceScheduler {
       recent_runs: recentRuns,
       media_migration: mediaMigration,
       collection_health: health,
+      archive_dir_mismatch: archiveMismatch,
       alerts,
     };
   }
 
   async tickScheduledTasks(nowMs: number = Date.now()): Promise<void> {
-    if (this.busy) return;
+    if (this.busy || this.isWriteLocked?.()) return;
     this.busy = true;
     try {
       const cfg = this.getConfig();

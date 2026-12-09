@@ -3,7 +3,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Writable } from "node:stream";
-import sharp from "sharp";
 import { getDefaultArchiveDir } from "../config.ts";
 import {
   detectSensitivePatterns,
@@ -24,6 +23,7 @@ import * as peopleStages from "./people_stages.ts";
 import * as queries from "./queries.ts";
 import { toDeletedMessage, toStoredMessage } from "./row_mappers.ts";
 import { initArchiveDb } from "./schema.ts";
+import { getSharp } from "./sharp_loader.ts";
 import * as timelineMemories from "./timeline_memories.ts";
 import type {
   AttachmentInput,
@@ -436,35 +436,38 @@ export class ArchiveStorage {
 
     if (isRasterImage) {
       try {
-        const meta = await sharp(rawBytes, { animated: true }).metadata();
-        width = meta.width || 0;
-        height = meta.height || 0;
-        const isAnimated = (meta.pages || 1) > 1;
-        const isConvertible =
-          this.convert_images_to_webp &&
-          !isAnimated &&
-          storedMime !== "image/webp" &&
-          storedMime !== "image/gif";
+        const sharpFn = await getSharp();
+        if (sharpFn) {
+          const meta = await sharpFn(rawBytes, { animated: true }).metadata();
+          width = meta.width || 0;
+          height = meta.height || 0;
+          const isAnimated = (meta.pages || 1) > 1;
+          const isConvertible =
+            this.convert_images_to_webp &&
+            !isAnimated &&
+            storedMime !== "image/webp" &&
+            storedMime !== "image/gif";
 
-        if (isConvertible) {
-          const webpBuf = await sharp(rawBytes)
-            .webp({ quality: this.webp_quality, effort: 4 })
-            .toBuffer();
-          if (this.keep_original_images) {
-            // A2: Preserve original bytes bit-for-bit; write WebP ONLY as a derived thumbnail
-            if (webpBuf.length > 0) {
-              const thumbsDir = path.join(this.assets_dir, "thumbs");
-              fs.mkdirSync(thumbsDir, { recursive: true });
-              const thumbFile = path.join(thumbsDir, `${digest}.webp`);
-              if (!fs.existsSync(thumbFile)) {
-                fs.writeFileSync(thumbFile, webpBuf);
+          if (isConvertible) {
+            const webpBuf = await sharpFn(rawBytes)
+              .webp({ quality: this.webp_quality, effort: 4 })
+              .toBuffer();
+            if (this.keep_original_images) {
+              // A2: Preserve original bytes bit-for-bit; write WebP ONLY as a derived thumbnail
+              if (webpBuf.length > 0) {
+                const thumbsDir = path.join(this.assets_dir, "thumbs");
+                fs.mkdirSync(thumbsDir, { recursive: true });
+                const thumbFile = path.join(thumbsDir, `${digest}.webp`);
+                if (!fs.existsSync(thumbFile)) {
+                  fs.writeFileSync(thumbFile, webpBuf);
+                }
+                thumbRelpath = `_assets/thumbs/${digest}.webp`;
               }
-              thumbRelpath = `_assets/thumbs/${digest}.webp`;
+            } else if (webpBuf.length > 0 && webpBuf.length < rawBytes.length) {
+              storedBytes = webpBuf;
+              storedMime = "image/webp";
+              ext = ".webp";
             }
-          } else if (webpBuf.length > 0 && webpBuf.length < rawBytes.length) {
-            storedBytes = webpBuf;
-            storedMime = "image/webp";
-            ext = ".webp";
           }
         }
       } catch {

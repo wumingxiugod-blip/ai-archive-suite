@@ -161,7 +161,9 @@ def unquote_yaml(val: str) -> str:
 
 
 def parse_markdown(file_path: Path, folder_relpath: str):
-    text = file_path.read_text(encoding="utf-8")
+    # R8(a): Open with newline="" so \\r\\n inside message bodies is preserved verbatim
+    with file_path.open("r", encoding="utf-8", newline="") as f:
+        text = f.read()
     frontmatter = {}
     body = text
     m = re.match(r"^---\\r?\\n([\\s\\S]*?)\\r?\\n---\\r?\\n?([\\s\\S]*)$", text)
@@ -185,6 +187,8 @@ def parse_markdown(file_path: Path, folder_relpath: str):
 
     sections = re.split(r"(?m)^## ", body)[1:]
     messages = []
+    parse_warnings = []
+    prev_explicit_ts = ""
     ignored_headings = (
         "Model & Settings",
         "Alternate Branches",
@@ -195,17 +199,52 @@ def parse_markdown(file_path: Path, folder_relpath: str):
 
     for sec in sections:
         if "\\n" in sec:
-            heading, content = sec.split("\\n", 1)
+            heading_raw, content_raw = sec.split("\\n", 1)
         else:
-            heading, content = sec, ""
-        heading = heading.strip()
-        content = content.strip()
-        if not content or any(heading.startswith(ih) for ih in ignored_headings):
+            heading_raw, content_raw = sec, ""
+        heading = heading_raw.rstrip("\\r").strip()
+        if any(heading.startswith(ih) for ih in ignored_headings):
             continue
+
+        # Parse speaker & optional timestamp from heading parts
+        h_parts = [p.strip() for p in heading.split(" · ")]
+        label = h_parts[0] if h_parts and h_parts[0] else "assistant"
+        msg_ts = created_at
+        has_explicit_ts = False
+        ts_source = "source"
+        model_name = ""
+        for part in h_parts[1:]:
+            ts_m = re.match(r"^\`(\\d{4}-\\d{2}-\\d{2}[^\`]*)\`(?:\\s*\\((captured)\\))?", part)
+            if ts_m:
+                msg_ts = ts_m.group(1)
+                has_explicit_ts = True
+                if ts_m.group(2) == "captured":
+                    ts_source = "captured"
+            else:
+                mod_m = re.match(r"^\`([^\`]+)\`$", part)
+                if mod_m and not model_name:
+                    model_name = mod_m.group(1)
+
+        if has_explicit_ts:
+            if prev_explicit_ts and msg_ts < prev_explicit_ts:
+                parse_warnings.append(
+                    f"訊息時間倒退（{msg_ts} < {prev_explicit_ts}，疑似內文含 ## 標題樣式行遭降級解析誤切）"
+                )
+            prev_explicit_ts = msg_ts
+
+        # Strip only separator blank lines / trailing horizontal rule while preserving internal \\r\\n verbatim
+        content = re.sub(r"\\r?\\n---[ \\t]*\\r?\\n?$", "", content_raw)
+        content = content.strip(" \\t\\r\\n")
+        if not content:
+            parse_warnings.append(
+                f"空白訊息區段（標題「{heading[:60]}」後無內文，疑似內文含 ## 標題樣式行遭降級解析誤切）"
+            )
+            continue
+
         role = "assistant"
-        speaker = heading
-        lower_h = heading.lower()
-        if "user" in lower_h or heading.startswith("我") or heading.startswith("使用者"):
+        speaker = label
+        lower_h = label.lower()
+        if lower_h in ("user", "me") or "user" in lower_h or label.startswith("我") or label.startswith("使用者"):
             role = "user"
         elif "system" in lower_h:
             role = "system"
@@ -215,11 +254,11 @@ def parse_markdown(file_path: Path, folder_relpath: str):
                 "role": role,
                 "speaker": speaker,
                 "content_md": content,
-                "created_at": created_at,
-                "first_seen_at": created_at,
-                "last_seen_at": updated_at,
-                "timestamp_source": "source",
-                "model_name": "",
+                "created_at": msg_ts,
+                "first_seen_at": msg_ts,
+                "last_seen_at": msg_ts or updated_at,
+                "timestamp_source": ts_source,
+                "model_name": model_name,
                 "attachments_json": "[]",
                 "is_deleted": 0,
                 "deleted_at": "",
@@ -244,6 +283,7 @@ def parse_markdown(file_path: Path, folder_relpath: str):
         "deleted_at": frontmatter.get("deleted_at") or "",
         "messages": messages,
         "deleted_messages": [],
+        "parse_warnings": parse_warnings,
     }
 
 
@@ -541,6 +581,11 @@ def main():
 
     total_active_msgs = sum(len(c["messages"]) for c in conversations)
     total_deleted_msgs = sum(len(c["deleted_messages"]) for c in conversations)
+    parse_warnings = [
+        {"folder_relpath": c["folder_relpath"], "warnings": c["parse_warnings"]}
+        for c in conversations
+        if c.get("parse_warnings")
+    ]
 
     if args.db:
         write_sqlite(Path(args.db).resolve(), conversations, archive_dir)
@@ -553,6 +598,7 @@ def main():
         "active_messages": total_active_msgs,
         "deleted_messages": total_deleted_msgs,
         "errors": len(errors),
+        "parse_warnings": parse_warnings,
         "db_path": str(Path(args.db).resolve()) if args.db else "",
         "csv_dir": str(Path(args.csv).resolve()) if args.csv else "",
     }
@@ -560,6 +606,9 @@ def main():
     if errors:
         for e in errors[:10]:
             print(f"WARN: {e}", file=sys.stderr)
+    if parse_warnings:
+        for pw in parse_warnings[:10]:
+            print(f"PARSE_WARNING ({pw['folder_relpath']}): {'; '.join(pw['warnings'])}", file=sys.stderr)
 
 
 if __name__ == "__main__":

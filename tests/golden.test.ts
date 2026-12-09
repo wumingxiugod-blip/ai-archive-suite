@@ -220,6 +220,27 @@ async function generateGoldenConversations(archiveDir: string): Promise<string[]
 
 describe("S3(a): Golden-file Archive Format Regression Test", () => {
   it("regenerates sample multi-platform archive matching golden raw.json and conversation.md byte-for-byte", async () => {
+    // R4: Verify checked-in golden fixtures were not converted to CRLF
+    const checkFixturesLf = (dir: string): void => {
+      if (!fs.existsSync(dir)) return;
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          checkFixturesLf(full);
+        } else if (entry.isFile()) {
+          const buf = fs.readFileSync(full);
+          assert.equal(
+            buf.includes(0x0d),
+            false,
+            `黃金檔被轉成 CRLF，請確認 .gitattributes（${path.relative(process.cwd(), full)}）`
+          );
+        }
+      }
+    };
+    if (process.env.UPDATE_GOLDEN !== "1") {
+      checkFixturesLf(FIXTURE_ROOT);
+    }
+
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-golden-"));
     const archiveDir = path.join(tmp, "AI_Archive");
     try {

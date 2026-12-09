@@ -155,11 +155,69 @@ async function removeEmptyDirsRecursive(dirPath: string, stopAt: string): Promis
   return removed;
 }
 
+async function walkVersionFiles(
+  rootDir: string,
+  relPrefix = ""
+): Promise<string[]> {
+  const out: string[] = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const e of entries) {
+    const abs = path.join(rootDir, e.name);
+    const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
+    if (e.isDirectory()) {
+      const sub = await walkVersionFiles(abs, rel);
+      out.push(...sub);
+    } else if (e.isFile()) {
+      out.push(rel);
+    }
+  }
+  return out;
+}
+
+async function pruneEmptyTree(dirPath: string): Promise<{ empty: boolean; removedDirs: number }> {
+  let removedDirs = 0;
+  let entries: fs.Dirent[];
+  try {
+    entries = await fsp.readdir(dirPath, { withFileTypes: true });
+  } catch {
+    return { empty: false, removedDirs: 0 };
+  }
+  let remaining = 0;
+  for (const e of entries) {
+    const full = path.join(dirPath, e.name);
+    if (e.isDirectory()) {
+      const sub = await pruneEmptyTree(full);
+      removedDirs += sub.removedDirs;
+      if (sub.empty) {
+        try {
+          await fsp.rmdir(full);
+          removedDirs += 1;
+        } catch {
+          remaining += 1;
+        }
+      } else {
+        remaining += 1;
+      }
+    } else {
+      remaining += 1;
+    }
+  }
+  return { empty: remaining === 0, removedDirs };
+}
+
 /**
- * Applies M2 retention policy to `<destDir>/_versions/`:
- * - Daily snapshots within last `dailyDays` (default 30)
- * - 1 snapshot per quarter for older dates (if `quarterlyKeep` is true)
- * - `archive.db` kept for at most `dbMaxKeep` (default 3) most recent date folders
+ * Applies M2 + R5 per-file retention policy to `<destDir>/_versions/`:
+ * - For each relative file path independently:
+ *   - Keeps ALL versions within the most recent `dailyDays` days (default 30)
+ *   - For older versions (> dailyDays old): if `quarterlyKeep` is true, keeps the latest
+ *     version of THAT file in each calendar quarter (YYYY-Q1..Q4)
+ * - `archive.db` keeps only the latest `dbMaxKeep` (default 3) dated snapshots
+ * - Cleans up empty subdirectories and empty date folders after pruning (idempotent)
  */
 export async function pruneBackupVersions(
   destDir: string,
@@ -190,54 +248,74 @@ export async function pruneBackupVersions(
     .map((e) => e.name)
     .sort();
 
-  const keepDates = selectVersionDatesToKeep(dateDirs, refTaipeiDate, {
-    dailyDays,
-    quarterlyKeep,
-  });
+  // Group all version dates per relative file path
+  const datesByFile = new Map<string, string[]>();
+  for (const d of dateDirs) {
+    const dayRoot = path.join(versionsRoot, d);
+    const relFiles = await walkVersionFiles(dayRoot);
+    for (const rel of relFiles) {
+      let arr = datesByFile.get(rel);
+      if (!arr) {
+        arr = [];
+        datesByFile.set(rel, arr);
+      }
+      arr.push(d);
+    }
+  }
 
   let prunedFiles = 0;
   let prunedDirs = 0;
+  let keptDbDates: string[] = [];
 
-  // 1. Remove date directories outside retention window
+  for (const [relPath, fileDates] of datesByFile.entries()) {
+    const sortedAsc = Array.from(new Set(fileDates)).sort();
+    let keepSet: Set<string>;
+    if (relPath === "archive.db") {
+      const sortedDesc = sortedAsc.slice().reverse();
+      keptDbDates = sortedDesc.slice(0, dbMaxKeep);
+      keepSet = new Set(keptDbDates);
+    } else {
+      keepSet = selectVersionDatesToKeep(sortedAsc, refTaipeiDate, {
+        dailyDays,
+        quarterlyKeep,
+      });
+    }
+
+    for (const d of sortedAsc) {
+      if (keepSet.has(d)) continue;
+      const targetFile = path.join(versionsRoot, d, ...relPath.split("/"));
+      try {
+        await fsp.chmod(targetFile, 0o644);
+      } catch {
+        // ignore chmod error
+      }
+      try {
+        await fsp.rm(targetFile, { force: true });
+        prunedFiles += 1;
+      } catch {
+        // ignore unlink error
+      }
+    }
+  }
+
+  // Remove empty subdirectories and empty date folders cleanly
   for (const d of dateDirs) {
-    if (!keepDates.has(d)) {
-      const full = path.join(versionsRoot, d);
-      await fsp.rm(full, { recursive: true, force: true });
-      prunedDirs += 1;
+    const dayRoot = path.join(versionsRoot, d);
+    if (!fs.existsSync(dayRoot)) continue;
+    const treeRes = await pruneEmptyTree(dayRoot);
+    prunedDirs += treeRes.removedDirs;
+    if (treeRes.empty) {
+      try {
+        await fsp.rmdir(dayRoot);
+        prunedDirs += 1;
+      } catch {
+        // ignore
+      }
     }
   }
 
-  // 2. Enforce archive.db max-keep across surviving date folders (newest first)
-  const survivingDates = dateDirs.filter((d) => keepDates.has(d)).sort().reverse();
-  const dbDatesFound: string[] = [];
-  for (const d of survivingDates) {
-    const dbPath = path.join(versionsRoot, d, "archive.db");
-    if (fs.existsSync(dbPath)) {
-      dbDatesFound.push(d);
-    }
-  }
-
-  const keptDbDates = dbDatesFound.slice(0, dbMaxKeep);
-  const pruneDbDates = dbDatesFound.slice(dbMaxKeep);
-  for (const d of pruneDbDates) {
-    const dbPath = path.join(versionsRoot, d, "archive.db");
-    try {
-      await fsp.chmod(dbPath, 0o644);
-    } catch {
-      // ignore
-    }
-    try {
-      await fsp.rm(dbPath, { force: true });
-      prunedFiles += 1;
-      prunedDirs += await removeEmptyDirsRecursive(path.join(versionsRoot, d), versionsRoot);
-    } catch {
-      // ignore
-    }
-  }
-
-  // Recheck surviving non-empty date dirs
   const finalDates: string[] = [];
-  for (const d of survivingDates.slice().reverse()) {
+  for (const d of dateDirs) {
     if (fs.existsSync(path.join(versionsRoot, d))) {
       finalDates.push(d);
     }

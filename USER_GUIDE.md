@@ -33,11 +33,14 @@
 
 > **自動機制說明**：系統匣程式每 **15 秒**會檢查伺服器是否意外退出（若退出則自動重啟），並於啟動 25 秒後及之後每 **10 分鐘**檢查一次「封存維護中心」狀態。若有未處理的嚴重警示，會列出**所有**嚴重警示標題，並依「系統匣重複提醒間隔」（`alert_renotify_hours`，預設每 24 小時）重複跳出 Windows 氣球提醒，直到問題排除為止。若在設定開啟「那年今天每日提醒」（預設關閉），則每日也會顯示一次往年今日提醒。
 >
-> **手動驗證系統匣重複提醒步驟（Windows）**：
-> 1. 於儀表板「儲存設定」暫時將「系統匣重複提醒間隔」設為 `1`（小時），或停用所有異地備份目標並觸發一筆 `critical` 警示（例如建庫超過 7 天未設異地備份，或手動竄改測試副本中的某檔再執行「校驗所有副本」）。
-> 2. 觀察桌面是否出現 `!AI_Archive需要處理.txt`，並確認系統匣氣球通知列出全部嚴重警示標題。
-> 3. 保留警示未處理並待超過設定的 `alert_renotify_hours`（或於測試時重啟 `start_tray.vbs`），確認系統匣會再次跳出重複提醒。
-> 4. 修正警示後重新校驗，確認 `!AI_Archive需要處理.txt` 自動刪除且系統匣不再重複警示。
+> **PowerShell 編碼注意事項（重要）**：Windows 內建 PowerShell 5.1 讀取含中文字元的 `.ps1` 腳本時，若檔案缺少 UTF-8 BOM（位元組開頭 `EF BB BF`），會誤以系統 ANSI 編碼解讀而導致氣球通知與選單亂碼甚至語法錯誤。日後若有編輯 `tray_daemon.ps1` 或其他含中文 `.ps1` 檔案，**務必以「UTF-8 with BOM」編碼儲存**（自動化測試亦會強制檢查所有含非 ASCII 字元的 `.ps1` 檔頭）。
+>
+> **手動驗證系統匣中文通知與重複提醒步驟（繁體中文 Windows 實機）**：
+> 1. 在繁體中文 Windows 雙擊 `start_tray.vbs` 啟動系統匣，確認右鍵選單與滑鼠懸停提示文字皆正常顯示繁體中文（無亂碼）。
+> 2. 於儀表板「儲存設定」暫時將「系統匣重複提醒間隔」設為 `1`（小時），並觸發一筆 `critical` 警示（例如停用異地備份且建庫超過 7 天，或手動竄改測試副本中的某檔再執行「校驗所有副本」）。
+> 3. 觀察桌面是否出現 `!AI_Archive需要處理.txt`，並確認系統匣氣球通知標題與內文皆為正常繁體中文且列出全部嚴重警示標題。
+> 4. 保留警示未處理並待超過設定的 `alert_renotify_hours`（或於測試時重啟 `start_tray.vbs`），確認系統匣會再次跳出重複提醒。
+> 5. 修正警示後重新校驗，確認 `!AI_Archive需要處理.txt` 自動刪除且系統匣不再重複警示。
 
 ---
 
@@ -177,7 +180,7 @@
 | **測試敏感備份解密** | 開啟解密演練視窗，輸入 `ARCHIVE_BACKUP_PASSPHRASE` 驗證加密備份檔可完整還原（系統絕不記錄或回傳密語）。 |
 | **執行附件文字擷取 / OCR** | 對尚未擷取的 `.txt`/`.md`/`.csv`/`.json`/`.docx` 附件（及 Windows 內建 OCR 圖片）建立全文檢索文字。 |
 | **重建本機語意索引** | 若於設定啟用本機 loopback 向量服務（如 Ollama），批次建立對話語意向量供混合搜尋使用。 |
-| **搬移封存資料夾** | 將目前封存安全搬至程式碼目錄外的目標路徑（全新安裝預設已在專案外：`%USERPROFILE%\Documents\AI_Archive` 或 `~/AI_Archive`）。流程為「複製全部檔案 → 逐檔 SHA-256 驗證與檢查 `archive.db` → 更新 `config.json` → 保留舊資料夾待手動確認」。 |
+| **搬移封存資料夾** | 將目前封存安全搬至程式碼目錄外的目標路徑（全新安裝預設已在專案外：`%USERPROFILE%\Documents\AI_Archive` 或 `~/AI_Archive`）。流程採用**兩階段寫入鎖定**：先不鎖定執行主體複製，接著暫停所有監控並對寫入 API 回傳 HTTP `503` 同步增量檔與 `archive.db` 快照、保留唯讀權限與 mtime、逐檔 SHA-256 驗證後更新 `config.json`（並於舊目錄寫入 `MOVED_TO.txt`、新目錄寫入 `migrated_from.json`）。搬移完成後舊伺服器會鎖定所有寫入並於頂部顯示醒目橫幅，**請立即重啟服務**使新路徑生效。 |
 | **標記已完成媒體遷移** | 將「媒體基準日」更新為今天並重設 5 年介質遷移提醒。 |
 | **立即掃描收件匣（`_inbox/`）** | 立即掃描官方匯出收件匣（預設 `AI_Archive/_inbox/`），自動匯入已下載完成的官方備份（支援 `<account_id>/` 子資料夾、SHA-256 去重，失敗檔移至 `_inbox/_failed/`）。 |
 | **年度回顧離線報告（`_reviews/`）** | 選擇年份一鍵產生零外連的靜態年度回顧 HTML（`AI_Archive/_reviews/<YYYY>.html`），並可直接在視窗內檢視已產生的歷年報告。 |
@@ -241,7 +244,7 @@
 在 `D:\Tools\ai_archive_suite` 目錄下開啟終端機可執行：
 
 ```powershell
-# 1. 啟動正式本機伺服器（127.0.0.1:18765）
+# 1. 啟動正式本機伺服器（127.0.0.1:18765；需 Node.js 22.16+ 含 SQLite FTS5 trigram）
 npm start
 
 # 2. 命令列匯入大型官方備份檔（支援數百 MB ～ 數 GB，含 .ics 行事曆，同步封存原檔至 _imports_raw）
@@ -256,7 +259,10 @@ npm run rebuild-db
 # 5. 啟動本機唯讀 MCP Server（stdio JSON-RPC 2.0，供 Claude Desktop / Cursor 呼叫）
 npm run mcp
 
-# 6. 執行測試與型別檢查
+# 6. 不靠 Node.js 用 Python 3 獨立重建 SQLite 與 CSV（--csv 為輸出資料夾）
+python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt_csv
+
+# 7. 執行測試與型別檢查
 npm test
 npm run build
 ```

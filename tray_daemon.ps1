@@ -1,4 +1,4 @@
-# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
+﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
 # Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
 
 param([string]$ProjectDir = "")

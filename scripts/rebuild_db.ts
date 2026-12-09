@@ -1,8 +1,10 @@
 import path from "node:path";
 import { loadConfig } from "../src/config.ts";
 import { rebuildDatabaseFromArchiveDir } from "../src/rebuild.ts";
+import { assertSqliteFts5Available } from "../src/runtime_check.ts";
 
 function main(): void {
+  assertSqliteFts5Available();
   const args = process.argv.slice(2);
   let archiveDir = "";
   let targetDb = "";

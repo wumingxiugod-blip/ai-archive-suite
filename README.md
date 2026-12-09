@@ -15,8 +15,8 @@
 - **本機批次變更前安全快照（`_pre_change_snapshots/`）**：執行「本人發言重分類」或 `_imports_raw/` 重解析前自動保存受影響的 `conversation.md` 與 `raw.json`（保留近 5 份，不複製 `_assets/`）。
 
 ### 2. 完整異地備份、歷史版本保護、自動修復、獨立 Python 還原與長期可讀性
-- **資料預設與程式碼分離**：全新安裝預設將封存資料夾放在程式碼目錄外（Windows：`%USERPROFILE%\Documents\AI_Archive`；macOS / Linux：`~/AI_Archive`），避免重新 clone 或 `git clean` 誤刪封存。既有安裝不會被自動搬移；若目前封存位於 Git 目錄內，「封存維護中心」會發出 `archive_inside_repo` 警告並提供「搬移封存資料夾」引導（逐檔 SHA-256 驗證後更新設定，並保留舊資料夾待手動確認）。
-- **覆寫前歷史版本保護（`_versions/`）**：異地鏡像備份在覆寫任何既有檔案前，會先將舊檔備份到副本的 `_versions/<YYYY-MM-DD>/<相對路徑>`（同日僅保留第一份，避免同日連續寫壞沖掉早上好版本），保留近 30 天每日版本＋更早每季 1 份，且 `archive.db` 歷史副本上限 3 份。
+- **資料預設與程式碼分離（且不覆蓋既有封存）**：全新安裝預設將封存資料夾放在程式碼目錄外（Windows：`%USERPROFILE%\Documents\AI_Archive`；macOS / Linux：`~/AI_Archive`），避免重新 clone 或 `git clean` 誤刪封存。若無 `config.json` 但專案根目錄下 `AI_Archive/` 已有資料，首次啟動會自動沿用既有資料夾；若 `config.json` 指向別處而 `AI_Archive/` 同時存在資料，會發出 `archive_dir_mismatch` 嚴重警示。「搬移封存資料夾」採用兩階段寫入鎖定（暫停監控與寫入 API → 同步增量與 DB 快照 → 逐檔 SHA-256 驗證並保留 POSIX 權限與 mtime → 鎖定舊伺服器寫入直到重啟），避免搬移期間掉資料。
+- **覆寫前歷史版本保護（`_versions/`）**：異地鏡像備份在覆寫任何既有檔案前，會先將舊檔備份到副本的 `_versions/<YYYY-MM-DD>/<相對路徑>`（同日僅保留第一份，避免同日連續寫壞沖掉早上好版本），依「每個相對檔案獨立計算」保留近 30 天每日版本＋更早每季 1 份，且 `archive.db` 歷史副本上限 3 份。
 - **非阻塞串流備份、權威雜湊防護與自動副本修復**：無論是瀏覽器一鍵下載 ZIP（`GET /api/backup`）或本機異地鏡像（`POST /api/backup/run`），均完整涵蓋 `archive.db`（WAL 安全快照）、所有 `conversation.md`、`raw.json`、`offline_viewer.html`、`_viewer_index/`、`_reviews/`、`_assets/`、`_imports_raw/`、`_user_metadata/`、`_software/`、`_tools/standalone_restore.py`、`README_FOR_FUTURE_ME.md`、已剝離 `api_token` 與 `heartbeat_url` 的 `config.json` 與逐檔 SHA-256 `backup_manifest.json`。支援 `mirror_db_policy`（`always` / `weekly` / `skip`）與 `mirror_prune_orphans`（移至 `_archived_removed/`）。每季校驗不僅檢查逐檔 SHA-256 與檔案名權威雜湊，也實際以唯讀方式驗證副本能否完整重建 SQLite；若偵測到副本損毀，會自動嘗試從來源封存或其他健康副本修復並重新校驗。
 - **可重現軟體快照（`_software/`）＋零依賴 Python 3 獨立還原工具（`_tools/standalone_restore.py`）**：備份時自動將本專案原始碼與 `package-lock.json` 打包至 `_software/`（保留最新 3 份＋各主版號最新 1 份），並寫入僅用 Python 3 標準函式庫的 `_tools/standalone_restore.py`，未來不需 Node.js 也能從封存重建 SQLite 與 CSV。
 - **主動失敗通知、外部選用死人開關與全平台靜默警示**：
@@ -52,7 +52,7 @@
 
 ## 本機快速啟動與 24 小時常駐（三步驟）
 
-需要 **Node.js 22.13+**（內建免旗標 `node:sqlite`）。
+需要 **Node.js 22.16+**（內建免旗標 `node:sqlite` 與 FTS5 trigram 中文全文檢索；啟動時自動檢查版本與 SQLite FTS5 支援）。`sharp` 影像縮圖為選用功能，即使環境缺少原生二進位也會自動降級保留原圖並正常啟動。
 
 1. **安裝依賴（含鎖定版 `package-lock.json`）**：
    ```bash
@@ -88,8 +88,8 @@ npm run reparse-vault -- --all
 # 啟動本機唯讀 MCP Server（stdio JSON-RPC 2.0，供 Claude Desktop / Cursor 使用）
 npm run mcp
 
-# 不依賴 Node.js，用 Python 3 標準函式庫從資料夾獨立重建 SQLite 與 CSV
-python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt.csv
+# 不依賴 Node.js，用 Python 3 標準函式庫從資料夾獨立重建 SQLite 與 CSV（--csv 為輸出資料夾，會寫入 conversations.csv 與 messages.csv）
+python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt_csv
 
 # 執行完整自動化測試（涵蓋黃金檔回歸、跨平台安全、備份版本與自動修復等全套驗證）
 npm test

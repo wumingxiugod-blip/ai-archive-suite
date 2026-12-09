@@ -8,7 +8,7 @@ echo ==================================================
 
 where node >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] Node.js 22.13+ is required for built-in node:sqlite. Please install from https://nodejs.org/
+  echo [ERROR] Node.js 22.16+ is required for built-in node:sqlite with FTS5. Please install from https://nodejs.org/
   pause
   exit /b 1
 )

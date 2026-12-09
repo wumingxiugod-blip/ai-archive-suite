@@ -1183,9 +1183,9 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.equal(isAllowedHostHeader("evil.attacker.com:18765", 18765), false);
     assert.equal(isAllowedHostHeader("127.0.0.1.evil.com:18765", 18765), false);
 
-    // 2) Node version check (>= 22.13.0)
-    assert.equal(checkMinimumNodeVersion("22.12.9").ok, false);
-    assert.equal(checkMinimumNodeVersion("22.13.0").ok, true);
+    // 2) Node version check (>= 22.16.0 for built-in SQLite FTS5)
+    assert.equal(checkMinimumNodeVersion("22.15.9").ok, false);
+    assert.equal(checkMinimumNodeVersion("22.16.0").ok, true);
     assert.equal(checkMinimumNodeVersion("23.0.0").ok, true);
 
     // 3) Live server checks
@@ -1328,7 +1328,7 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.equal(fs.existsSync(path.join(PROJECT_ROOT, "start_background.vbs")), true);
     assert.equal(fs.existsSync(path.join(PROJECT_ROOT, ".env.example")), false);
     const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8"));
-    assert.equal(pkg.engines?.node, ">=22.13.0");
+    assert.equal(pkg.engines?.node, ">=22.16.0");
     assert.equal("@types/node" in (pkg.dependencies || {}), false);
     assert.equal("typescript" in (pkg.dependencies || {}), false);
     assert.equal("@types/node" in (pkg.devDependencies || {}), true);

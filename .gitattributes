@@ -1,0 +1,3 @@
+# R4: Prevent Git CRLF conversion on golden-file fixtures so byte-for-byte
+# format regression tests remain identical on Windows and Linux.
+tests/fixtures/** -text

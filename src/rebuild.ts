@@ -37,6 +37,7 @@ export interface RebuildResult {
   from_raw_json: number;
   from_markdown_fallback: number;
   errors: string[];
+  parse_warnings?: Array<{ folder_relpath: string; warnings: string[] }>;
   ran_at: string;
 }
 
@@ -66,6 +67,7 @@ export interface RebuildVerifyResult {
     from_markdown_fallback: number;
   };
   mismatches: string[];
+  parse_warnings?: Array<{ folder_relpath: string; warnings: string[] }>;
 }
 
 export interface ParsedDiskConversation {
@@ -91,6 +93,7 @@ export interface ParsedDiskConversation {
   deleted_messages: DeletedMessageRecord[];
   events: PersistedAuditEvent[];
   source_file: "raw.json" | "conversation.md";
+  parse_warnings?: string[];
 }
 
 function normalizeStoredMsg(raw: Record<string, unknown>, fallbackSeq: number): StoredMessage | null {
@@ -272,6 +275,9 @@ export function parseMarkdownConversation(
   // Split by level-2 headings (`## ...`) while ignoring `## Model & Settings`, `## Alternate Branches`, `## Deleted Messages Archive`
   const sections = body.split(/^## /m).slice(1);
   const messages: StoredMessage[] = [];
+  const parseWarnings: string[] = [];
+  let prevExplicitTsMs: number | null = null;
+  let prevExplicitTs = "";
 
   for (const sec of sections) {
     const newlineIdx = sec.indexOf("\n");
@@ -301,12 +307,14 @@ export function parseMarkdownConversation(
     const speaker = isDefaultRoleLabel ? "" : label;
 
     let ts = createdAt;
+    let hasExplicitTs = false;
     let tsSource: "source" | "captured" = "source";
     let modelName = "";
     for (const part of parts.slice(1)) {
       const tsMatch = /^`(\d{4}-\d{2}-\d{2}[^`]*)`(?:\s*\((captured)\))?/.exec(part);
       if (tsMatch) {
         ts = tsMatch[1];
+        hasExplicitTs = true;
         if (tsMatch[2] === "captured") tsSource = "captured";
       } else {
         const modMatch = /^`([^`]+)`$/.exec(part);
@@ -314,9 +322,29 @@ export function parseMarkdownConversation(
       }
     }
 
+    // R8: Detect backwards heading timestamp (likely an embedded heading-like line inside message content)
+    if (hasExplicitTs) {
+      const parsedMs = Date.parse(ts);
+      if (Number.isFinite(parsedMs)) {
+        if (prevExplicitTsMs !== null && parsedMs < prevExplicitTsMs) {
+          parseWarnings.push(
+            `訊息時間倒退（${ts} < ${prevExplicitTs}，疑似內文含 ## 標題樣式行遭降級解析誤切）`
+          );
+        }
+        prevExplicitTsMs = parsedMs;
+        prevExplicitTs = ts;
+      }
+    }
+
     // Strip appended trailing horizontal rule if present
-    const cleanedContent = content.replace(/\n---\s*$/, "").trim();
-    if (!cleanedContent) continue;
+    const cleanedContent = content.replace(/\r?\n---\s*$/, "").trim();
+    if (!cleanedContent) {
+      // R8: Two headings with no content between them indicates a likely false split
+      parseWarnings.push(
+        `空白訊息區段（標題「${heading.slice(0, 60)}」後無內文，疑似內文含 ## 標題樣式行遭降級解析誤切）`
+      );
+      continue;
+    }
 
     const norm = normalizeStoredMsg(
       {
@@ -360,6 +388,7 @@ export function parseMarkdownConversation(
     deleted_messages: [],
     events: [],
     source_file: "conversation.md",
+    parse_warnings: parseWarnings,
   };
 }
 
@@ -598,6 +627,7 @@ export function rebuildDatabaseFromArchiveDir(
     // 2. Discover & import all conversation folders
     const convDirs = discoverConversationDirs(resolvedArchive);
     const embeddedEvents: PersistedAuditEvent[] = [];
+    const parseWarnings: Array<{ folder_relpath: string; warnings: string[] }> = [];
     for (const dir of convDirs) {
       const rawPath = path.join(dir.absDir, "raw.json");
       const mdPath = path.join(dir.absDir, "conversation.md");
@@ -614,6 +644,9 @@ export function rebuildDatabaseFromArchiveDir(
       }
 
       if (!parsed) continue;
+      if (parsed.parse_warnings && parsed.parse_warnings.length > 0) {
+        parseWarnings.push({ folder_relpath: dir.relPath, warnings: parsed.parse_warnings });
+      }
       rebuiltStorage.importRebuiltConversation(parsed);
       if (parsed.events.length > 0) {
         embeddedEvents.push(...parsed.events);
@@ -682,6 +715,7 @@ export function rebuildDatabaseFromArchiveDir(
       from_raw_json: fromRawJson,
       from_markdown_fallback: fromMarkdownFallback,
       errors,
+      parse_warnings: parseWarnings,
       ran_at: ranAt,
     };
   } finally {
@@ -788,14 +822,20 @@ function compareRebuildSnapshots(
       from_markdown_fallback: rebuildSummary.from_markdown_fallback,
     },
     mismatches,
+    parse_warnings: rebuildSummary.parse_warnings || [],
   };
+
+  const warnSuffix =
+    result.parse_warnings && result.parse_warnings.length > 0
+      ? `（含 ${result.parse_warnings.length} 項 Markdown 降級解析警告）`
+      : "";
 
   liveStorage.recordMaintenanceRun({
     task_type: "rebuild_verify",
     status: result.ok ? "ok" : "error",
     summary: result.ok
-      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件 / ${result.rebuilt.life_stages} 階段 / ${result.rebuilt.people} 人物一致）`
-      : `重建驗證發現 ${mismatches.length} 項不一致`,
+      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件 / ${result.rebuilt.life_stages} 階段 / ${result.rebuilt.people} 人物一致）${warnSuffix}`
+      : `重建驗證發現 ${mismatches.length} 項不一致${warnSuffix}`,
     details: result,
     ran_at: checkedAt,
   });

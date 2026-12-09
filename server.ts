@@ -13,12 +13,24 @@ import {
   streamArchiveBackupZip,
   verifyEncryptedBackupDecrypt,
 } from "./src/backup.ts";
-import { CONFIG_PATH, isLoopbackHttpUrl, loadConfig, saveConfig } from "./src/config.ts";
-import type { AppConfig, MirrorDbPolicy } from "./src/config.ts";
+import {
+  archiveDirSourceLabel,
+  CONFIG_PATH,
+  detectArchiveDirMismatch,
+  isLoopbackHttpUrl,
+  loadConfig,
+  loadConfigWithMeta,
+  saveConfig,
+} from "./src/config.ts";
+import type { AppConfig, ArchiveDirSource, MirrorDbPolicy } from "./src/config.ts";
 import { hybridSearch, reindexConversationEmbeddings } from "./src/embeddings.ts";
 import { importArchiveFile } from "./src/importers.ts";
 import { InboxWatcher, resolveInboxDir } from "./src/inbox.ts";
 import { scanPendingAssetsForOcr } from "./src/ocr.ts";
+import {
+  assertSqliteFts5Available,
+  checkMinimumNodeVersion,
+} from "./src/runtime_check.ts";
 import { MaintenanceScheduler, MIN_COMPATIBLE_EXTENSION_VERSION } from "./src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
 import { writeOfflineViewer } from "./src/static_viewer.ts";
@@ -34,35 +46,19 @@ import {
   writeYearlyReviewHtml,
 } from "./src/yearly_review.ts";
 
-export const APP_VERSION = "3.1.0";
-const MIN_NODE_MAJOR = 22;
-const MIN_NODE_MINOR = 13;
+export { assertSqliteFts5Available, checkMinimumNodeVersion };
 
-export function checkMinimumNodeVersion(versionStr: string = process.versions.node): {
-  ok: boolean;
-  current: string;
-  required: string;
-} {
-  const [major, minor] = String(versionStr || "")
-    .replace(/^v/i, "")
-    .split(".")
-    .map((n) => Number(n) || 0);
-  const ok = major > MIN_NODE_MAJOR || (major === MIN_NODE_MAJOR && minor >= MIN_NODE_MINOR);
-  return {
-    ok,
-    current: versionStr,
-    required: `${MIN_NODE_MAJOR}.${MIN_NODE_MINOR}.0`,
-  };
-}
+export const APP_VERSION = "3.1.0";
 
 function verifyNodeRuntime(): void {
   const chk = checkMinimumNodeVersion(process.versions.node);
   if (!chk.ok) {
     console.error(
-      `[AI Archive] 需要 Node.js >= ${chk.required}（目前為 ${chk.current}），否則內建 node:sqlite 無法免旗標執行。`
+      `[AI Archive] 需要 Node.js >= ${chk.required}（目前為 ${chk.current}），否則內建 node:sqlite 無法啟用 FTS5 全文檢索。`
     );
     process.exit(1);
   }
+  assertSqliteFts5Available();
 }
 
 function isLoopbackHost(host: string): boolean {
@@ -176,9 +172,16 @@ export function createApp(options?: {
   port?: number;
   enableWatcher?: boolean;
   strictLoopback?: boolean;
+  projectRoot?: string;
+  archiveDirSource?: ArchiveDirSource;
+  onAfterMigrationPhase1?: () => void | Promise<void>;
 }) {
   const configPath = options?.configPath || CONFIG_PATH;
-  let cfg: AppConfig = options?.config || loadConfig(configPath);
+  const loadedMeta = options?.config
+    ? { config: options.config, archive_dir_source: options.archiveDirSource || ("config_file" as ArchiveDirSource) }
+    : loadConfigWithMeta(configPath, { projectRoot: options?.projectRoot });
+  let cfg: AppConfig = loadedMeta.config;
+  const archiveDirSource: ArchiveDirSource = options?.archiveDirSource || loadedMeta.archive_dir_source;
   const effectiveHost = options?.host || cfg.host || "127.0.0.1";
   const effectivePort = options?.port ?? 0;
   const strictLoopback = options?.strictLoopback ?? isLoopbackHost(effectiveHost);
@@ -193,12 +196,27 @@ export function createApp(options?: {
       save_raw_json: cfg.save_raw_json,
     });
 
-  const watcher = options?.watcherMgr || new DesktopWatcherManager(cfg, storage);
-  const scheduler = new MaintenanceScheduler(storage, () => cfg, configPath);
+  // R6: Maintenance lock & post-migration read-only state (503 until restart)
+  let migrationWriteLocked = false;
+  let migrationPendingRestart: {
+    source_dir: string;
+    target_dir: string;
+    migrated_at: string;
+  } | null = null;
+  const isWriteBlocked = () => migrationWriteLocked || migrationPendingRestart !== null;
+
+  const watcher =
+    options?.watcherMgr || new DesktopWatcherManager(cfg, storage, { isPaused: isWriteBlocked });
+  watcher.setPauseGuard(isWriteBlocked);
+  const scheduler = new MaintenanceScheduler(storage, () => cfg, configPath, {
+    projectRoot: options?.projectRoot,
+    isWriteLocked: isWriteBlocked,
+  });
   const inboxWatcher = new InboxWatcher(
     storage,
     () => resolveInboxDir(storage.archive_dir, cfg.inbox_dir),
-    () => Math.max(1, cfg.inbox_settle_seconds || 30) * 1000
+    () => Math.max(1, cfg.inbox_settle_seconds || 30) * 1000,
+    { isPaused: isWriteBlocked }
   );
 
   const getAllowedExtIds = (): string[] => {
@@ -280,8 +298,39 @@ export function createApp(options?: {
   // S4: Record extension version whenever Chrome extension sends X-Extension-Version header
   app.use((req, _res, next) => {
     const extVer = String(req.headers["x-extension-version"] || "").trim();
-    if (extVer) {
+    if (extVer && !isWriteBlocked()) {
       storage.recordExtensionVersion(extVer);
+    }
+    next();
+  });
+
+  // R6: Block all mutating API requests with HTTP 503 + Retry-After during migration lock or after migration until restart
+  app.use("/api", (req, res, next) => {
+    const isMutating =
+      req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS";
+    if (!isMutating) {
+      next();
+      return;
+    }
+    if (migrationPendingRestart) {
+      res.setHeader("Retry-After", "30");
+      res.status(503).json({
+        detail: `封存資料夾已搬移至 ${migrationPendingRestart.target_dir}，在重新啟動伺服器前已鎖定為唯讀，請立即重啟伺服器。`,
+        code: "archive_migration_restart_required",
+        restart_required: true,
+        target_dir: migrationPendingRestart.target_dir,
+        retry_after: 30,
+      });
+      return;
+    }
+    if (migrationWriteLocked) {
+      res.setHeader("Retry-After", "5");
+      res.status(503).json({
+        detail: "正在搬移封存資料夾，暫停寫入以確保一致性，請稍後重試。",
+        code: "archive_migration_in_progress",
+        retry_after: 5,
+      });
+      return;
     }
     next();
   });
@@ -320,7 +369,7 @@ export function createApp(options?: {
 
   app.get("/api/health", (req, res) => {
     const queryExtVer = String(req.query.extension_version || "").trim();
-    if (queryExtVer) {
+    if (queryExtVer && !isWriteBlocked()) {
       storage.recordExtensionVersion(queryExtVer);
     }
     const extInfo = storage.getLatestExtensionVersion();
@@ -333,6 +382,8 @@ export function createApp(options?: {
       min_compatible_extension_version: MIN_COMPATIBLE_EXTENSION_VERSION,
       integrity_ok: storage.lastIntegrityCheck.ok,
       db_integrity_ok: storage.lastIntegrityCheck.ok,
+      archive_dir_source: archiveDirSource,
+      migration_pending_restart: migrationPendingRestart,
     });
   });
 
@@ -569,7 +620,13 @@ export function createApp(options?: {
 
   // A1 + A4 + B2 + B3: Unified maintenance, health & alert status
   app.get("/api/maintenance/status", requireApiToken, (_req, res) => {
-    res.json(scheduler.getMaintenanceStatus());
+    res.json({
+      ...scheduler.getMaintenanceStatus(),
+      archive_dir_source: archiveDirSource,
+      archive_dir_source_label: archiveDirSourceLabel(archiveDirSource),
+      migration_in_progress: migrationWriteLocked,
+      migration_pending_restart: migrationPendingRestart,
+    });
   });
 
   // P3-5: Cross-platform duplicate / similar conversation candidates
@@ -597,7 +654,7 @@ export function createApp(options?: {
     res.json({ status: "ok", last_media_migration_at: cfg.last_media_migration_at });
   });
 
-  // M4: Guided SHA-256 verified archive folder migration (keeps old directory until user confirms)
+  // M4 + R6: Safe two-phase SHA-256 verified archive folder migration with write-lock & post-move 503 mode
   app.post("/api/archive/move", requireApiToken, async (req, res) => {
     const body = (req.body || {}) as { target_dir?: string };
     const targetDir = String(body.target_dir || "").trim();
@@ -607,17 +664,26 @@ export function createApp(options?: {
     }
     try {
       const result = await migrateArchiveDirectory(storage, targetDir, {
+        onAfterPhase1: options?.onAfterMigrationPhase1,
+        onEnterWriteLock: async () => {
+          migrationWriteLocked = true;
+          await Promise.all([watcher.waitUntilIdle(), inboxWatcher.waitUntilIdle()]);
+        },
+        onSuccessUnderLock: (resObj) => {
+          // Enter post-migration read-only mode BEFORE releasing migrationWriteLocked (zero race window)
+          migrationPendingRestart = {
+            source_dir: resObj.source_dir,
+            target_dir: resObj.target_dir,
+            migrated_at: resObj.migrated_at,
+          };
+        },
+        onLeaveWriteLock: () => {
+          migrationWriteLocked = false;
+        },
         updateConfig: (nextArchiveDir) => {
           cfg.archive_dir = nextArchiveDir;
           saveConfig(cfg, configPath);
         },
-      });
-      storage.recordMaintenanceRun({
-        task_type: "archive_move",
-        status: "ok",
-        summary: `已複製並完成 SHA-256 驗證（${result.verified_files} 檔），新封存路徑：${result.target_dir}（舊資料夾已保留）`,
-        details: result,
-        ran_at: result.migrated_at,
       });
       res.json(result);
     } catch (err) {
@@ -1582,12 +1648,13 @@ const isDirectEntry =
 
 if (isDirectEntry) {
   verifyNodeRuntime();
-  const cfg = loadConfig(CONFIG_PATH);
+  const { config: cfg, archive_dir_source: archiveDirSource } = loadConfigWithMeta(CONFIG_PATH);
   const host = process.env.HOST || cfg.host || "127.0.0.1";
   const port = Number(process.env.PORT || cfg.port || 18765);
   const { app, storage, watcher, scheduler, inboxWatcher } = createApp({
     config: cfg,
     configPath: CONFIG_PATH,
+    archiveDirSource,
     host,
     port,
     strictLoopback: isLoopbackHost(host),
@@ -1603,8 +1670,14 @@ if (isDirectEntry) {
     console.log("=".repeat(64));
     console.log(`AI Archive Suite v${APP_VERSION}（終身封存版 · Node.js + SQLite）已啟動！`);
     console.log(`儀表板網址：http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`);
-    console.log(`資料夾位置：${storage.archive_dir}`);
+    console.log(`資料夾位置：${storage.archive_dir}（${archiveDirSourceLabel(archiveDirSource)}）`);
     console.log(`資料庫完整性：${storage.lastIntegrityCheck.ok ? "正常 (ok)" : `異常 (${storage.lastIntegrityCheck.messages.join("; ")})`}`);
+    const mismatch = detectArchiveDirMismatch(storage.archive_dir);
+    if (mismatch) {
+      console.error(
+        `[CRITICAL] 偵測到兩處封存資料夾！目前使用：${mismatch.active_dir}（約 ${mismatch.active_conversations} 篇），但專案目錄內仍有既有資料：${mismatch.project_archive_dir}（約 ${mismatch.project_conversations} 篇）。請確認 config.json 的 archive_dir 以避免資料分岔！`
+      );
+    }
     if (!isLoopbackHost(host)) {
       console.warn(
         `[安全提醒] 目前綁定於非本機位址 (${host})，已放寬 Host/CORS 檢查以相容預覽環境；存放真實私人封存資料時請務必僅綁定 127.0.0.1。`

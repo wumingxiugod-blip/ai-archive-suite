@@ -402,6 +402,10 @@
     </div>
   </header>
 
+  <div class="warn-banner" id="migrationRestartBanner" role="alert" style="background:rgba(239,68,68,0.18);border-bottom-color:rgba(239,68,68,0.55);color:#fecaca;">
+    <span id="migrationRestartBannerText">🔴 搬移完成，請立即重新啟動伺服器（重啟前已鎖定為唯讀，不會寫入任何新資料）。</span>
+  </div>
+
   <div class="warn-banner" id="noBackupBanner" role="status">
     <span>⚠ 尚未設定任何異地備份資料夾（目前封存僅存於本機單份）。建議加入外接硬碟或雲端同步資料夾以防硬碟損毀。</span>
     <div style="display:flex;gap:6px;flex-shrink:0;">
@@ -1483,12 +1487,25 @@
       }
     }
 
+    function updateMigrationRestartBanner(mig) {
+      const el = document.getElementById("migrationRestartBanner");
+      const txt = document.getElementById("migrationRestartBannerText");
+      if (!el || !txt) return;
+      if (mig && mig.target_dir) {
+        txt.textContent = `🔴 搬移完成，請立即重新啟動伺服器！新封存位置：${mig.target_dir}（在重啟前伺服器已鎖定為唯讀，不會寫入任何新資料，舊資料夾保留未變動）。`;
+        el.classList.add("show");
+      } else {
+        el.classList.remove("show");
+      }
+    }
+
     async function loadMaintenanceBadge() {
       try {
         const res = await fetch("/api/maintenance/status", { headers: authHeaders() });
         if (!res.ok) return;
         const data = await res.json();
         updateNoBackupBanner(data.backup_destinations || []);
+        updateMigrationRestartBanner(data.migration_pending_restart);
         const alerts = data.alerts || [];
         const badge = document.getElementById("maintenanceBadge");
         const crit = alerts.filter(a => a.severity === "critical").length;
@@ -2356,8 +2373,12 @@
       if (!mRes.ok) return;
       const st = await mRes.json();
       window.__lastMaintStatus = st;
+      updateMigrationRestartBanner(st.migration_pending_restart);
       const pathBar = document.getElementById("maintArchivePathBar");
       if (pathBar && st.archive_dir) {
+        const srcBadge = st.archive_dir_source_label
+          ? `<span class="meta-pill">來源：${escapeHtml(st.archive_dir_source_label)}</span>`
+          : "";
         const repoBadge = st.archive_inside_repo
           ? `<span class="sens-pill">位於程式碼目錄內，建議搬移</span>`
           : `<span class="badge">位於程式碼目錄外</span>`;
@@ -2367,7 +2388,7 @@
         const extBadge = st.extension_version
           ? `<span class="acct-pill" title="最低相容版本 v${escapeHtml(st.min_compatible_extension_version || '3.1.0')}">Chrome 擴充 v${escapeHtml(st.extension_version)}</span>`
           : `<span class="meta-pill">Chrome 擴充尚未連線</span>`;
-        pathBar.innerHTML = `<span>目前封存位置：<code>${escapeHtml(st.archive_dir)}</code></span>${repoBadge}${hbBadge}${extBadge}`;
+        pathBar.innerHTML = `<span>目前封存位置：<code>${escapeHtml(st.archive_dir)}</code></span>${srcBadge}${repoBadge}${hbBadge}${extBadge}`;
       }
       const inboxInfo = document.getElementById("maintInboxInfo");
       if (inboxInfo) {
@@ -2786,8 +2807,13 @@
         box.textContent =
           `搬移驗證完成！\n已逐檔通過 SHA-256 驗證：${d.verified_files} 檔（${formatBytes(d.total_bytes)}）\n` +
           `新路徑已寫入 config.json：${d.target_dir}\n` +
-          `舊資料夾仍完整保留：${d.source_dir}\n` +
-          `請重新啟動本程式以切換至新封存資料夾，確認正常後再手動刪除舊資料夾。`;
+          `舊資料夾仍完整保留（含 MOVED_TO.txt）：${d.source_dir}\n` +
+          `伺服器已鎖定為唯讀（重啟前不會寫入任何新資料），請立即重新啟動本程式以切換至新封存資料夾！`;
+        updateMigrationRestartBanner({
+          source_dir: d.source_dir,
+          target_dir: d.target_dir,
+          migrated_at: d.migrated_at,
+        });
         loadMaintenanceCenter();
       } finally {
         setBtnBusy(btn, false);
