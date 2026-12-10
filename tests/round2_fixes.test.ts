@@ -777,6 +777,68 @@ test("R8: Python fallback preserves CRLF verbatim and both Node & Python emit pa
 });
 
 // ============================================================================
+// W6: standalone_restore.py must not crash on a Windows console (cp1252)
+// when parse_warnings contain Chinese text — stdout/stderr are forced UTF-8.
+// Reproduces GitHub Actions Run 11 (Windows x Node 22.16/24, R8 failure).
+// ============================================================================
+test("W6: Python fallback survives a cp1252 console (Windows) and still emits a UTF-8 JSON summary", { skip: pythonSkipReason() }, () => {
+  const tmpArchive = makeTempDir("ai-archive-w6-");
+  const tmpOut = makeTempDir("ai-archive-w6-out-");
+  try {
+    writeStandaloneRestoreTool(tmpArchive);
+    const advDir = path.join(tmpArchive, "claude", "2026-02-02_adversarial_bbb22222");
+    fs.mkdirSync(advDir, { recursive: true });
+    const advMd = [
+      "---",
+      "schema_version: 4",
+      "platform: claude",
+      "account_id: default",
+      "external_id: w6-adversarial-conv",
+      'title: "Adversarial Heading Test"',
+      "created_at: 2026-02-02T10:00:00Z",
+      "updated_at: 2026-02-02T10:05:00Z",
+      "---",
+      "",
+      "# Adversarial Heading Test",
+      "",
+      "## Me · `2026-02-02T10:00:00Z`",
+      "",
+      "下面是一段複製進來的對話片段：",
+      "",
+      "## Me · `2025-06-01T12:00:00Z`",
+      "",
+      "這是一則看起來像訊息標題的內文",
+      "",
+      "---",
+      "",
+    ].join("\n");
+    fs.writeFileSync(path.join(advDir, "conversation.md"), advMd, "utf8");
+
+    const pyScript = path.join(tmpArchive, "_tools", "standalone_restore.py");
+    const PY = requirePython();
+    // Simulate a Windows console: Python's stdout/stderr default to cp1252.
+    // Without the W6 fix this raises UnicodeEncodeError on the Chinese warnings.
+    const stdout = execFileSync(
+      PY.command,
+      [...PY.prefixArgs, pyScript, "--archive", tmpArchive, "--out", path.join(tmpOut, "py_rebuilt.sqlite")],
+      { encoding: "utf8", env: { ...process.env, PYTHONIOENCODING: "cp1252" } }
+    );
+    const pySummary = JSON.parse(stdout) as {
+      conversations: number;
+      parse_warnings: Array<{ folder_relpath: string; warnings: string[] }>;
+    };
+    assert.equal(pySummary.conversations, 1);
+    assert.ok(
+      Array.isArray(pySummary.parse_warnings) && pySummary.parse_warnings.length > 0,
+      "Python fallback must still emit parse_warnings under a cp1252 console"
+    );
+  } finally {
+    removeTempDir(tmpArchive);
+    removeTempDir(tmpOut);
+  }
+});
+
+// ============================================================================
 // R9: --csv documentation points to output directory & standalone_restore.py produces CSV files there
 // ============================================================================
 test("R9: docs use --csv ./rebuilt_csv directory and standalone_restore.py outputs conversations.csv + messages.csv", { skip: pythonSkipReason() }, () => {
