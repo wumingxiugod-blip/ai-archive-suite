@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 
 import { createApp } from "../server.ts";
 import { ArchiveStorage } from "../src/storage.ts";
-import { setSharpLoaderForTest } from "../src/storage/sharp_loader.ts";
+import { probeSharpAtStartup, setSharpLoaderForTest } from "../src/storage/sharp_loader.ts";
 import {
   checkMinimumNodeVersion,
   checkSqliteFts5Available,
@@ -29,6 +29,8 @@ import { parseMarkdownConversation, rebuildDatabaseFromArchiveDir } from "../src
 import { writeStandaloneRestoreTool } from "../src/standalone_restore.ts";
 import { generateFutureMeReadme } from "../src/schema_doc.ts";
 import { DEFAULT_CONFIG } from "../src/config.ts";
+import { pythonSkipReason, requirePython } from "./helpers/python.ts";
+import { removeTempDir } from "./helpers/test_utils.ts";
 
 const REPO_ROOT = process.cwd();
 
@@ -208,7 +210,7 @@ test("R1: server starts, preserves original PNG bytes, and surfaces sharp_unavai
     setSharpLoaderForTest(null);
     if (server) await new Promise<void>((resolve) => server!.close(() => resolve()));
     storageRef?.close();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    removeTempDir(tmpRoot);
   }
 });
 
@@ -365,7 +367,7 @@ test("R5: pruneBackupVersions retains versions per-file (30d daily + quarterly +
     assert.deepEqual(run2.kept_dates, run1.kept_dates);
     assert.deepEqual(run2.kept_db_dates, run1.kept_db_dates);
   } finally {
-    fs.rmSync(tmpReplica, { recursive: true, force: true });
+    removeTempDir(tmpReplica);
   }
 });
 
@@ -579,7 +581,7 @@ test("R6: POST /api/archive/move syncs mid-migration writes, preserves 0444/mtim
     } catch {
       // ignore
     }
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    removeTempDir(tmpRoot);
   }
 });
 
@@ -612,7 +614,7 @@ test("R7: missing config.json reuses populated AI_Archive/, empty dir uses defau
     assert.equal(path.resolve(legacyCfg.archive_dir), path.resolve(legacyDir));
 
     // Case 4: Both project AI_Archive/ (with real conversation) AND different active_dir -> critical alert `archive_dir_mismatch`
-    fs.rmSync(legacyDir, { recursive: true, force: true });
+    removeTempDir(legacyDir);
     const legacyStorage = new ArchiveStorage({ archive_dir: legacyDir });
     legacyStorage.upsertConversation({
       platform: "chatgpt",
@@ -641,14 +643,14 @@ test("R7: missing config.json reuses populated AI_Archive/, empty dir uses defau
       activeStorage.close();
     }
   } finally {
-    fs.rmSync(tmpProject, { recursive: true, force: true });
+    removeTempDir(tmpProject);
   }
 });
 
 // ============================================================================
 // R8: conversation.md fallback preserves CRLF in Python & flags heading-like body in Node & Python
 // ============================================================================
-test("R8: Python fallback preserves CRLF verbatim and both Node & Python emit parse_warnings on adversarial headings", () => {
+test("R8: Python fallback preserves CRLF verbatim and both Node & Python emit parse_warnings on adversarial headings", { skip: pythonSkipReason() }, () => {
   const tmpArchive = makeTempDir("ai-archive-r8-");
   const tmpOut = makeTempDir("ai-archive-r8-out-");
   try {
@@ -730,9 +732,10 @@ test("R8: Python fallback preserves CRLF verbatim and both Node & Python emit pa
     // Python standalone_restore.py must preserve CRLF byte-for-byte AND emit parse_warnings
     const pyScript = path.join(tmpArchive, "_tools", "standalone_restore.py");
     const pyDbPath = path.join(tmpOut, "py_rebuilt.sqlite");
+    const PY = requirePython();
     const stdout = execFileSync(
-      "python3",
-      [pyScript, "--archive", tmpArchive, "--out", pyDbPath],
+      PY.command,
+      [...PY.prefixArgs, pyScript, "--archive", tmpArchive, "--out", pyDbPath],
       { encoding: "utf8" }
     );
     const pySummary = JSON.parse(stdout) as {
@@ -768,15 +771,15 @@ test("R8: Python fallback preserves CRLF verbatim and both Node & Python emit pa
       pyDb.close();
     }
   } finally {
-    fs.rmSync(tmpArchive, { recursive: true, force: true });
-    fs.rmSync(tmpOut, { recursive: true, force: true });
+    removeTempDir(tmpArchive);
+    removeTempDir(tmpOut);
   }
 });
 
 // ============================================================================
 // R9: --csv documentation points to output directory & standalone_restore.py produces CSV files there
 // ============================================================================
-test("R9: docs use --csv ./rebuilt_csv directory and standalone_restore.py outputs conversations.csv + messages.csv", () => {
+test("R9: docs use --csv ./rebuilt_csv directory and standalone_restore.py outputs conversations.csv + messages.csv", { skip: pythonSkipReason() }, () => {
   const readme = fs.readFileSync(path.join(REPO_ROOT, "README.md"), "utf8");
   const futureMe = generateFutureMeReadme();
 
@@ -804,7 +807,8 @@ test("R9: docs use --csv ./rebuilt_csv directory and standalone_restore.py outpu
     const pyScript = path.join(tmpArchive, "_tools", "standalone_restore.py");
     const csvDir = path.join(tmpOut, "rebuilt_csv");
     const sqliteOut = path.join(tmpOut, "rebuilt.sqlite");
-    execFileSync("python3", [pyScript, "--archive", tmpArchive, "--out", sqliteOut, "--csv", csvDir], {
+    const PY = requirePython();
+    execFileSync(PY.command, [...PY.prefixArgs, pyScript, "--archive", tmpArchive, "--out", sqliteOut, "--csv", csvDir], {
       encoding: "utf8",
     });
 
@@ -815,7 +819,40 @@ test("R9: docs use --csv ./rebuilt_csv directory and standalone_restore.py outpu
     assert.match(fs.readFileSync(convsCsv, "utf8"), /r9-csv-conv/);
     assert.match(fs.readFileSync(msgsCsv, "utf8"), /Hello CSV/);
   } finally {
-    fs.rmSync(tmpArchive, { recursive: true, force: true });
-    fs.rmSync(tmpOut, { recursive: true, force: true });
+    removeTempDir(tmpArchive);
+    removeTempDir(tmpOut);
+  }
+});
+
+// ============================================================================
+// W3: probe sharp at startup so sharp_unavailable shows without any image
+// ============================================================================
+test("W3: probeSharpAtStartup surfaces sharp_unavailable without processing any image, and no alert when sharp loads", async () => {
+  const tmpRoot = makeTempDir("ai-archive-w3-");
+  const archiveDir = path.join(tmpRoot, "archive");
+  const configPath = path.join(tmpRoot, "config.json");
+  const cfg = makeTestConfig(archiveDir);
+  saveConfig(cfg, configPath);
+  const storage = new ArchiveStorage({ archive_dir: archiveDir });
+  try {
+    const scheduler = new MaintenanceScheduler(storage, () => cfg, configPath);
+    setSharpLoaderForTest(() => Promise.reject(new Error("Simulated missing native sharp binary")));
+    probeSharpAtStartup();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    const status = scheduler.getMaintenanceStatus();
+    const alert = status.alerts.find((a) => a.code === "sharp_unavailable");
+    assert.ok(alert, "Expected sharp_unavailable alert after probeSharpAtStartup with failing loader");
+    assert.equal(alert.severity, "warning");
+
+    // sharp 正常時不產生該警示
+    setSharpLoaderForTest(null);
+    probeSharpAtStartup();
+    await new Promise<void>((resolve) => setTimeout(resolve, 50));
+    const okStatus = scheduler.getMaintenanceStatus();
+    assert.equal(okStatus.alerts.some((a) => a.code === "sharp_unavailable"), false);
+  } finally {
+    setSharpLoaderForTest(null);
+    storage.close();
+    removeTempDir(tmpRoot);
   }
 });
