@@ -33,6 +33,18 @@ import sys
 from pathlib import Path
 
 
+# W6: Windows consoles default to cp1252, which cannot encode non-ASCII output
+# (the JSON summary and PARSE_WARNING lines contain Chinese parse_warnings).
+# Force UTF-8 on stdout/stderr so the tool never crashes on print() on
+# Windows; on UTF-8 systems this is a no-op. Guarded: old Pythons without
+# TextIOWrapper.reconfigure() simply keep their default encoding.
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+
 def short_hash(value: str, length: int = 16) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
 
