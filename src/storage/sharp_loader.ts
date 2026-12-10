@@ -69,3 +69,10 @@ export function setSharpLoaderForTest(
   cachedSharp = undefined;
   sharpLoadError = null;
 }
+
+/** 啟動時探測一次 sharp：失敗狀態由 getSharp 記錄，維護中心會顯示 sharp_unavailable，不必等到第一張圖片。 */
+export function probeSharpAtStartup(): void {
+  void getSharp().catch(() => {
+    // 失敗狀態已由 getSharp 記錄，維護中心會顯示 sharp_unavailable
+  });
+}

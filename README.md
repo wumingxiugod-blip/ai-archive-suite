@@ -90,6 +90,7 @@ npm run mcp
 
 # 不依賴 Node.js，用 Python 3 標準函式庫從資料夾獨立重建 SQLite 與 CSV（--csv 為輸出資料夾，會寫入 conversations.csv 與 messages.csv）
 python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt_csv
+py -3 AI_Archive\_tools\standalone_restore.py --archive .\AI_Archive --out .\rebuilt.sqlite --csv .\rebuilt_csv
 
 # 執行完整自動化測試（涵蓋黃金檔回歸、跨平台安全、備份版本與自動修復等全套驗證）
 npm test

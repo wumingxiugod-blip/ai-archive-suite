@@ -207,6 +207,7 @@ AI_Archive/
    - 僅使用 Python 3 內建標準函式庫（零第三方套件），可直接從封存資料夾重建標準 SQLite 資料庫與 CSV 匯出（\`--csv\` 參數為**輸出資料夾路徑**，執行後會在該資料夾內產生 \`conversations.csv\` 與 \`messages.csv\`）：
      \`\`\`bash
      python3 _tools/standalone_restore.py --archive . --out ./rebuilt.sqlite --csv ./rebuilt_csv
+     py -3 _tools\\standalone_restore.py --archive . --out .\\rebuilt.sqlite --csv .\\rebuilt_csv
      \`\`\`
 9. **用現有程式從資料夾重建 \`archive.db\` 與還原設定**：
    - 即使刪除 \`archive.db\`，只要解壓 \`_software/\` 內快照並執行 \`npm ci\` 安裝鎖定相依後，執行 \`npm run rebuild-db\` 即可從所有 \`raw.json\`（或 \`conversation.md\` 備援）、\`_audit_events.jsonl\`、\`_user_metadata/\` 與 \`_assets/\` 完整重建資料庫、人生階段、人物對照表、事件日誌與全文檢索索引。

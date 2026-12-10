@@ -11,11 +11,12 @@
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "start": "tsx server.ts",
-    "test": "tsx --test \"tests/*.test.ts\"",
+    "test": "tsx --require ./tests/setup/track_sqlite.cjs --test \"tests/*.test.ts\"",
     "rebuild-db": "tsx scripts/rebuild_db.ts",
     "import": "tsx scripts/import_cli.ts",
     "reparse-vault": "tsx scripts/reparse_vault.ts",
-    "mcp": "tsx scripts/mcp_server.ts"
+    "mcp": "tsx scripts/mcp_server.ts",
+    "test:ci": "tsx --require ./tests/setup/track_sqlite.cjs --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=tap --test-reporter-destination=test-results.tap \"tests/*.test.ts\""
   },
   "dependencies": {
     "@types/yauzl": "^3.4.0",

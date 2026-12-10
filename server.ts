@@ -35,6 +35,7 @@ import { MaintenanceScheduler, MIN_COMPATIBLE_EXTENSION_VERSION } from "./src/sc
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
 import { writeOfflineViewer } from "./src/static_viewer.ts";
 import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
+import { probeSharpAtStartup } from "./src/storage/sharp_loader.ts";
 import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
 import { todayTaipei } from "./src/time.ts";
 import { createPreChangeSnapshot } from "./src/versioning.ts";
@@ -1665,6 +1666,7 @@ if (isDirectEntry) {
   }
   inboxWatcher.start();
   scheduler.start();
+  probeSharpAtStartup(); // 啟動時探測一次，sharp_unavailable 警示不必等到第一張圖片
 
   app.listen(port, host, () => {
     console.log("=".repeat(64));

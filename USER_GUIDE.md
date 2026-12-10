@@ -261,6 +261,7 @@ npm run mcp
 
 # 6. 不靠 Node.js 用 Python 3 獨立重建 SQLite 與 CSV（--csv 為輸出資料夾）
 python3 AI_Archive/_tools/standalone_restore.py --archive ./AI_Archive --out ./rebuilt.sqlite --csv ./rebuilt_csv
+py -3 AI_Archive\_tools\standalone_restore.py --archive .\AI_Archive --out .\rebuilt.sqlite --csv .\rebuilt_csv
 
 # 7. 執行測試與型別檢查
 npm test

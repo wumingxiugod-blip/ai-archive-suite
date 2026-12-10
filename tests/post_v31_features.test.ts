@@ -38,6 +38,8 @@ import {
 } from "../src/software_snapshot.ts";
 import { writeStandaloneRestoreTool } from "../src/standalone_restore.ts";
 import { writeOfflineViewer, writeViewerSearchShards } from "../src/static_viewer.ts";
+import { removeTempDir } from "./helpers/test_utils.ts";
+import { pythonSkipReason, requirePython } from "./helpers/python.ts";
 import { ArchiveStorage } from "../src/storage.ts";
 import { searchViewerShardEntries } from "../src/viewer_search_core.ts";
 import {
@@ -245,7 +247,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       );
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -395,7 +397,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       );
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -504,11 +506,11 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     } finally {
       storage.close();
       await new Promise<void>((resolve) => hbServer.close(() => resolve()));
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
-  it("M5: creates reproducible _software snapshot with package-lock.json, enforces retention, and runs Python 3 _tools/standalone_restore.py matching Node rebuild", async () => {
+  it("M5: creates reproducible _software snapshot with package-lock.json, enforces retention, and runs Python 3 _tools/standalone_restore.py matching Node rebuild", { skip: pythonSkipReason() }, async () => {
     const tmp = makeTempDir("ai-archive-m5-");
     const archiveDir = path.join(tmp, "AI_Archive");
     const replicaDir = path.join(tmp, "Replica");
@@ -601,9 +603,10 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       const pyCsvDir = path.join(tmp, "py_csv_out");
       const nodeOutDb = path.join(tmp, "node_rebuilt.sqlite");
 
+      const PY = requirePython();
       const pyStdout = execFileSync(
-        "python3",
-        [pyScript, "--archive", archiveDir, "--out", pyOutDb, "--csv", pyCsvDir],
+        PY.command,
+        [...PY.prefixArgs, pyScript, "--archive", archiveDir, "--out", pyOutDb, "--csv", pyCsvDir],
         { encoding: "utf8", timeout: 15000 }
       );
       assert.ok(pyStdout.includes("conversations"), `Unexpected python3 output: ${pyStdout}`);
@@ -627,7 +630,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       assert.ok(csvText.includes("請測試 Python 獨立還原工具"), "CSV export must include message text");
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -762,7 +765,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       );
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -844,7 +847,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       );
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -922,7 +925,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
         alert_file_path: path.join(tmp, "!AI_Archive需要處理.txt"),
       };
       saveConfig(cfg, cfgPath);
-      const { app, config: appCfg } = createApp({ config: cfg, configPath: cfgPath, strictLoopback: true });
+      const { app, config: appCfg } = createApp({ config: cfg, configPath: cfgPath, storage, strictLoopback: true });
       const srv = await startTestServer(app);
 
       try {
@@ -991,7 +994,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       }
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -1042,7 +1045,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       assert.equal(rebuildRes.errors.length, 0);
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -1122,7 +1125,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       );
     } finally {
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 
@@ -1188,7 +1191,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     } finally {
       await srv.close();
       storage.close();
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 });

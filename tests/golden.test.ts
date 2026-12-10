@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { ArchiveStorage } from "../src/storage.ts";
+import { removeTempDir } from "./helpers/test_utils.ts";
 
 /**
  * S3(a): Golden-file archive format regression suite.
@@ -279,7 +280,7 @@ describe("S3(a): Golden-file Archive Format Regression Test", () => {
         }
       }
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      removeTempDir(tmp);
     }
   });
 });
