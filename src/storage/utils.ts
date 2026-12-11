@@ -16,6 +16,7 @@ export const PLATFORM_LABELS: Record<string, string> = {
   codex: "Codex",
   deepseek: "DeepSeek",
   kimi: "Kimi",
+  muse: "Muse",
   copilot: "Copilot",
   instagram: "Instagram",
   facebook: "Facebook",
