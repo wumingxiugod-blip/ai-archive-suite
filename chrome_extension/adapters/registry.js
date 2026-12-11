@@ -1,6 +1,6 @@
 /**
- * Modular Web Platform Adapters for all 10 supported Web AI platforms:
- * ChatGPT, Claude, Gemini, Google AI Mode (udm=50), Google AI Studio, Grok, DeepSeek, Qwen, Kimi, Copilot.
+ * Modular Web Platform Adapters for all 11 supported Web AI platforms:
+ * ChatGPT, Claude, Gemini, Google AI Mode (udm=50), Google AI Studio, Grok, DeepSeek, Qwen, Kimi, Copilot, Muse.
  * Features:
  * - Stable platform_msg_id extraction (data-message-id / data-message-uuid / data-turn-id)
  * - Real DOM timestamp extraction (<time datetime>, data-timestamp)
@@ -246,7 +246,7 @@
   }
 
   const INTERNAL_AI_HOSTS_RE =
-    /^(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|grok\.com|chat\.deepseek\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|kimi\.com|www\.kimi\.com|copilot\.microsoft\.com)$/i;
+    /^(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|grok\.com|chat\.deepseek\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|kimi\.com|www\.kimi\.com|copilot\.microsoft\.com|muse\.ai)$/i;
 
   function isSafeCitationUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
@@ -978,6 +978,52 @@
     return turns;
   }
 
+  /**
+   * Muse (muse.ai) live conversation extraction.
+   * Observed structure (Dec 2026, live console probe on /thread/<uuid>):
+   * - No shadow DOM hiding turns, no iframes, no message data-testid /
+   *   data-message-id / data-turn-id, no <article> turns.
+   * - Turns are the direct children of the [role="log"] container:
+   *   <div class="flex flex-col gap-2"> per turn, plus date dividers
+   *   (<div class="pt-10 pb-4 text-center">, e.g. "12月10日 下午4:09").
+   * - Role is in the text itself: user turns start with "用戶訊息：",
+   *   assistant turns with "助理訊息：" (English UI: "User message:" /
+   *   "Assistant message:"). The prefix is stripped from saved content.
+   * - document.title is generic ("聊天室 — Muse"), so the title comes
+   *   from the first user turn instead.
+   * - Content may contain [[hatch_widget:...]] UI tokens; strip them.
+   * - No per-turn timestamps in the DOM; capture time is used.
+   */
+  const MUSE_TURN_PREFIX_RE = /^(用戶訊息|助理訊息|User message|Assistant message)[:：]\s*/;
+  const MUSE_WIDGET_RE = /\[\[hatch_widget:[^\]]+\]\]/g;
+
+  function extractMuseMessages(domToMd, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelector !== "function") return [];
+    const log = doc.querySelector('[role="log"]');
+    if (!log) return [];
+    const turns = Array.from(log.children || []).filter((el) => {
+      const t = (el.textContent || "").trim();
+      return /^(用戶訊息|助理訊息|User message|Assistant message)[:：]/.test(t);
+    });
+    if (!turns.length) return [];
+    const messages = extractAlternating(turns, (el) => {
+      const t = (el.textContent || "").trim();
+      return /^(用戶訊息|User message)[:：]/.test(t) ? "user" : "assistant";
+    }, domToMd);
+    return messages
+      .map((m) => {
+        const content = (m.content || "")
+          .replace(MUSE_WIDGET_RE, "")
+          .replace(MUSE_TURN_PREFIX_RE, "")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+        const out = { ...m, content };
+        if (out.role === "assistant" && !out.model_name) out.model_name = "Muse";
+        return out;
+      })
+      .filter((m) => Boolean(m.content) || (m.attachments && m.attachments.length > 0));
+  }
+
   const ADAPTERS = [
     {
       platform: "chatgpt",
@@ -1369,6 +1415,29 @@
           return idx % 2 === 0 ? "user" : "assistant";
         }, domToMd);
       }
+    },
+    {
+      platform: "muse",
+      label: "Muse",
+      match: (url) => /^https:\/\/muse\.ai\//i.test(url),
+      getConversationId: (url) => {
+        const m = url.match(/\/thread\/([a-zA-Z0-9_-]+)/);
+        return m ? m[1] : "muse_" + hashStr(url);
+      },
+      getTitle: (extractedMessages) => {
+        const firstUser = (extractedMessages || []).find(
+          (m) => m && m.role === "user" && (m.content || "").trim()
+        );
+        if (firstUser) {
+          const line = firstUser.content.trim().split(/\r?\n/)[0].trim();
+          if (line) return line.slice(0, 60);
+        }
+        return "Muse Conversation";
+      },
+      sidebarSelectors: ["nav", "aside"],
+      extractSidebarConversationIds: (doc) =>
+        extractSidebarIdsByLinkRegex(/\/thread\/([a-zA-Z0-9_-]+)/, ["nav", "aside"], doc),
+      extractMessages: (domToMd) => extractMuseMessages(domToMd)
     }
   ];
 
@@ -1394,6 +1463,7 @@
     extractModelFromNode,
     extractAiStudioMetadata,
     extractAiStudioBuildMessages,
+    extractMuseMessages,
     extractPlatformMetadata,
     isPageStreaming
   };
