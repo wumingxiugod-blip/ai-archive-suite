@@ -778,7 +778,7 @@
    */
   let aiStudioSessionDraftId = "";
   function resolveStableAiStudioId(urlStr, extractedMessages, doc = typeof document !== "undefined" ? document : null) {
-    const m = String(urlStr || "").match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
+    const m = String(urlStr || "").match(/\/(?:apps|(?:app\/)?prompts)\/([a-zA-Z0-9_-]+)/);
     if (m && m[1] && !/^(new_chat|new|create)$/i.test(m[1])) {
       return m[1];
     }
@@ -794,7 +794,7 @@
       const canonical = doc.querySelector("link[rel='canonical']");
       if (canonical) {
         const href = canonical.getAttribute("href") || "";
-        const cm = href.match(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/);
+        const cm = href.match(/\/(?:apps|(?:app\/)?prompts)\/([a-zA-Z0-9_-]+)/);
         if (cm && cm[1] && !/^(new_chat|new|create)$/i.test(cm[1])) {
           return cm[1];
         }
@@ -862,6 +862,120 @@
       });
     }
     return Array.from(ids);
+  }
+
+  /**
+   * Google AI Studio "Build" view (/apps/<id>): the classic prompts-page
+   * selectors (ms-chat-turn / [data-turn-role]) do not exist there at all.
+   * Observed structure (Dec 2026, accessibility tree + visible DOM):
+   * - No ms-* custom elements in the light DOM; turns render as bare text
+   *   nodes directly under <main>, one h3 heading per model turn
+   *   ("Gemini 4 Neon Ran for 43m 38s") followed by its Plan list and
+   *   response text.
+   * - A user turn is the bare text (plus an attachment button, e.g. a .md
+   *   file) between two model turns, or before the first model turn.
+   * - Action buttons ("Good response", "Bad response", "View changes",
+   *   "Restore to this version", "<n> files") close a model turn.
+   * Walk <main> in document order (piercing shadow roots), split turns at
+   * those headings / end markers, and build messages directly from text.
+   * The list is virtualised (only nearby turns are mounted), so one capture
+   * may hold a subset; storage merge keeps turns saved by earlier captures.
+   */
+  const AI_STUDIO_BUILD_HEADING_RE = /ran for/i;
+  const AI_STUDIO_BUILD_END_BUTTON_RE =
+    /^(good response|bad response|view changes|restore to this version|\d+\s+files?)$/i;
+  const AI_STUDIO_BUILD_FILENAME_RE = /\.[a-z0-9]{1,10}$/i;
+
+  function aiStudioBuildModelName(headingText) {
+    const m = String(headingText || "")
+      .trim()
+      .match(/^(.*?)\s+ran for\s+/i);
+    return m ? m[1].trim() : "";
+  }
+
+  function collectAiStudioBuildItems(root, out) {
+    if (!root) return;
+    const children = root.childNodes || [];
+    for (let i = 0; i < children.length; i++) {
+      const node = children[i];
+      if (!node) continue;
+      if (node.nodeType === 3) {
+        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (text) out.push({ kind: "text", text });
+        continue;
+      }
+      if (node.nodeType !== 1) continue;
+      const tag = String(node.tagName || "").toLowerCase();
+      if (tag === "script" || tag === "style" || tag === "textarea" || tag === "input" || tag === "select") continue;
+      if (tag === "header" || tag === "nav" || tag === "aside" || tag === "footer") continue;
+      if (node.getAttribute && node.getAttribute("aria-hidden") === "true") continue;
+      if (tag === "h3") {
+        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (text && AI_STUDIO_BUILD_HEADING_RE.test(text)) {
+          out.push({ kind: "heading", text, model: aiStudioBuildModelName(text) });
+        }
+        continue;
+      }
+      if (tag === "button") {
+        const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+        if (text) out.push({ kind: "button", text });
+        continue;
+      }
+      collectAiStudioBuildItems(node, out);
+      if (node.shadowRoot) collectAiStudioBuildItems(node.shadowRoot, out);
+    }
+  }
+
+  function extractAiStudioBuildMessages(doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelector !== "function") return [];
+    const root = doc.querySelector("main") || doc.body || null;
+    if (!root) return [];
+    const items = [];
+    collectAiStudioBuildItems(root, items);
+    const turns = [];
+    let current = null;
+    const flush = () => {
+      if (current) {
+        const content = current.parts.join("\n\n").replace(/\n{3,}/g, "\n\n").trim();
+        if (content) {
+          const msg = { role: current.role, content };
+          if (current.model_name) msg.model_name = current.model_name;
+          if (current.attachments.length) msg.attachments = current.attachments;
+          turns.push(msg);
+        }
+      }
+      current = null;
+    };
+    for (const item of items) {
+      if (item.kind === "heading") {
+        flush();
+        current = { role: "assistant", parts: [], model_name: item.model || "", attachments: [] };
+        continue;
+      }
+      if (item.kind === "button") {
+        if (AI_STUDIO_BUILD_END_BUTTON_RE.test(item.text)) {
+          flush();
+          continue;
+        }
+        if (AI_STUDIO_BUILD_FILENAME_RE.test(item.text)) {
+          if (!current) current = { role: "user", parts: [], model_name: "", attachments: [] };
+          current.attachments.push({
+            kind: "file",
+            filename: item.text,
+            file_type: "",
+            original_url: "",
+            preview_url: "",
+            alt: item.text
+          });
+          continue;
+        }
+        continue;
+      }
+      if (!current) current = { role: "user", parts: [], model_name: "", attachments: [] };
+      current.parts.push(item.text);
+    }
+    flush();
+    return turns;
   }
 
   const ADAPTERS = [
@@ -940,7 +1054,7 @@
       getTitle: () => (document.title || "Google AI Studio").replace(/\s*[-|]\s*Google AI Studio$/i, "").trim() || "AI Studio Prompt",
       sidebarSelectors: ["nav", "aside", "ms-prompt-history"],
       extractSidebarConversationIds: (doc) =>
-        extractSidebarIdsByLinkRegex(/\/(?:app\/)?prompts\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "ms-prompt-history"], doc)
+        extractSidebarIdsByLinkRegex(/\/(?:apps|(?:app\/)?prompts)\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "ms-prompt-history"], doc)
           .filter((id) => !/^(new_chat|new|create)$/i.test(id)),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
@@ -948,7 +1062,8 @@
           "[data-turn-role]",
           ".chat-turn-container"
         ]);
-        return extractAlternating(nodes, (el, idx) => {
+        if (nodes.length > 0) {
+          return extractAlternating(nodes, (el, idx) => {
           const attrRole = (el.getAttribute("data-turn-role") || "").toLowerCase();
           if (attrRole === "user") return "user";
           if (attrRole === "model" || attrRole === "assistant") return "assistant";
@@ -962,7 +1077,15 @@
           if (cls.includes("user")) return "user";
           if (cls.includes("model") || cls.includes("assistant")) return "assistant";
           return idx % 2 === 0 ? "user" : "assistant";
-        }, domToMd);
+          }, domToMd);
+        }
+        // Build view (/apps/<id>) has no ms-chat-turn elements at all:
+        // fall back to the h3-delimited <main> walk.
+        const href = typeof location !== "undefined" ? String(location.href || "") : "";
+        if (/\/apps\//i.test(href)) {
+          return extractAiStudioBuildMessages(document);
+        }
+        return [];
       }
     },
     {
@@ -1270,6 +1393,7 @@
     extractCitationsFromNode,
     extractModelFromNode,
     extractAiStudioMetadata,
+    extractAiStudioBuildMessages,
     extractPlatformMetadata,
     isPageStreaming
   };

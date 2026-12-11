@@ -1098,6 +1098,101 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     );
   });
 
+  it("AI Studio Build view (/apps/<id>): h3-delimited <main> walk extracts user/model turns when ms-chat-turn selectors find nothing", () => {
+    // Fake Build-page DOM: bare text nodes under <main>, one h3 per model
+    // turn, an attachment button on the user turn, action buttons closing
+    // model turns, and a shadow-root turn at the end.
+    const fakeText = (text: string): any => ({ nodeType: 3, textContent: text, childNodes: [] });
+    const fakeEl = (tag: string, children: any[] = [], attrs: Record<string, string> = {}): any => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes: children,
+      shadowRoot: null,
+      textContent: children.map((c: any) => c.textContent || "").join(""),
+      getAttribute: (name: string) => attrs[name] || "",
+      className: "",
+    });
+    const shadowHost: any = fakeEl("div");
+    shadowHost.shadowRoot = { childNodes: [fakeText("shadow 裡的補充")] };
+    const fakeMain: any = fakeEl("main", [
+      fakeText("改"),
+      fakeEl("button", [fakeText("ai-archive-suite-handoff-round2.md")]),
+      fakeEl("h3", [fakeText("Gemini 4 Neon Ran for 43m 38s")]),
+      fakeEl("button", [fakeText("Worked for 43m 38s")]),
+      fakeEl("ul", [
+        fakeEl("li", [fakeText("Plan, 8 of 8 steps done")]),
+        fakeEl("li", [fakeText("Implement M2 versioning")]),
+      ]),
+      fakeText("v3.1.0 後續改善清單中的所有項目皆已完成。"),
+      fakeEl("button", [fakeText("Good response")]),
+      fakeEl("button", [fakeText("37 files")]),
+      fakeText("幫我把測試修好"),
+      fakeEl("h3", [fakeText("Gemini 4 Neon Ran for 16m 14s")]),
+      fakeText("第二輪報告中的所有修復項目皆已完成。"),
+      fakeEl("button", [fakeText("Bad response")]),
+      shadowHost,
+    ]);
+    const fakeDoc: any = {
+      title: "ai-archive-suite | Google AI Studio",
+      body: fakeMain,
+      querySelector: (sel: string) => (sel === "main" ? fakeMain : null),
+      querySelectorAll: () => [],
+    };
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevDoc = g.document;
+    const prevLoc = (g as any).location;
+    try {
+      g.document = fakeDoc;
+      (g as any).location = {
+        href: "https://aistudio.google.com/apps/bf846e40-bc95-4874-9208-79006fd745f0?showPreview=true&showAssistant=true",
+      };
+
+      // /apps/<id> must resolve to the app id, not a draft hash.
+      assert.equal(
+        registry.resolveStableAiStudioId(
+          "https://aistudio.google.com/apps/bf846e40-bc95-4874-9208-79006fd745f0?showPreview=true&showAssistant=true",
+          [],
+          null
+        ),
+        "bf846e40-bc95-4874-9208-79006fd745f0"
+      );
+
+      const adapter = registry.getAdapterForUrl(
+        "https://aistudio.google.com/apps/bf846e40-bc95-4874-9208-79006fd745f0"
+      );
+      assert.ok(adapter);
+      assert.equal(adapter.platform, "aistudio");
+      const msgs = adapter.extractMessages(() => ({ markdown: "", images: [], files: [] }));
+      assert.equal(msgs.length, 5);
+      assert.equal(msgs[0].role, "user");
+      assert.equal(msgs[0].content, "改");
+      assert.equal(msgs[0].attachments[0].filename, "ai-archive-suite-handoff-round2.md");
+      assert.equal(msgs[1].role, "assistant");
+      assert.equal(msgs[1].model_name, "Gemini 4 Neon");
+      assert.ok(msgs[1].content.includes("Plan, 8 of 8 steps done"));
+      assert.ok(msgs[1].content.includes("v3.1.0 後續改善清單"));
+      assert.equal(msgs[2].role, "user");
+      assert.equal(msgs[2].content, "幫我把測試修好");
+      assert.equal(msgs[3].role, "assistant");
+      assert.equal(msgs[3].model_name, "Gemini 4 Neon");
+      assert.ok(msgs[3].content.includes("第二輪報告"));
+      assert.equal(msgs[4].role, "user");
+      assert.equal(msgs[4].content, "shadow 裡的補充");
+
+      // Same empty classic DOM on a /prompts/ page must NOT use the Build walk.
+      (g as any).location = { href: "https://aistudio.google.com/prompts/1AbCdEfGh" };
+      assert.deepEqual(
+        adapter.extractMessages(() => ({ markdown: "", images: [], files: [] })),
+        []
+      );
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+      if (prevLoc === undefined) delete (g as any).location;
+      else (g as any).location = prevLoc;
+    }
+  });
+
   it("v2.3 Security (Stored XSS + URL sanitization + CJK trigram & escaped LIKE search)", async () => {
     const dir = makeTempDir("ai-archive-v23-xss-cjk-");
     const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
