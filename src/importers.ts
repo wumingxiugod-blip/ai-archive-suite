@@ -159,6 +159,216 @@ function isChromeHistoryJson(data: unknown): data is { "Browser History": Array<
   );
 }
 
+// Muse "Download your agent data" export (EYI Package zip):
+// manifest.json holds structured turns; a "Conversation with ..." .txt holds
+// the plain-text transcript as fallback. Workspace files bundled in the same
+// zip are NOT conversations and must never be imported as such.
+const MUSE_WIDGET_RE = /\[\[hatch_widget:[^\]]+\]\]/g;
+const MUSE_TRANSCRIPT_SUFFIX_RE = /_\d{2}-\d{2}-\d{4}_\d+$/;
+const MUSE_TRANSCRIPT_LINE_RE = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] (Muse AI|You): ?(.*)$/;
+
+function isMuseExportManifest(data: unknown): data is { turns: Array<Record<string, unknown>> } {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  const turns = (data as Record<string, unknown>).turns;
+  if (!Array.isArray(turns) || turns.length === 0) return false;
+  const first = turns[0];
+  return (
+    Boolean(first) &&
+    typeof first === "object" &&
+    typeof (first as Record<string, unknown>).role === "string" &&
+    typeof (first as Record<string, unknown>).content === "string" &&
+    typeof (first as Record<string, unknown>).turn_id === "string" &&
+    typeof (first as Record<string, unknown>).created_at === "string"
+  );
+}
+
+function cleanMuseContent(raw: string): string {
+  return String(raw || "")
+    .replace(MUSE_WIDGET_RE, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function museTranscriptTitle(filename: string): string {
+  const base = path.posix
+    .basename(String(filename || ""))
+    .replace(/\.(txt|md)$/i, "");
+  return base.replace(MUSE_TRANSCRIPT_SUFFIX_RE, "").trim() || "Muse Conversation";
+}
+
+function museExternalId(title: string): string {
+  const slug = String(title || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 64);
+  return `muse_${slug || shortHash(String(title || "muse"), 16)}`;
+}
+
+function museTurnToMessage(turn: Record<string, unknown>): MessageInput | null {
+  const role = String(turn.role || "").toLowerCase();
+  if (role !== "user" && role !== "assistant") return null;
+  let content = cleanMuseContent(String(turn.content || ""));
+  const rawCitations: Array<Record<string, unknown>> = [];
+  const attachments: AttachmentInput[] = [];
+  const resources = Array.isArray(turn.resources) ? turn.resources : [];
+  for (const rawRes of resources) {
+    if (!rawRes || typeof rawRes !== "object") continue;
+    const res = rawRes as Record<string, unknown>;
+    const kind = String(res.kind || "");
+    const uri = String(res.uri || "").trim();
+    const label = String(res.label || "").trim();
+    if (kind === "citation" && uri) {
+      rawCitations.push({ url: uri, title: label });
+    } else if (kind === "file") {
+      attachments.push({
+        filename: label || path.posix.basename(uri) || "file",
+        mime: typeof res.mime_type === "string" ? res.mime_type : undefined,
+        alt: label || undefined,
+        original_url: uri || undefined,
+      });
+    }
+  }
+  const citations = sanitizeCitations(rawCitations);
+  // Storage only persists attachments backed by bytes (data_url / raw_bytes /
+  // local_path / relpath), so a reference-only file attachment would be
+  // dropped there. Keep the filename in the text (same "[附件: ...]"
+  // convention as the other importers) so the reference is not lost; the
+  // raw export file itself is preserved by vaultRawImportFile.
+  const fileNames = attachments
+    .map((a) => String(a.filename || "").trim())
+    .filter(Boolean);
+  if (fileNames.length > 0) {
+    const tags = fileNames.map((n) => `[附件: ${n}]`).join("\n");
+    content = `${content}\n${tags}`.trim();
+  }
+  if (!content && citations.length === 0) return null;
+  const msg: MessageInput = {
+    role,
+    content,
+    created_at: tsIso(turn.created_at),
+    timestamp_source: "source",
+    platform_msg_id: typeof turn.turn_id === "string" ? turn.turn_id : undefined,
+  };
+  if (citations.length > 0) msg.citations = citations;
+  if (attachments.length > 0) msg.attachments = attachments;
+  return msg;
+}
+
+async function importMuseManifest(
+  storage: ArchiveStorage,
+  data: { turns: Array<Record<string, unknown>> },
+  accountId: string,
+  summary: ImportSummary,
+  transcriptTitles?: Map<string, string>
+): Promise<void> {
+  const groups = new Map<string, Array<Record<string, unknown>>>();
+  for (const turn of data.turns) {
+    if (!turn || typeof turn !== "object") continue;
+    const key = String((turn as Record<string, unknown>).transcript_file || "");
+    const list = groups.get(key) || [];
+    list.push(turn as Record<string, unknown>);
+    groups.set(key, list);
+  }
+  for (const [transcriptFile, turns] of groups) {
+    const title =
+      (transcriptTitles && (transcriptTitles.get(transcriptFile) || (transcriptFile ? transcriptTitles.get(path.posix.basename(transcriptFile)) : undefined))) ||
+      (transcriptFile ? museTranscriptTitle(transcriptFile) : "Muse Conversation");
+    const messages: MessageInput[] = [];
+    for (let i = 0; i < turns.length; i++) {
+      if (i > 0 && i % 25 === 0) await yieldEventLoop();
+      const msg = museTurnToMessage(turns[i]);
+      if (msg) messages.push(msg);
+    }
+    if (messages.length === 0) {
+      summary.skipped += 1;
+      continue;
+    }
+    const firstTs = tsIso(messages[0].created_at);
+    const lastTs = tsIso(messages[messages.length - 1].created_at);
+    const res = await storage.upsertConversation({
+      platform: "muse",
+      account_id: accountId,
+      external_id: museExternalId(title),
+      title,
+      messages,
+      source_type: "import",
+      created_at: firstTs,
+      updated_at: lastTs || firstTs,
+    });
+    bumpSummary(summary, res.status);
+  }
+}
+
+function parseMuseTranscript(text: string): { title: string; messages: MessageInput[] } | null {
+  const lines = String(text || "").split(/\r?\n/);
+  let idx = 0;
+  while (idx < lines.length && !lines[idx].trim()) idx += 1;
+  if (idx >= lines.length) return null;
+  let title = "";
+  if (!MUSE_TRANSCRIPT_LINE_RE.test(lines[idx])) {
+    title = lines[idx].trim();
+    idx += 1;
+  }
+  const messages: MessageInput[] = [];
+  let current: { ts: string; role: string; parts: string[] } | null = null;
+  const flush = () => {
+    if (!current) return;
+    const content = cleanMuseContent(current.parts.join("\n"));
+    if (content) {
+      messages.push({
+        role: current.role,
+        content,
+        created_at: current.ts,
+        timestamp_source: "source",
+      });
+    }
+    current = null;
+  };
+  for (; idx < lines.length; idx++) {
+    const m = lines[idx].match(MUSE_TRANSCRIPT_LINE_RE);
+    if (m) {
+      flush();
+      current = {
+        ts: `${m[1].replace(" ", "T")}Z`,
+        role: m[2] === "You" ? "user" : "assistant",
+        parts: [m[3] || ""],
+      };
+    } else if (current) {
+      current.parts.push(lines[idx]);
+    }
+  }
+  flush();
+  if (messages.length === 0) return null;
+  return { title, messages };
+}
+
+async function importMuseTranscript(
+  storage: ArchiveStorage,
+  text: string,
+  filename: string,
+  accountId: string,
+  summary: ImportSummary
+): Promise<boolean> {
+  const parsed = parseMuseTranscript(text);
+  if (!parsed) return false;
+  const title = parsed.title || museTranscriptTitle(filename);
+  const firstTs = tsIso(parsed.messages[0].created_at);
+  const lastTs = tsIso(parsed.messages[parsed.messages.length - 1].created_at);
+  const res = await storage.upsertConversation({
+    platform: "muse",
+    account_id: accountId,
+    external_id: museExternalId(title),
+    title,
+    messages: parsed.messages,
+    source_type: "import",
+    created_at: firstTs,
+    updated_at: lastTs || firstTs,
+  });
+  bumpSummary(summary, res.status);
+  return true;
+}
+
 function isZipBuffer(rawBytes: Buffer): boolean {
   return (
     rawBytes.length >= 4 &&
@@ -3128,6 +3338,34 @@ export async function importArchiveFile(
           }
         );
       } else {
+        // Muse "Download your agent data" export: manifest.json holds the
+        // structured turns; the .txt transcript is only a fallback. When the
+        // manifest is used, the .txt entries are skipped below so the same
+        // conversation is not imported twice with different timestamps.
+        let museManifestImported = false;
+        const museManifestEntry = zipFilesByBase.get("manifest.json");
+        if (museManifestEntry) {
+          try {
+            const manifestData: unknown = JSON.parse(await museManifestEntry.readText());
+            if (isMuseExportManifest(manifestData)) {
+              const transcriptTitles = new Map<string, string>();
+              for (const entry of entries) {
+                if (!entry.entryName.toLowerCase().endsWith(".txt")) continue;
+                const parsed = parseMuseTranscript(await entry.readText());
+                if (parsed && parsed.title) {
+                  transcriptTitles.set(entry.entryName, parsed.title);
+                  transcriptTitles.set(path.posix.basename(entry.entryName), parsed.title);
+                }
+              }
+              await importMuseManifest(storage, manifestData, acct, summary, transcriptTitles);
+              detectedSet.add("muse");
+              museManifestImported = true;
+            }
+          } catch {
+            // Not a Muse manifest; fall through to the other detectors.
+          }
+        }
+
         const isDiscordPkg =
           platformHint === "discord" ||
           entries.some(
@@ -3246,6 +3484,9 @@ export async function importArchiveFile(
             } else if (platformHint === "line" || isLineTxt(text.slice(0, 500), base)) {
               await importLineText(storage, text, base, acct, selfNames, summary);
               detectedSet.add("line");
+            } else if (!museManifestImported) {
+              const ok = await importMuseTranscript(storage, text, base, acct, summary);
+              if (ok) detectedSet.add("muse");
             }
           } else if (low.endsWith(".html") || low.endsWith(".htm")) {
             const htmlText = await entry.readText();
@@ -3269,7 +3510,7 @@ export async function importArchiveFile(
 
       if (detectedSet.size === 0 && summary.created + summary.updated + summary.unchanged === 0) {
         throw new Error(
-          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Kimi、Gemini/Takeout、NotebookLM、Google Calendar (.ics)、Meta IG/FB/Messenger、Discord、LINE、YouTube、Chrome）。"
+          "ZIP 內未偵測到支援的官方匯出格式（支援 ChatGPT、Claude、DeepSeek、Grok、Qwen、Kimi、Muse 匯出、Gemini/Takeout、NotebookLM、Google Calendar (.ics)、Meta IG/FB/Messenger、Discord、LINE、YouTube、Chrome）。"
         );
       }
     } finally {
@@ -3301,8 +3542,10 @@ export async function importArchiveFile(
     } else if (platformHint === "line" || isLineTxt(text.slice(0, 500), filename)) {
       await importLineText(storage, text, filename, acct, selfNames, summary);
       detectedSet.add("line");
+    } else if (await importMuseTranscript(storage, text, filename, acct, summary)) {
+      detectedSet.add("muse");
     } else {
-      throw new Error("無法辨識的 TXT 格式。目前 TXT 支援 LINE 官方匯出聊天紀錄與 Gemini in Workspace 對話紀錄。");
+      throw new Error("無法辨識的 TXT 格式。目前 TXT 支援 LINE 官方匯出聊天紀錄、Gemini in Workspace 對話紀錄與 Muse 對話逐字稿。");
     }
   } else {
     let data: unknown;
@@ -3345,11 +3588,14 @@ export async function importArchiveFile(
     } else if (isChromeHistoryJson(data)) {
       await importChromeHistoryJson(storage, data, acct, summary);
       detectedSet.add("chrome");
+    } else if (isMuseExportManifest(data)) {
+      await importMuseManifest(storage, data, acct, summary);
+      detectedSet.add("muse");
     } else {
       const used = await dispatchAiJson(storage, data, platformHint, acct, summary);
       if (!used) {
         throw new Error(
-          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Kimi、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger 對話與貼文/留言)、DiscordChatExporter、Chrome History。"
+          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Kimi、Muse 匯出（manifest.json）、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger 對話與貼文/留言)、DiscordChatExporter、Chrome History。"
         );
       }
       detectedSet.add(used);
