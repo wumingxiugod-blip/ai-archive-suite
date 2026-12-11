@@ -351,6 +351,190 @@ describe("ChatGPT Official Export ZIP (.dat assets, sharded JSONs, thoughts, met
   });
 });
 
+describe("Muse Export (manifest.json turns + transcript .txt)", () => {
+  const museManifest = {
+    exported_at: "2026-12-11T05:08:48.116+00:00",
+    file_name: "EYI Package_12-11-2026_1796965728.zip",
+    workspace_files: [],
+    voice_audio: [],
+    mail: { mailbox_file_path: null, inventory_unavailable: true, messages: [] },
+    blobs: null,
+    turns: [
+      {
+        turn_id: "assistant-msg-11111111-1111-4111-8111-111111111111",
+        role: "assistant",
+        content: "Hello, I am Muse.",
+        source: "runtime",
+        created_at: "2026-12-10T07:52:22.585+00:00",
+        channels: ["main"],
+        transcript_file: "Test Chat_12-11-2026_1796965728.txt",
+        resources: [],
+      },
+      {
+        turn_id: "22222222-2222-4222-8222-222222222222",
+        role: "user",
+        content: "Please check this file [[hatch_widget:widget-aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee]]",
+        source: "runtime",
+        created_at: "2026-12-10T07:52:28.562+00:00",
+        channels: ["main"],
+        transcript_file: "Test Chat_12-11-2026_1796965728.txt",
+        resources: [
+          {
+            kind: "citation",
+            uri: "https://example.com/docs",
+            label: "Example Docs",
+            mime_type: null,
+            size_bytes: null,
+            metadata_json: "{}",
+            bundled_file_path: null,
+            unresolved_reason: "resource URI is not a readable local file reference",
+          },
+          {
+            kind: "file",
+            uri: "workspace/user/files/notes.pdf",
+            label: "notes.pdf",
+            mime_type: "application/pdf",
+            size_bytes: 1234,
+            metadata_json: "{}",
+            bundled_file_path: "workspace/user/files/notes.pdf",
+            unresolved_reason: null,
+          },
+        ],
+      },
+      {
+        turn_id: "assistant-msg-33333333-3333-4333-8333-333333333333",
+        role: "assistant",
+        content: "   ",
+        source: "runtime",
+        created_at: "2026-12-10T07:53:00.000+00:00",
+        channels: ["main"],
+        transcript_file: "Test Chat_12-11-2026_1796965728.txt",
+        resources: [],
+      },
+      {
+        turn_id: "assistant-msg-44444444-4444-4444-8444-444444444444",
+        role: "assistant",
+        content: "Done.",
+        source: "runtime",
+        created_at: "2026-12-10T07:53:10.000+00:00",
+        channels: ["main"],
+        transcript_file: "Test Chat_12-11-2026_1796965728.txt",
+        resources: [],
+      },
+    ],
+  };
+
+  const museTranscript = [
+    "Test Chat",
+    "",
+    "[2026-12-10 07:52:22] Muse AI: Hello, I am Muse.",
+    "[2026-12-10 07:52:28] You: Please check this file",
+    "which spans two lines.",
+    "[2026-12-10 07:53:10] Muse AI: Done.",
+    "",
+  ].join("\n");
+
+  it("imports manifest.json: roles, timestamps, platform_msg_id, citations, file references, strips widget tokens, skips empty turns", async () => {
+    const dir = makeTempDir("ai-archive-muse-manifest-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+    const imp = await importArchiveBytes(
+      storage,
+      "manifest.json",
+      Buffer.from(JSON.stringify(museManifest), "utf8"),
+      "auto",
+      "default",
+      "",
+      { vaultRaw: false }
+    );
+    assert.equal(imp.created, 1);
+    assert.deepEqual(imp.platforms_detected, ["muse"]);
+
+    const listed = storage.listConversations({ platform: "muse", account_id: "default" });
+    assert.equal(listed.total, 1);
+    const conv = storage.getConversation(listed.items[0].id)!;
+    assert.equal(conv.title, "Test Chat");
+    assert.equal(conv.external_id, "muse_test_chat");
+    assert.equal(conv.messages.length, 3);
+
+    assert.equal(conv.messages[0].role, "assistant");
+    assert.equal(conv.messages[0].content_md, "Hello, I am Muse.");
+    assert.equal(conv.messages[0].platform_msg_id, "assistant-msg-11111111-1111-4111-8111-111111111111");
+    assert.ok(conv.messages[0].created_at.startsWith("2026-12-10T07:52:22"));
+    assert.equal(conv.messages[0].timestamp_source, "source");
+
+    assert.equal(conv.messages[1].role, "user");
+    assert.equal(conv.messages[1].content_md, "Please check this file\n[附件: notes.pdf]");
+    assert.ok(!conv.messages[1].content_md.includes("hatch_widget"));
+    assert.equal(conv.messages[1].citations?.length, 1);
+    assert.equal(conv.messages[1].citations?.[0].url, "https://example.com/docs");
+    assert.equal(conv.messages[1].citations?.[0].title, "Example Docs");
+    assert.equal(conv.messages[1].platform_msg_id, "22222222-2222-4222-8222-222222222222");
+
+    assert.equal(conv.messages[2].role, "assistant");
+    assert.equal(conv.messages[2].content_md, "Done.");
+    storage.close();
+  });
+
+  it("imports a transcript .txt fallback with multi-line turns", async () => {
+    const dir = makeTempDir("ai-archive-muse-txt-");
+    const srcDir = makeTempDir("ai-archive-muse-txt-src-");
+    const txtPath = path.join(srcDir, "Test Chat_12-11-2026_1796965728.txt");
+    fs.writeFileSync(txtPath, museTranscript, "utf8");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+    const imp = await importArchiveFile(
+      storage,
+      txtPath,
+      "Test Chat_12-11-2026_1796965728.txt",
+      "auto",
+      "default",
+      "",
+      { vaultRaw: false }
+    );
+    assert.equal(imp.created, 1);
+    assert.deepEqual(imp.platforms_detected, ["muse"]);
+
+    const listed = storage.listConversations({ platform: "muse", account_id: "default" });
+    assert.equal(listed.total, 1);
+    const conv = storage.getConversation(listed.items[0].id)!;
+    assert.equal(conv.title, "Test Chat");
+    assert.equal(conv.external_id, "muse_test_chat");
+    assert.equal(conv.messages.length, 3);
+    assert.equal(conv.messages[0].role, "assistant");
+    assert.equal(conv.messages[0].content_md, "Hello, I am Muse.");
+    assert.ok(conv.messages[0].created_at.startsWith("2026-12-10T07:52:22"));
+    assert.equal(conv.messages[1].role, "user");
+    assert.equal(conv.messages[1].content_md, "Please check this file\nwhich spans two lines.");
+    assert.equal(conv.messages[2].role, "assistant");
+    assert.equal(conv.messages[2].content_md, "Done.");
+    storage.close();
+  });
+
+  it("imports an EYI-style zip with manifest.json + transcript once, ignoring bundled workspace files", async () => {
+    const exportZip = new AdmZip();
+    exportZip.addFile("manifest.json", Buffer.from(JSON.stringify(museManifest), "utf8"));
+    exportZip.addFile("Test Chat_12-11-2026_1796965728.txt", Buffer.from(museTranscript, "utf8"));
+    exportZip.addFile("workspace/notes.md", Buffer.from("# unrelated workspace file\n", "utf8"));
+
+    const dir = makeTempDir("ai-archive-muse-zip-");
+    const storage = new ArchiveStorage({ archive_dir: dir });
+    const imp = await importArchiveBytes(storage, "EYI Package.zip", exportZip.toBuffer(), "auto", "default", "", {
+      vaultRaw: false,
+    });
+    assert.equal(imp.created, 1);
+    assert.equal(imp.updated, 0);
+    assert.equal(imp.unchanged, 0);
+    assert.deepEqual(imp.platforms_detected, ["muse"]);
+
+    const listed = storage.listConversations({ platform: "muse", account_id: "default" });
+    assert.equal(listed.total, 1);
+    const conv = storage.getConversation(listed.items[0].id)!;
+    assert.equal(conv.title, "Test Chat");
+    assert.equal(conv.messages.length, 3);
+    assert.equal(conv.messages[1].content_md, "Please check this file\n[附件: notes.pdf]");
+    storage.close();
+  });
+});
+
 describe("Windows Autostart Scripts & Extension POST Auth Bootstrap", () => {
   it("supports POST /api/auth/token for Chrome MV3 extension origin pinning and preserves auth failures in background.js", async () => {
     const rootDir = makeTempDir("ai-archive-post-auth-");

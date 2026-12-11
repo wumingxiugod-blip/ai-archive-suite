@@ -1098,6 +1098,100 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     );
   });
 
+  it("Muse live capture (/thread/<uuid>): [role=log] children with 用戶訊息/助理訊息 prefixes extract turns, skip date dividers, strip widget tokens", () => {
+    // Fake Muse thread DOM from the live console probe: turns are direct
+    // children of [role="log"], role is a text prefix, date dividers share
+    // the container but carry no prefix.
+    const fakeEl = (text: string): any => ({
+      nodeType: 1,
+      tagName: "DIV",
+      childNodes: [],
+      shadowRoot: null,
+      textContent: text,
+      className: "flex flex-col gap-2",
+      getAttribute: () => "",
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+    });
+    const fakeLog: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      className: "mx-auto w-full max-w-3xl min-w-0 @container flex flex-col",
+      children: [
+        fakeEl("12月10日 下午4:09"),
+        fakeEl("用戶訊息：github"),
+        fakeEl("助理訊息：GitHub 已經連著了，帳號是 wumingxiugod-blip。想做什麼？ [[hatch_widget:widget-a72a52dc-859c-4ada-9925-964b8dd6a87f]]"),
+        fakeEl("用戶訊息：看其他儲存庫"),
+      ],
+    };
+    const fakeDoc: any = {
+      title: "聊天室 — Muse",
+      body: fakeLog,
+      querySelector: (sel: string) => (sel === '[role="log"]' ? fakeLog : null),
+      querySelectorAll: (sel: string) => {
+        if (sel === "nav") {
+          return [
+            {
+              querySelectorAll: () => [
+                { getAttribute: (a: string) => (a === "href" ? "/thread/aaa-111" : "") },
+                { getAttribute: (a: string) => (a === "href" ? "/thread/bbb-222" : "") },
+              ],
+            },
+          ];
+        }
+        return [];
+      },
+    };
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevDoc = g.document;
+    const prevLoc = (g as any).location;
+    try {
+      g.document = fakeDoc;
+      (g as any).location = { href: "https://muse.ai/thread/ad44ef30-a468-4499-b140-b14b7b2fcc57" };
+
+      const adapter = registry.getAdapterForUrl("https://muse.ai/thread/ad44ef30-a468-4499-b140-b14b7b2fcc57");
+      assert.ok(adapter);
+      assert.equal(adapter.platform, "muse");
+      assert.equal(
+        adapter.getConversationId("https://muse.ai/thread/ad44ef30-a468-4499-b140-b14b7b2fcc57"),
+        "ad44ef30-a468-4499-b140-b14b7b2fcc57"
+      );
+
+      const msgs = adapter.extractMessages((node: any) => ({ markdown: node.textContent, images: [], files: [] }));
+      assert.equal(msgs.length, 3);
+      assert.equal(msgs[0].role, "user");
+      assert.equal(msgs[0].content, "github");
+      assert.equal(msgs[1].role, "assistant");
+      assert.equal(msgs[1].model_name, "Muse");
+      assert.ok(!msgs[1].content.includes("hatch_widget"));
+      assert.ok(!msgs[1].content.includes("助理訊息"));
+      assert.ok(msgs[1].content.includes("GitHub 已經連著了"));
+      assert.equal(msgs[2].role, "user");
+      assert.equal(msgs[2].content, "看其他儲存庫");
+
+      // Title comes from the first user turn: document.title is generic.
+      assert.equal(adapter.getTitle(msgs), "github");
+
+      // Sidebar thread links resolve to their uuids.
+      const ids = adapter.extractSidebarConversationIds(fakeDoc);
+      assert.deepEqual(ids, ["aaa-111", "bbb-222"]);
+
+      // No [role=log] means no messages, not a crash.
+      const emptyDoc: any = { ...fakeDoc, querySelector: () => null };
+      g.document = emptyDoc;
+      assert.deepEqual(
+        adapter.extractMessages((node: any) => ({ markdown: node.textContent, images: [], files: [] })),
+        []
+      );
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+      if (prevLoc === undefined) delete (g as any).location;
+      else (g as any).location = prevLoc;
+    }
+  });
+
   it("AI Studio Build view (/apps/<id>): h3-delimited <main> walk extracts user/model turns when ms-chat-turn selectors find nothing", () => {
     // Fake Build-page DOM: bare text nodes under <main>, one h3 per model
     // turn, an attachment button on the user turn, action buttons closing
