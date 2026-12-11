@@ -406,6 +406,12 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     const archiveDir = path.join(tmp, "AI_Archive");
     const replicaDir = path.join(tmp, "Replica");
     const alertFile = path.join(tmp, "!AI_Archive需要處理.txt");
+    // Isolated fake project root: without this, MaintenanceScheduler defaults
+    // projectRoot to the real repo root, and detectArchiveDirMismatch() would
+    // flag a real AI_Archive/ sitting in the repo (e.g. a developer's own
+    // archive) as a critical alert, making this test depend on the machine.
+    const fakeProjectRoot = path.join(tmp, "project");
+    fs.mkdirSync(fakeProjectRoot, { recursive: true });
     const storage = new ArchiveStorage({ archive_dir: archiveDir });
 
     // Local HTTP receiver for heartbeat_url
@@ -456,7 +462,9 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
         platform_stale_days: 14,
       };
       saveConfig(cfg, cfgPath);
-      const scheduler = new MaintenanceScheduler(storage, () => cfg, cfgPath);
+      const scheduler = new MaintenanceScheduler(storage, () => cfg, cfgPath, {
+        projectRoot: fakeProjectRoot,
+      });
 
       // 1. Successful backup triggers exactly 1 heartbeat GET with zero private payload
       const okBackup = await scheduler.runMultiLocationBackup();
