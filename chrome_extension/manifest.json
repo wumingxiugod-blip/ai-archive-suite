@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AI Archive Suite Connector",
   "version": "3.1.0",
-  "description": "自動即時備份 10 大網頁版 AI 對話（含 Google AI Studio 模型與系統指令、引用來源、平台/單篇排除、刪除偵測與全平台精確時間戳）至本機 AI Archive Suite 後台。",
+  "description": "自動即時備份 11 大網頁版 AI 對話（含 Google AI Studio 模型與系統指令、引用來源、平台/單篇排除、刪除偵測與全平台精確時間戳）至本機 AI Archive Suite 後台。",
   "permissions": [
     "storage",
     "alarms",
@@ -28,7 +28,8 @@
     "https://kimi.moonshot.cn/*",
     "https://kimi.com/*",
     "https://www.kimi.com/*",
-    "https://copilot.microsoft.com/*"
+    "https://copilot.microsoft.com/*",
+    "https://muse.ai/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -64,7 +65,8 @@
         "https://kimi.moonshot.cn/*",
         "https://kimi.com/*",
         "https://www.kimi.com/*",
-        "https://copilot.microsoft.com/*"
+        "https://copilot.microsoft.com/*",
+        "https://muse.ai/*"
       ],
       "js": [
         "shared/network_interceptor.js"
@@ -89,7 +91,8 @@
         "https://kimi.moonshot.cn/*",
         "https://kimi.com/*",
         "https://www.kimi.com/*",
-        "https://copilot.microsoft.com/*"
+        "https://copilot.microsoft.com/*",
+        "https://muse.ai/*"
       ],
       "js": [
         "shared/dom_to_markdown.js",
