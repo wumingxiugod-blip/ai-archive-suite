@@ -28,6 +28,8 @@
     "https://kimi.moonshot.cn/*",
     "https://kimi.com/*",
     "https://www.kimi.com/*",
+    "https://kimi.ai/*",
+    "https://www.kimi.ai/*",
     "https://copilot.microsoft.com/*",
     "https://muse.ai/*"
   ],
@@ -65,6 +67,8 @@
         "https://kimi.moonshot.cn/*",
         "https://kimi.com/*",
         "https://www.kimi.com/*",
+        "https://kimi.ai/*",
+        "https://www.kimi.ai/*",
         "https://copilot.microsoft.com/*",
         "https://muse.ai/*"
       ],
@@ -91,6 +95,8 @@
         "https://kimi.moonshot.cn/*",
         "https://kimi.com/*",
         "https://www.kimi.com/*",
+        "https://kimi.ai/*",
+        "https://www.kimi.ai/*",
         "https://copilot.microsoft.com/*",
         "https://muse.ai/*"
       ],

@@ -1404,6 +1404,155 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.deepEqual(registry.extractChatGptMessages(domToMarkdown, { querySelectorAll: () => [] }), []);
   });
 
+  it("Grok Dec 2026 DOM: user-message/assistant-message testids extract turns, stripping heading/thought/actions chrome", () => {
+    // Live probe on grok.com: message-bubble and main [class*='message']
+    // count 0; turns are [data-testid='user-message'|'assistant-message']
+    // with an h2 speaker heading, conversation-trace-slot thought label,
+    // response body, footer section; user turns end with
+    // user-message-actions pagination ("2 / 2").
+    const { domToMarkdown } = require("../chrome_extension/shared/dom_to_markdown.js");
+    const fakeText = (text: string): any => ({ nodeType: 3, textContent: text, nodeValue: text, childNodes: [] });
+    const matchSel = (el: any, sel: string): boolean => {
+      const s = sel.trim();
+      if (s.includes(" ") || s.includes("*")) return false;
+      const m = s.match(/^([a-zA-Z][a-zA-Z0-9]*)?(\[([^\]=^*$]+)(?:([\^*$]?=)'([^']*)')?\])?$/);
+      if (!m) return false;
+      if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+      if (m[3]) {
+        const val = el.getAttribute(m[3]);
+        if (val === null || val === undefined) return false;
+        if (m[4] === "=" && val !== m[5]) return false;
+        if (m[4] === "^=" && !String(val).startsWith(m[5])) return false;
+      }
+      if (s.startsWith(".")) return (el.className || "").split(/\s+/).includes(s.slice(1));
+      return true;
+    };
+    const descendants = (el: any): any[] =>
+      (el.childNodes || []).flatMap((c: any) => (c.nodeType === 1 ? [c, ...descendants(c)] : []));
+    const fakeEl = (tag: string, children: any[] = [], attrs: Record<string, string> = {}, className = ""): any => {
+      const el: any = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: children,
+        children: children.filter((c: any) => c.nodeType === 1),
+        parentElement: null,
+        className,
+        classList: { contains: (c: string) => className.split(/\s+/).includes(c) },
+        textContent: children.map((c: any) => c.textContent || "").join(""),
+        getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+        matches: (sel: string) => matchSel(el, sel),
+        querySelectorAll: (sel: string) =>
+          descendants(el).filter((d: any) => sel.split(",").some((part) => matchSel(d, part))),
+        querySelector: (sel: string) => el.querySelectorAll(sel)[0] || null,
+        closest: () => null,
+      };
+      children.forEach((c: any) => { c.parentElement = el; });
+      return el;
+    };
+    const root = fakeEl("main", [
+      fakeEl("div", [
+        fakeEl("h2", [fakeText("您")]),
+        fakeEl("span", [fakeText("什麼變異數之類的")]),
+        fakeEl("div", [fakeText("2 / 2")], { "data-testid": "user-message-actions" }),
+      ], { "data-testid": "user-message" }),
+      fakeEl("div", [
+        fakeEl("h2", [fakeText("Grok")]),
+        fakeEl("div", [fakeText("思考了54 秒")], { "data-testid": "conversation-trace-slot" }),
+        fakeEl("div", [fakeEl("p", [fakeText("如果整份回憶錄都照國小那種詳盡程度來寫")])]),
+        fakeEl("section", []),
+      ], { "data-testid": "assistant-message" }),
+      // Stopped turn with no response body must be dropped, not saved as chrome.
+      fakeEl("div", [
+        fakeEl("h2", [fakeText("Grok")]),
+        fakeEl("div", [fakeText("24 秒 後停止")], { "data-testid": "conversation-trace-slot" }),
+        fakeEl("div", []),
+        fakeEl("section", []),
+      ], { "data-testid": "assistant-message" }),
+    ]);
+    const fakeDoc: any = {
+      querySelector: (sel: string) => root.querySelector(sel),
+      querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+    };
+    const msgs = registry.extractGrokMessages(domToMarkdown, fakeDoc);
+    assert.equal(msgs.length, 2);
+    assert.equal(msgs[0].role, "user");
+    assert.equal(msgs[0].content, "什麼變異數之類的");
+    assert.equal(msgs[1].role, "assistant");
+    assert.equal(msgs[1].content, "如果整份回憶錄都照國小那種詳盡程度來寫");
+    assert.deepEqual(registry.extractGrokMessages(domToMarkdown, { querySelectorAll: () => [] }), []);
+  });
+
+  it("Kimi Dec 2026 DOM: kimi.ai host matches, chat-content-item turns extract once without action rows", () => {
+    // Live probe on www.kimi.ai/chat/<id>: extension did not inject at all
+    // (kimi.ai missing from manifest/adapter), turns are
+    // .chat-content-item-user/-assistant containing .segment-user/-assistant
+    // plus segment-*-actions rows ("編輯 複製 分享").
+    const fs2 = require("node:fs");
+    const manifest = JSON.parse(fs2.readFileSync("chrome_extension/manifest.json", "utf8"));
+    const allMatches = [
+      ...manifest.host_permissions,
+      ...manifest.content_scripts.flatMap((cs: any) => cs.matches),
+    ];
+    for (const host of ["https://kimi.ai/*", "https://www.kimi.ai/*"]) {
+      assert.equal(allMatches.filter((m: string) => m === host).length, 3, host);
+    }
+    const adapter = registry.getAdapterForUrl("https://www.kimi.ai/chat/abc123def456");
+    assert.ok(adapter);
+    assert.equal(adapter.platform, "kimi");
+    assert.equal(adapter.getConversationId("https://www.kimi.ai/chat/abc123def456"), "abc123def456");
+
+    const { domToMarkdown } = require("../chrome_extension/shared/dom_to_markdown.js");
+    const fakeText = (text: string): any => ({ nodeType: 3, textContent: text, nodeValue: text, childNodes: [] });
+    const descendants = (el: any): any[] =>
+      (el.childNodes || []).flatMap((c: any) => (c.nodeType === 1 ? [c, ...descendants(c)] : []));
+    const fakeEl = (tag: string, children: any[] = [], attrs: Record<string, string> = {}, className = ""): any => {
+      const el: any = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: children,
+        children: children.filter((c: any) => c.nodeType === 1),
+        parentElement: null,
+        className,
+        classList: { contains: (c: string) => className.split(/\s+/).includes(c) },
+        textContent: children.map((c: any) => c.textContent || "").join(""),
+        getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+        querySelectorAll: (sel: string) =>
+          descendants(el).filter((d: any) =>
+            sel.split(",").some((part) => {
+              const s = part.trim();
+              if (s.startsWith(".")) return (d.className || "").split(/\s+/).includes(s.slice(1));
+              return false;
+            })
+          ),
+        querySelector: (sel: string) => el.querySelectorAll(sel)[0] || null,
+        closest: () => null,
+      };
+      children.forEach((c: any) => { c.parentElement = el; });
+      return el;
+    };
+    const root = fakeEl("main", [
+      fakeEl("div", [
+        fakeEl("div", [fakeText("4N35的C1不用接東西喔？")], {}, "segment segment-user"),
+        fakeEl("div", [fakeText("編輯 複製 分享")], {}, "segment-user-action-row"),
+        fakeEl("div", [fakeText("編輯 複製 分享")], {}, "segment-user-actions"),
+      ], {}, "chat-content-item chat-content-item-user"),
+      fakeEl("div", [
+        fakeEl("div", [fakeText("C1 是光電晶體的集極，要接上拉電阻。")], {}, "segment segment-assistant"),
+        fakeEl("div", [], {}, "segment-assistant-actions"),
+      ], {}, "chat-content-item chat-content-item-assistant"),
+    ]);
+    const fakeDoc: any = {
+      querySelector: (sel: string) => root.querySelector(sel),
+      querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+    };
+    const msgs = registry.extractKimiMessages(domToMarkdown, fakeDoc);
+    assert.equal(msgs.length, 2);
+    assert.deepEqual(msgs.map((m: any) => m.role), ["user", "assistant"]);
+    assert.equal(msgs[0].content, "4N35的C1不用接東西喔？");
+    assert.ok(!msgs[0].content.includes("編輯"));
+    assert.ok(msgs[1].content.includes("上拉電阻"));
+  });
+
   it("v2.3 Security (Stored XSS + URL sanitization + CJK trigram & escaped LIKE search)", async () => {
     const dir = makeTempDir("ai-archive-v23-xss-cjk-");
     const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
