@@ -46,6 +46,7 @@
 ## 支援平台
 - **Chrome 擴充即時側錄（10 大 Web AI＋自動多帳號偵測＋增量側欄批次備份）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50`)、Google AI Studio（含系統指令／模型／參數）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
 - **桌面端與筆記監控**：Cursor、Antigravity、Codex、VS Code Copilot，以及自訂本地筆記資料夾（`.md` / `.txt` / `.docx`）。
+- **LINE 本機媒體自動備份（opt-in）**：增量備份電腦版 LINE `Data`+`Cache` 的明文圖片/影片/語音（檔頭判斷）、`.eimg` 加密縮圖冷備份與 `.edb` 資料庫快照，sha256 去重；手機媒體可經 adb 拉取。`config.json` 設 `line_backup_enabled: true`、`line_backup_dest`（預設 `<archive_dir>/_line_backup`）後由維護排程定期執行，或 `POST /api/line-backup/scan` 手動觸發（`{"adb":true}` 拉手機、`{"dry_run":true}` 只統計）。獨立腳本版在 `scripts/line_backup.py`。注意：LINE 官方雲端備份與 `.eimg`/`.edb` 為加密格式，冷備份僅保存原檔、不能直接開啟。
 - **官方備份匯入（支援百 MB～4 GB 檔案）**：ChatGPT（含分支與引用）、Claude、DeepSeek、Grok、Qwen、Kimi、Google Takeout（含 Google Calendar `.ics`）、Meta (Instagram / Facebook / Messenger 完整分離與活動檔)、Discord（官方包與 Exporter 合併保護）、LINE (`.txt` 時間窗續接)、Chrome History、AI Archive `raw.json`。
 
 ---

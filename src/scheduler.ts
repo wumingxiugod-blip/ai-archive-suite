@@ -12,6 +12,8 @@ import {
 } from "./config.ts";
 import type { AppConfig, ArchiveDirMismatchInfo, MirrorDbPolicy } from "./config.ts";
 import { listInboxFailedFiles, resolveInboxDir, scanInboxOnce } from "./inbox.ts";
+import { runLineBackup } from "./line_backup.ts";
+import type { LineBackupResult } from "./line_backup.ts";
 import type { InboxTrackedFile } from "./inbox.ts";
 import {
   verifyArchiveRebuild,
@@ -78,6 +80,9 @@ export interface MaintenanceStatus {
   alert_renotify_hours: number;
   inbox_dir: string;
   inbox_failed_count: number;
+  line_backup_enabled: boolean;
+  line_backup_dest: string;
+  line_backup_interval_hours: number;
   extension_version: string | null;
   min_compatible_extension_version: string;
   on_this_day_tray_notify: boolean;
@@ -667,6 +672,9 @@ export class MaintenanceScheduler {
       alert_renotify_hours: Math.max(1, cfg.alert_renotify_hours || 24),
       inbox_dir: resolvedInbox,
       inbox_failed_count: failedInboxFiles.length,
+      line_backup_enabled: Boolean(cfg.line_backup_enabled),
+      line_backup_dest: cfg.line_backup_dest || path.join(this.storage.archive_dir, "_line_backup"),
+      line_backup_interval_hours: Math.max(1, cfg.line_backup_interval_hours || 24),
       extension_version: extInfo?.version || null,
       min_compatible_extension_version: MIN_COMPATIBLE_EXTENSION_VERSION,
       on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
@@ -677,6 +685,45 @@ export class MaintenanceScheduler {
       archive_dir_mismatch: archiveMismatch,
       alerts,
     };
+  }
+
+  async runLineBackupNow(options?: {
+    adb?: boolean;
+    dryRun?: boolean;
+    nowMs?: number;
+  }): Promise<LineBackupResult> {
+    const cfg = this.getConfig();
+    const dest = cfg.line_backup_dest || path.join(this.storage.archive_dir, "_line_backup");
+    const result = await runLineBackup({
+      destDir: dest,
+      lineDir: cfg.line_backup_dir || undefined,
+      includeEncrypted: cfg.line_backup_include_encrypted !== false,
+      dbSnapshot: cfg.line_backup_db_snapshot !== false,
+      minKb: cfg.line_backup_min_kb ?? 10,
+      dryRun: Boolean(options?.dryRun),
+      adb: Boolean(options?.adb),
+      txtDir: cfg.line_backup_txt_dir || undefined,
+      inboxDir: resolveInboxDir(this.storage.archive_dir, cfg.inbox_dir),
+    });
+    if (!options?.dryRun) {
+      const st = result.stats;
+      this.storage.recordMaintenanceRun({
+        task_type: "line_backup",
+        status: result.ok ? "ok" : "warning",
+        summary: `LINE 本機媒體備份：新備份 ${st.copied} 檔（${(st.copied_bytes / 1e6).toFixed(1)} MB），重複略過 ${st.duplicates}，錯誤 ${st.errors}`,
+        details: {
+          dest_dir: result.dest_dir,
+          line_dir: result.line_dir,
+          adb: Boolean(options?.adb),
+          stats: st,
+          notes: result.notes,
+        },
+        ran_at: options?.nowMs
+          ? new Date(options.nowMs).toISOString().replace(/\.\d{3}Z$/, "Z")
+          : utcNowIso(),
+      });
+    }
+    return result;
   }
 
   async tickScheduledTasks(nowMs: number = Date.now()): Promise<void> {
@@ -736,6 +783,19 @@ export class MaintenanceScheduler {
       const rebuildIntervalMs = 7 * 86400_000;
       if (lastRebuildMs === null || nowMs - lastRebuildMs >= rebuildIntervalMs) {
         await this.runRebuildVerificationAsync();
+      }
+
+      // 3b. LINE 本機媒體自動備份（opt-in；adb 需接線，只跑電腦端）
+      if (cfg.line_backup_enabled) {
+        const lastLineMs = parseTimestampMs(latest.line_backup?.ran_at);
+        const lineIntervalMs = Math.max(1, cfg.line_backup_interval_hours || 24) * 3600_000;
+        if (lastLineMs === null || nowMs - lastLineMs >= lineIntervalMs) {
+          try {
+            await this.runLineBackupNow({ nowMs });
+          } catch (err) {
+            console.warn("[AI Archive] LINE 備份異常：", err);
+          }
+        }
       }
 
       // 4. U2: Missing-file check for previous Taipei year's offline yearly review HTML

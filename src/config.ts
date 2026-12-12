@@ -84,6 +84,14 @@ export interface AppConfig {
   alert_renotify_hours: number;
   inbox_dir: string;
   inbox_settle_seconds: number;
+  line_backup_enabled: boolean;
+  line_backup_dest: string;
+  line_backup_interval_hours: number;
+  line_backup_include_encrypted: boolean;
+  line_backup_db_snapshot: boolean;
+  line_backup_min_kb: number;
+  line_backup_dir: string;
+  line_backup_txt_dir: string;
   on_this_day_tray_notify: boolean;
   enable_asset_ocr: boolean;
   semantic_search_enabled: boolean;
@@ -150,6 +158,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   alert_renotify_hours: 24,
   inbox_dir: "",
   inbox_settle_seconds: 30,
+  line_backup_enabled: false,
+  line_backup_dest: "",
+  line_backup_interval_hours: 24,
+  line_backup_include_encrypted: true,
+  line_backup_db_snapshot: true,
+  line_backup_min_kb: 10,
+  line_backup_dir: "",
+  line_backup_txt_dir: "",
   on_this_day_tray_notify: false,
   enable_asset_ocr: false,
   semantic_search_enabled: false,
@@ -391,6 +407,17 @@ export function loadConfigWithMeta(
           1,
           Math.min(3600, Math.floor(Number(raw.inbox_settle_seconds) || 30))
         ),
+        line_backup_enabled: Boolean(raw.line_backup_enabled),
+        line_backup_dest: typeof raw.line_backup_dest === "string" ? raw.line_backup_dest.trim() : "",
+        line_backup_interval_hours: Math.max(
+          1,
+          Math.min(720, Math.floor(Number(raw.line_backup_interval_hours) || 24))
+        ),
+        line_backup_include_encrypted: raw.line_backup_include_encrypted !== false,
+        line_backup_db_snapshot: raw.line_backup_db_snapshot !== false,
+        line_backup_min_kb: Math.max(0, Math.min(102400, Math.floor(Number(raw.line_backup_min_kb ?? 10)))),
+        line_backup_dir: typeof raw.line_backup_dir === "string" ? raw.line_backup_dir.trim() : "",
+        line_backup_txt_dir: typeof raw.line_backup_txt_dir === "string" ? raw.line_backup_txt_dir.trim() : "",
         on_this_day_tray_notify: Boolean(raw.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(raw.enable_asset_ocr),
         semantic_search_enabled: Boolean(raw.semantic_search_enabled),
@@ -505,6 +532,17 @@ export function saveConfig(cfg: AppConfig, configPath: string = CONFIG_PATH): vo
       1,
       Math.min(3600, Math.floor(Number(cfg.inbox_settle_seconds) || 30))
     ),
+    line_backup_enabled: Boolean(cfg.line_backup_enabled),
+    line_backup_dest: typeof cfg.line_backup_dest === "string" ? cfg.line_backup_dest.trim() : "",
+    line_backup_interval_hours: Math.max(
+      1,
+      Math.min(720, Math.floor(Number(cfg.line_backup_interval_hours) || 24))
+    ),
+    line_backup_include_encrypted: cfg.line_backup_include_encrypted !== false,
+    line_backup_db_snapshot: cfg.line_backup_db_snapshot !== false,
+    line_backup_min_kb: Math.max(0, Math.min(102400, Math.floor(Number(cfg.line_backup_min_kb ?? 10)))),
+    line_backup_dir: typeof cfg.line_backup_dir === "string" ? cfg.line_backup_dir.trim() : "",
+    line_backup_txt_dir: typeof cfg.line_backup_txt_dir === "string" ? cfg.line_backup_txt_dir.trim() : "",
     on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
     enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
     semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
