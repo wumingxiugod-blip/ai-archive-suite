@@ -796,7 +796,9 @@
         } catch (_) {}
       }
     }
-    return String(item.threadId || item.key || "");
+    // item.key is a re-find key, not an external id (Qwen sidebar items
+    // have no id in the DOM; their key is label + occurrence index).
+    return String(item.threadId || "");
   }
 
   async function batchBackupSidebarHistory(explicitAccountId = "", options = {}) {
@@ -885,7 +887,9 @@
               window.AIArchiveAdapters && typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
                 ? window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document)
                 : [];
-            const matched = freshItems.find((x) => x.key === item.key || x.href === item.href);
+            const matched = freshItems.find(
+              (x) => (item.key && x.key === item.key) || (item.href && x.href === item.href)
+            );
             targetEl = (matched && matched.el) || (item.el && item.el.isConnected ? item.el : null);
           }
 
@@ -912,6 +916,16 @@
             break;
           }
 
+          // Qwen sidebar items carry no conversation id, so incremental
+          // skip can only be decided after navigation, from the URL id.
+          if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi")) {
+            const currentExternalId = adapter.getConversationId(location.href);
+            if (currentExternalId && archivedSet.has(currentExternalId)) {
+              skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
+              continue;
+            }
+          }
+
           const res = await captureAndSend(true, accountId);
           if (res && (res.ok || res.queued)) {
             const st = (res.result && res.result.status) || (res.queued ? "queued" : "saved");
@@ -920,6 +934,10 @@
             } else {
               succeeded.push({ label: item.label, status: st });
               if (expectedExternalId) archivedSet.add(expectedExternalId);
+              if (adapter.platform === "qwen" || adapter.platform === "kimi") {
+                const currentExternalId = adapter.getConversationId(location.href);
+                if (currentExternalId) archivedSet.add(currentExternalId);
+              }
             }
           } else {
             const reason = (res && (res.reason || res.error)) || "capture_failed";

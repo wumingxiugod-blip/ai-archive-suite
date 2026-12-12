@@ -679,6 +679,41 @@
         key: externalId
       });
     }
+    if (items.length > 0 || platform !== "qwen") return items;
+
+    // Qwen (Dec 2026 DOM, live console probe on chat.qwen.ai/c/<id>):
+    // sidebar items are <a class="chat-item-drag-link" aria-label="chat-item">
+    // WITHOUT href, inside .sidebar-nav__chats; nav/aside count 0 and no
+    // a[href*='/c/'] exists anywhere. The conversation id is not in the
+    // sidebar DOM at all (only in the main pane's data-chat-id), so items
+    // carry no externalId: batch backup clicks each item and resolves the
+    // id from the URL after navigation. Key is label + occurrence index
+    // (duplicate titles exist, e.g. "New chat" x3) so the live item can be
+    // re-found after each navigation.
+    const linkEls = Array.from(
+      doc.querySelectorAll(".sidebar-nav__chats .chat-item-drag-link, .chat-item-drag-link") || []
+    );
+    const labelCounts = new Map();
+    for (const el of linkEls) {
+      if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+      if (typeof el.closest === "function" && el.closest("[inert], [aria-hidden='true']")) continue;
+      if (typeof el.getBoundingClientRect === "function") {
+        const rect = el.getBoundingClientRect();
+        if (rect && (rect.width === 0 || rect.height === 0)) continue;
+      }
+      const label = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+      if (!label) continue;
+      const occurrence = labelCounts.get(label) || 0;
+      labelCounts.set(label, occurrence + 1);
+      items.push({
+        el,
+        label,
+        href: "",
+        threadId: "",
+        externalId: "",
+        key: `qwen:${label}#${occurrence}`
+      });
+    }
     return items;
   }
 
