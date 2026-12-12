@@ -1553,6 +1553,54 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.ok(msgs[1].content.includes("上拉電阻"));
   });
 
+  it("Qwen Dec 2026 DOM: sidebar items without href are collected by chat-item-drag-link with label+occurrence keys", () => {
+    // Live probe on chat.qwen.ai/c/<id>: nav/aside count 0, no
+    // a[href*='/c/'] anywhere; 60 visible .chat-item-drag-link items in
+    // .sidebar-nav__chats, no conversation id in the sidebar DOM,
+    // duplicate titles ("Empty Chat History" x2, "New chat" x3).
+    const item = (label: string, rect = { width: 296, height: 40 }): any => ({
+      textContent: label,
+      getAttribute: (name: string) => (name === "aria-label" ? "chat-item" : name === "class" ? "chat-item-drag-link" : null),
+      closest: () => null,
+      getBoundingClientRect: () => rect,
+    });
+    const linkEls = [
+      item("Empty Chat History"),
+      item("GitHub访问能力询问"),
+      item("AI Model Academic and 3D"),
+      item("Empty Chat History"),
+      item("New chat"),
+      item("New chat"),
+      item("hidden duplicate", { width: 0, height: 0 }),
+    ];
+    const fakeDoc: any = {
+      querySelectorAll: (sel: string) => (sel.includes("chat-item-drag-link") ? linkEls : []),
+    };
+    const items = registry.collectSidebarHistoryItems("qwen", fakeDoc);
+    assert.equal(items.length, 6);
+    assert.deepEqual(
+      items.map((x: any) => x.label),
+      ["Empty Chat History", "GitHub访问能力询问", "AI Model Academic and 3D", "Empty Chat History", "New chat", "New chat"]
+    );
+    assert.equal(new Set(items.map((x: any) => x.key)).size, 6);
+    assert.ok(items.every((x: any) => x.href === "" && x.externalId === "" && x.threadId === ""));
+
+    // Legacy href sidebar still wins when present.
+    const legacyEl: any = {
+      textContent: "舊版對話",
+      getAttribute: (name: string) => (name === "href" ? "/c/abc123def" : null),
+      closest: () => null,
+    };
+    const legacyDoc: any = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("chat-item-drag-link") ? linkEls : [legacyEl],
+    };
+    const legacyItems = registry.collectSidebarHistoryItems("qwen", legacyDoc);
+    assert.equal(legacyItems.length, 1);
+    assert.equal(legacyItems[0].externalId, "abc123def");
+    assert.equal(legacyItems[0].key, "abc123def");
+  });
+
   it("v2.3 Security (Stored XSS + URL sanitization + CJK trigram & escaped LIKE search)", async () => {
     const dir = makeTempDir("ai-archive-v23-xss-cjk-");
     const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });
