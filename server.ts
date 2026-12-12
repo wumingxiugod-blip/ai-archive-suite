@@ -538,6 +538,20 @@ export function createApp(options?: {
     }
   });
 
+  // LINE 本機媒體備份：手動觸發（adb 需手機接線；dry_run 只統計不複製）
+  app.post("/api/line-backup/scan", requireApiToken, async (req, res) => {
+    try {
+      const body = (req.body || {}) as { adb?: boolean; dry_run?: boolean };
+      const result = await scheduler.runLineBackupNow({
+        adb: Boolean(body.adb),
+        dryRun: Boolean(body.dry_run),
+      });
+      res.json({ status: "ok", ...result });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // U2: "On This Day" (那年今天)
   app.get("/api/memories/on-this-day", requireApiToken, (req, res) => {
     const dateParam = String(req.query.date || "").trim() || undefined;
@@ -810,6 +824,14 @@ export function createApp(options?: {
         alert_renotify_hours: cfg.alert_renotify_hours ?? 24,
         inbox_dir: cfg.inbox_dir || "",
         inbox_settle_seconds: cfg.inbox_settle_seconds ?? 30,
+        line_backup_enabled: Boolean(cfg.line_backup_enabled),
+        line_backup_dest: cfg.line_backup_dest || "",
+        line_backup_interval_hours: cfg.line_backup_interval_hours ?? 24,
+        line_backup_include_encrypted: cfg.line_backup_include_encrypted !== false,
+        line_backup_db_snapshot: cfg.line_backup_db_snapshot !== false,
+        line_backup_min_kb: cfg.line_backup_min_kb ?? 10,
+        line_backup_dir: cfg.line_backup_dir || "",
+        line_backup_txt_dir: cfg.line_backup_txt_dir || "",
         on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
         semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
@@ -972,6 +994,30 @@ export function createApp(options?: {
     if (typeof body.on_this_day_tray_notify === "boolean") {
       cfg.on_this_day_tray_notify = body.on_this_day_tray_notify;
     }
+    if (typeof body.line_backup_enabled === "boolean") {
+      cfg.line_backup_enabled = body.line_backup_enabled;
+    }
+    if (typeof body.line_backup_dest === "string") {
+      cfg.line_backup_dest = body.line_backup_dest.trim();
+    }
+    if (typeof body.line_backup_interval_hours === "number" && Number.isFinite(body.line_backup_interval_hours)) {
+      cfg.line_backup_interval_hours = Math.max(1, Math.min(720, Math.round(body.line_backup_interval_hours)));
+    }
+    if (typeof body.line_backup_include_encrypted === "boolean") {
+      cfg.line_backup_include_encrypted = body.line_backup_include_encrypted;
+    }
+    if (typeof body.line_backup_db_snapshot === "boolean") {
+      cfg.line_backup_db_snapshot = body.line_backup_db_snapshot;
+    }
+    if (typeof body.line_backup_min_kb === "number" && Number.isFinite(body.line_backup_min_kb)) {
+      cfg.line_backup_min_kb = Math.max(0, Math.min(102400, Math.round(body.line_backup_min_kb)));
+    }
+    if (typeof body.line_backup_dir === "string") {
+      cfg.line_backup_dir = body.line_backup_dir.trim();
+    }
+    if (typeof body.line_backup_txt_dir === "string") {
+      cfg.line_backup_txt_dir = body.line_backup_txt_dir.trim();
+    }
     if (typeof body.convert_images_to_webp === "boolean") {
       cfg.convert_images_to_webp = body.convert_images_to_webp;
       storage.convert_images_to_webp = cfg.convert_images_to_webp;
@@ -1056,6 +1102,14 @@ export function createApp(options?: {
         alert_renotify_hours: cfg.alert_renotify_hours ?? 24,
         inbox_dir: cfg.inbox_dir || "",
         inbox_settle_seconds: cfg.inbox_settle_seconds ?? 30,
+        line_backup_enabled: Boolean(cfg.line_backup_enabled),
+        line_backup_dest: cfg.line_backup_dest || "",
+        line_backup_interval_hours: cfg.line_backup_interval_hours ?? 24,
+        line_backup_include_encrypted: cfg.line_backup_include_encrypted !== false,
+        line_backup_db_snapshot: cfg.line_backup_db_snapshot !== false,
+        line_backup_min_kb: cfg.line_backup_min_kb ?? 10,
+        line_backup_dir: cfg.line_backup_dir || "",
+        line_backup_txt_dir: cfg.line_backup_txt_dir || "",
         on_this_day_tray_notify: Boolean(cfg.on_this_day_tray_notify),
         enable_asset_ocr: Boolean(cfg.enable_asset_ocr),
         semantic_search_enabled: Boolean(cfg.semantic_search_enabled),
