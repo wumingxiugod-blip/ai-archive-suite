@@ -252,7 +252,7 @@
   }
 
   const INTERNAL_AI_HOSTS_RE =
-    /^(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|grok\.com|chat\.deepseek\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|kimi\.com|www\.kimi\.com|copilot\.microsoft\.com|muse\.ai)$/i;
+    /^(?:chatgpt\.com|chat\.openai\.com|claude\.ai|gemini\.google\.com|aistudio\.google\.com|grok\.com|chat\.deepseek\.com|chat\.qwen\.ai|kimi\.moonshot\.cn|kimi\.com|www\.kimi\.com|kimi\.ai|www\.kimi\.ai|copilot\.microsoft\.com|muse\.ai)$/i;
 
   function isSafeCitationUrl(raw) {
     if (!raw || typeof raw !== "string") return false;
@@ -643,6 +643,7 @@
           "nav a[href*='/chat/']",
           "aside a[href*='/chat/']",
           "[class*='sidebar'] a[href*='/chat/']",
+          "[data-testid='sidebar'] a[href*='/chat/']",
           "[class*='history'] a[href*='/chat/']",
           "[role='navigation'] a[href*='/chat/']"
         ],
@@ -1093,6 +1094,102 @@
     return messages;
   }
 
+  /**
+   * Grok live conversation extraction.
+   * Observed structure (Dec 2026, live console probe on grok.com):
+   * - Legacy markers are gone: [data-testid='message-bubble'] and
+   *   main [class*='message'] both count 0.
+   * - Turns are [data-testid='user-message'] / [data-testid='assistant-message']
+   *   in document order. Each starts with an <h2> speaker heading
+   *   ("您" / "Grok"); assistant turns then have a conversation-trace-slot
+   *   thought label ("思考了54 秒" / "24 秒 後停止", thought content itself
+   *   is collapsed and not in the DOM), the response body, and a footer
+   *   section. User turns end with user-message-actions ("2 / 2" branch
+   *   pagination). dom_to_markdown skips the trace/actions chrome; the
+   *   heading and any leftover thought label are stripped here.
+   * - A stopped assistant turn may have no response body at all; after
+   *   stripping it is empty and dropped.
+   */
+  const GROK_HEADING_PREFIX_RE = /^(?:#{1,6}\s*)?(?:Grok|您|You)(?:\s*\n+|\s*$)/;
+  const GROK_THOUGHT_LABEL_RE =
+    /^(?:思考了\s*\d+\s*秒|\d+\s*秒\s*後停止|Thought for\s+\d+\s*(?:s|seconds?)|Stopped after\s+\d+\s*(?:s|seconds?))(?:\s*\n+|\s*$)/i;
+  const GROK_PAGINATION_SUFFIX_RE = /\n+\d+\s*\/\s*\d+\s*$/;
+
+  function extractGrokMessages(domToMd, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const legacy = Array.from(doc.querySelectorAll("[data-testid='message-bubble'], .message-bubble") || []);
+    if (legacy.length > 0) {
+      return extractAlternating(legacy, (el, idx) => {
+        const cls = ((el.className || "") + " " + (el.getAttribute("data-role") || "")).toLowerCase();
+        if (cls.includes("user") || cls.includes("human") || cls.includes("items-end")) return "user";
+        if (cls.includes("assistant") || cls.includes("grok") || cls.includes("items-start")) return "assistant";
+        return idx % 2 === 0 ? "user" : "assistant";
+      }, domToMd);
+    }
+    const nodes = Array.from(
+      doc.querySelectorAll("[data-testid='user-message'], [data-testid='assistant-message']") || []
+    );
+    const messages = [];
+    for (const node of nodes) {
+      const role = node.getAttribute("data-testid") === "user-message" ? "user" : "assistant";
+      const msg = buildMessageFromNode(node, role, domToMd);
+      if (!msg) continue;
+      msg.content = (msg.content || "")
+        .replace(GROK_HEADING_PREFIX_RE, "")
+        .replace(GROK_THOUGHT_LABEL_RE, "")
+        .replace(GROK_PAGINATION_SUFFIX_RE, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (msg.content || (msg.attachments && msg.attachments.length > 0)) messages.push(msg);
+    }
+    return messages;
+  }
+
+  /**
+   * Kimi live conversation extraction.
+   * Observed structure (Dec 2026, live console probe on www.kimi.ai/chat/<id>):
+   * - Turns are .chat-content-item.chat-content-item-user / -assistant.
+   * - Inside each item, .segment.segment-user / .segment-assistant holds the
+   *   full message text (same length as the item), followed by action rows
+   *   (.segment-user-action-row / .segment-user-actions /
+   *   .segment-assistant-actions, text like "編輯 複製 分享").
+   *   Substring selectors like [class*='segment-user'] match the segment
+   *   AND both action rows, so combining item+segment selectors (the old
+   *   code) duplicates every message. Extract items only; fall back to
+   *   exact-token segment elements when no items exist.
+   * - kimi.ai / www.kimi.ai must be in the manifest host permissions and
+   *   content script matches, or the extension never injects there.
+   */
+  function extractKimiMessages(domToMd, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const items = Array.from(doc.querySelectorAll(".chat-content-item") || []);
+    if (items.length > 0) {
+      return extractAlternating(items, (el, idx) => {
+        const cls = typeof el.className === "string" ? el.className : "";
+        if (cls.includes("chat-content-item-user")) return "user";
+        if (cls.includes("chat-content-item-assistant")) return "assistant";
+        return idx % 2 === 0 ? "user" : "assistant";
+      }, domToMd);
+    }
+    const segments = Array.from(doc.querySelectorAll(".segment-user, .segment-assistant") || []).filter((el) => {
+      const tokens = (typeof el.className === "string" ? el.className : "").split(/\s+/);
+      return tokens.includes("segment") && (tokens.includes("segment-user") || tokens.includes("segment-assistant"));
+    });
+    if (segments.length > 0) {
+      return extractAlternating(segments, (el) => {
+        const tokens = (typeof el.className === "string" ? el.className : "").split(/\s+/);
+        return tokens.includes("segment-user") ? "user" : "assistant";
+      }, domToMd);
+    }
+    const nodes = Array.from(doc.querySelectorAll("main [class*='message']") || []);
+    return extractAlternating(nodes, (el, idx) => {
+      const cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
+      if (cls.includes("user")) return "user";
+      if (cls.includes("assistant") || cls.includes("kimi")) return "assistant";
+      return idx % 2 === 0 ? "user" : "assistant";
+    }, domToMd);
+  }
+
   const ADAPTERS = [
     {
       platform: "chatgpt",
@@ -1118,11 +1215,13 @@
       extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
       extractMessages: (domToMd) => {
         const nodes = queryFirst([
-          "[data-testid='user-message'], .font-claude-message, [data-testid='chat-message-content']",
+          "[data-testid='user-message'], [data-testid='assistant-message'], .font-claude-message, [data-testid='chat-message-content']",
           "main [class*='Message'], main article"
         ]);
         return extractAlternating(nodes, (el, idx) => {
-          if (el.matches("[data-testid='user-message']") || (el.className || "").includes("user")) return "user";
+          if (el.matches("[data-testid='user-message']")) return "user";
+          if (el.matches("[data-testid='assistant-message']")) return "assistant";
+          if ((el.className || "").includes("user")) return "user";
           if ((el.className || "").includes("claude")) return "assistant";
           return idx % 2 === 0 ? "user" : "assistant";
         }, domToMd);
@@ -1369,18 +1468,7 @@
       },
       getTitle: () => (document.title || "Grok").replace(/\s*[-|/]\s*Grok$/i, "").trim() || "Grok Conversation",
       extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
-      extractMessages: (domToMd) => {
-        const nodes = queryFirst([
-          "[data-testid='message-bubble'], .message-bubble",
-          "main [class*='message'], main article"
-        ]);
-        return extractAlternating(nodes, (el, idx) => {
-          const cls = ((el.className || "") + " " + (el.getAttribute("data-role") || "")).toLowerCase();
-          if (cls.includes("user") || cls.includes("human") || cls.includes("items-end")) return "user";
-          if (cls.includes("assistant") || cls.includes("grok") || cls.includes("items-start")) return "assistant";
-          return idx % 2 === 0 ? "user" : "assistant";
-        }, domToMd);
-      }
+      extractMessages: (domToMd) => extractGrokMessages(domToMd)
     },
     {
       platform: "deepseek",
@@ -1433,25 +1521,15 @@
       platform: "kimi",
       label: "Kimi",
       supportsBatchSidebarBackup: true,
-      match: (url) => /^https:\/\/(kimi\.moonshot\.cn|(?:www\.)?kimi\.com)\//i.test(url),
+      match: (url) => /^https:\/\/(kimi\.moonshot\.cn|(?:www\.)?kimi\.(?:com|ai))\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/chat\/([a-zA-Z0-9_-]+)/);
         return m ? m[1] : "kimi_" + hashStr(url);
       },
       getTitle: () => (document.title || "Kimi").replace(/\s*[-|]\s*Kimi.*$/i, "").trim() || "Kimi Conversation",
-      extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
-      extractMessages: (domToMd) => {
-        const nodes = queryFirst([
-          "[class*='chat-content-item'], [class*='segment-user'], [class*='segment-assistant']",
-          "main [class*='message']"
-        ]);
-        return extractAlternating(nodes, (el, idx) => {
-          const cls = (el.className || "").toLowerCase();
-          if (cls.includes("user")) return "user";
-          if (cls.includes("assistant") || cls.includes("kimi")) return "assistant";
-          return idx % 2 === 0 ? "user" : "assistant";
-        }, domToMd);
-      }
+      extractSidebarConversationIds: () =>
+        extractSidebarIdsByLinkRegex(/\/chat\/([a-zA-Z0-9_-]+)/, ["nav", "aside", "[class*='sidebar']", "[data-testid='sidebar']"]),
+      extractMessages: (domToMd) => extractKimiMessages(domToMd)
     },
     {
       platform: "copilot",
@@ -1525,6 +1603,8 @@
     extractAiStudioBuildMessages,
     extractMuseMessages,
     extractChatGptMessages,
+    extractGrokMessages,
+    extractKimiMessages,
     extractPlatformMetadata,
     isPageStreaming
   };

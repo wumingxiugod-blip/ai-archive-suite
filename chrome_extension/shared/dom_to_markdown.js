@@ -157,6 +157,36 @@
     // speaker label) are accessibility text, not message content.
     const classTokens = (typeof node.className === "string" ? node.className : "").split(/\s+/);
     if (classTokens.includes("sr-only")) return "";
+    // Kimi per-message action rows ("編輯 複製 分享") inside chat-content-item.
+    if (
+      classTokens.some((t) =>
+        [
+          "segment-user-action-row",
+          "segment-user-actions",
+          "segment-assistant-action-row",
+          "segment-assistant-actions",
+          "segment-assistant-actions-content"
+        ].includes(t)
+      )
+    ) {
+      return "";
+    }
+    // Platform UI chrome inside message nodes (Grok/Claude Dec 2026 DOM):
+    // thought/trace labels and per-message action bars are not content.
+    const testId = (node.getAttribute && node.getAttribute("data-testid")) || "";
+    if (
+      [
+        "conversation-trace-slot",
+        "conversation-trace",
+        "conversation-thought",
+        "conversation-thought-toggle",
+        "user-message-actions",
+        "assistant-message-actions",
+        "response-footer-actions"
+      ].includes(testId)
+    ) {
+      return "";
+    }
     const roleAttr = node.getAttribute ? (node.getAttribute("role") || "").toLowerCase() : "";
     if (["navigation", "banner", "contentinfo", "search", "complementary"].includes(roleAttr)) return "";
 
