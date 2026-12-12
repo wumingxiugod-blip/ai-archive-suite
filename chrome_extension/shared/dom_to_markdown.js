@@ -153,6 +153,10 @@
     const tag = node.tagName.toUpperCase();
     if (IGNORED_TAGS.has(tag)) return "";
     if (node.getAttribute && node.getAttribute("aria-hidden") === "true") return "";
+    // Screen-reader-only labels (e.g. ChatGPT's sr-only "你說：" heading and
+    // speaker label) are accessibility text, not message content.
+    const classTokens = (typeof node.className === "string" ? node.className : "").split(/\s+/);
+    if (classTokens.includes("sr-only")) return "";
     const roleAttr = node.getAttribute ? (node.getAttribute("role") || "").toLowerCase() : "";
     if (["navigation", "banner", "contentinfo", "search", "complementary"].includes(roleAttr)) return "";
 
@@ -166,7 +170,23 @@
       return "";
     }
 
-    if (tag === "BUTTON") return "";
+    if (tag === "BUTTON") {
+      // Generated / uploaded images are often wrapped in a button
+      // (ChatGPT: <button><img alt="產生的圖片 1"></button>); keep the
+      // content image, drop the button chrome around it.
+      if (node.querySelectorAll) {
+        const parts = [];
+        for (const img of Array.from(node.querySelectorAll("img"))) {
+          if (!isContentImage(img)) continue;
+          const src = img.currentSrc || img.src;
+          const alt = (img.alt || "image").replace(/[\[\]]/g, "");
+          images.push({ original_url: src, alt });
+          parts.push(`\n\n![${alt}](${src})\n\n`);
+        }
+        if (parts.length) return parts.join("");
+      }
+      return "";
+    }
 
     // KaTeX annotation preservation
     if (node.classList && node.classList.contains("katex")) {

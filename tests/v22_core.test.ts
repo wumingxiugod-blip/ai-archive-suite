@@ -1287,6 +1287,123 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     }
   });
 
+  it("ChatGPT Dec 2026 DOM: data-conversation-role headings extract user/assistant/image turns when legacy selectors find nothing", () => {
+    // Fake DOM mirroring the live console probe on chatgpt.com/c/<id>:
+    // legacy markers count 0; each message is an sr-only
+    // h4[data-conversation-role] whose parent holds exactly that message;
+    // [data-talvt-turn-state] wraps the user+assistant pair;
+    // generated image is <button><img alt="產生的圖片 1"></button>.
+    const { domToMarkdown } = require("../chrome_extension/shared/dom_to_markdown.js");
+    const fakeText = (text: string): any => ({ nodeType: 3, textContent: text, nodeValue: text, childNodes: [] });
+    const matchSel = (el: any, sel: string): boolean => {
+      const s = sel.trim();
+      if (s.includes(" ") || s.includes("*")) return false;
+      const m = s.match(/^([a-zA-Z][a-zA-Z0-9]*)?(\[([^\]=^*$]+)(?:([\^*$]?=)'([^']*)')?\])?$/);
+      if (!m) return false;
+      if (m[1] && el.tagName !== m[1].toUpperCase()) return false;
+      if (m[3]) {
+        const val = el.getAttribute(m[3]);
+        if (val === null || val === undefined) return false;
+        if (m[4] === "=" && val !== m[5]) return false;
+        if (m[4] === "^=" && !String(val).startsWith(m[5])) return false;
+        if (m[4] === "*=" && !String(val).includes(m[5])) return false;
+      }
+      return true;
+    };
+    const descendants = (el: any): any[] =>
+      (el.childNodes || []).flatMap((c: any) => (c.nodeType === 1 ? [c, ...descendants(c)] : []));
+    const fakeEl = (tag: string, children: any[] = [], attrs: Record<string, string> = {}, className = ""): any => {
+      const el: any = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        childNodes: children,
+        children: children.filter((c: any) => c.nodeType === 1),
+        parentElement: null,
+        className,
+        classList: { contains: (c: string) => className.split(/\s+/).includes(c) },
+        textContent: children.map((c: any) => c.textContent || "").join(""),
+        getAttribute: (name: string) => (name in attrs ? attrs[name] : null),
+        querySelectorAll: (sel: string) =>
+          descendants(el).filter((d: any) => sel.split(",").some((part) => matchSel(d, part))),
+        querySelector: (sel: string) => el.querySelectorAll(sel)[0] || null,
+        closest: (sel: string) => {
+          let n: any = el;
+          while (n) {
+            if (n.nodeType === 1 && matchSel(n, sel)) return n;
+            n = n.parentElement;
+          }
+          return null;
+        },
+      };
+      children.forEach((c: any) => { c.parentElement = el; });
+      return el;
+    };
+    const heading = (role: string, label: string, extra: Record<string, string> = {}) =>
+      fakeEl("h4", [fakeEl("span", [fakeText(label)])], { "data-conversation-role": role, ...extra }, "sr-only m-0 select-none");
+    const img: any = fakeEl("img", [], { alt: "產生的圖片 1" });
+    img.src = "blob:https://chatgpt.com/generated-1";
+    img.currentSrc = img.src;
+    img.alt = "產生的圖片 1";
+    img.naturalWidth = 1254;
+    img.naturalHeight = 1254;
+    const pair1 = fakeEl("div", [
+      fakeEl("div", [
+        fakeEl("div", [heading("user", "你說："), fakeEl("div", [fakeText("你")], {}, "sr-only"), fakeEl("div", [fakeText("你猜猜看")])]),
+        fakeEl("div", [
+          fakeEl("div", [
+            heading("assistant", "ChatGPT 說："),
+            fakeEl("div", [fakeText("ChatGPT")], {}, "sr-only"),
+            fakeEl("div", [fakeEl("p", [fakeText("我先盲猜，不靠標本名稱硬掰：")])]),
+          ], { "data-final-response": "", "data-chatgpt-search-message-ids": "63a05a5c-6db6-4498-9c5a-6d1c68cb6ab0 63a05a5c-6db6-4498-9c5a-6d1c68cb6ab0" }),
+        ]),
+      ], { "data-spacing": "activity" }),
+    ], { "data-talvt-turn-state": "complete" });
+    const pair2 = fakeEl("div", [
+      fakeEl("div", [
+        fakeEl("div", [heading("user", "你說："), fakeEl("div", [fakeText("你")], {}, "sr-only"), fakeEl("div", [fakeText("幫我圈出單層柱狀上皮的位置")])]),
+        fakeEl("div", [
+          heading("assistant", "ChatGPT 說：", { "data-final-response": "" }),
+          fakeEl("div", [fakeText("ChatGPT")], {}, "sr-only"),
+          fakeEl("button", [img]),
+          fakeEl("button", [fakeText("編輯")]),
+        ]),
+      ], { "data-spacing": "activity" }),
+    ], { "data-talvt-turn-state": "complete" });
+    const root = fakeEl("main", [pair1, pair2]);
+    const fakeDoc: any = {
+      title: "判定組織切片",
+      querySelector: (sel: string) => root.querySelector(sel),
+      querySelectorAll: (sel: string) => root.querySelectorAll(sel),
+    };
+
+    const msgs = registry.extractChatGptMessages(domToMarkdown, fakeDoc);
+    assert.equal(msgs.length, 4);
+    assert.deepEqual(msgs.map((m: any) => m.role), ["user", "assistant", "user", "assistant"]);
+    assert.equal(msgs[0].content, "你猜猜看");
+    assert.ok(msgs[1].content.includes("我先盲猜"));
+    assert.ok(!msgs[1].content.includes("ChatGPT 說"));
+    assert.equal(msgs[1].platform_msg_id, "63a05a5c-6db6-4498-9c5a-6d1c68cb6ab0");
+    assert.equal(msgs[2].content, "幫我圈出單層柱狀上皮的位置");
+    assert.equal(msgs[2].attachments.length, 0);
+    assert.equal(msgs[3].attachments.length, 1);
+    assert.equal(msgs[3].attachments[0].alt, "產生的圖片 1");
+    assert.ok(msgs[3].content.includes("![產生的圖片 1](blob:https://chatgpt.com/generated-1)"));
+    assert.ok(!msgs[3].content.includes("編輯"));
+
+    // Legacy DOM still works, and an empty page returns [] instead of crashing.
+    const legacyRoot = fakeEl("main", [
+      fakeEl("div", [fakeText("舊版問題")], { "data-message-author-role": "user" }),
+      fakeEl("div", [fakeText("舊版回答")], { "data-message-author-role": "assistant" }),
+    ]);
+    const legacyDoc: any = {
+      querySelector: (sel: string) => legacyRoot.querySelector(sel),
+      querySelectorAll: (sel: string) => legacyRoot.querySelectorAll(sel),
+    };
+    const legacyMsgs = registry.extractChatGptMessages(domToMarkdown, legacyDoc);
+    assert.deepEqual(legacyMsgs.map((m: any) => m.content), ["舊版問題", "舊版回答"]);
+    assert.deepEqual(registry.extractChatGptMessages(domToMarkdown, { querySelectorAll: () => [] }), []);
+  });
+
   it("v2.3 Security (Stored XSS + URL sanitization + CJK trigram & escaped LIKE search)", async () => {
     const dir = makeTempDir("ai-archive-v23-xss-cjk-");
     const storage = new ArchiveStorage({ archive_dir: dir, save_raw_json: false });

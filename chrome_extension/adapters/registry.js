@@ -68,6 +68,10 @@
 
   function extractPlatformMessageId(node) {
     if (!node || typeof node.getAttribute !== "function") return "";
+    // ChatGPT (Dec 2026 DOM): assistant wrapper carries
+    // data-chatgpt-search-message-ids="<uuid> <uuid>" (duplicated).
+    const chatgptIds = (node.getAttribute("data-chatgpt-search-message-ids") || "").trim();
+    if (chatgptIds) return chatgptIds.split(/\s+/)[0];
     const directAttrs = [
       "data-message-id",
       "data-message-uuid",
@@ -81,9 +85,11 @@
     }
     if (typeof node.querySelector === "function") {
       const inner = node.querySelector(
-        "[data-message-id], [data-message-uuid], [data-turn-id], [data-response-id]"
+        "[data-message-id], [data-message-uuid], [data-turn-id], [data-response-id], [data-chatgpt-search-message-ids]"
       );
       if (inner) {
+        const innerChatgptIds = (inner.getAttribute("data-chatgpt-search-message-ids") || "").trim();
+        if (innerChatgptIds) return innerChatgptIds.split(/\s+/)[0];
         for (const attr of directAttrs) {
           const val = (inner.getAttribute(attr) || "").trim();
           if (val) return val;
@@ -1024,6 +1030,69 @@
       .filter((m) => Boolean(m.content) || (m.attachments && m.attachments.length > 0));
   }
 
+  /**
+   * ChatGPT live conversation extraction.
+   * Observed structure (Dec 2026, live console probe on chatgpt.com/c/<id>):
+   * - The old markers are gone: [data-message-author-role], <article>,
+   *   [data-testid^='conversation-turn'], [data-turn], [data-message-id],
+   *   main section and [role='log'] all count 0.
+   * - Each message has an sr-only <h4 data-conversation-role="user|assistant">
+   *   ("你說：" / "ChatGPT 說："). The heading's parent element holds exactly
+   *   that one message: user parent = heading + user text; assistant text
+   *   parent = div[data-final-response] with heading + reply (and
+   *   data-chatgpt-search-message-ids); assistant image parent = heading +
+   *   generated-image button. Verified by text lengths: user parent +
+   *   assistant parent = the pair container's text length.
+   * - [data-talvt-turn-state] wraps a user+assistant PAIR, not one message,
+   *   so it must not be used as the message node.
+   * - Generated images are <button><img alt="產生的圖片 1"></button>;
+   *   dom_to_markdown extracts content images out of buttons.
+   * Old selectors are tried first for older DOMs still in the wild.
+   */
+  const CHATGPT_HEADING_PREFIX_RE =
+    /^(?:#{1,6}\s*)?(?:你說|ChatGPT 說|You said|ChatGPT said)[:：]?\s*\n+/;
+  const CHATGPT_SPEAKER_LABEL_RE = /^(?:你|ChatGPT|You)\s*\n+/;
+
+  function extractChatGptMessages(domToMd, doc = typeof document !== "undefined" ? document : null) {
+    if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    const legacySelectors = ["[data-message-author-role]", "article[data-testid^='conversation-turn']"];
+    for (const sel of legacySelectors) {
+      const nodes = Array.from(doc.querySelectorAll(sel) || []);
+      if (nodes.length > 0) {
+        return extractAlternating(nodes, (el, idx) => {
+          const attr = el.getAttribute("data-message-author-role");
+          if (attr) return attr === "user" ? "user" : "assistant";
+          const inner = el.querySelector ? el.querySelector("[data-message-author-role]") : null;
+          if (inner) return inner.getAttribute("data-message-author-role") === "user" ? "user" : "assistant";
+          return idx % 2 === 0 ? "user" : "assistant";
+        }, domToMd);
+      }
+    }
+    const headings = Array.from(doc.querySelectorAll("[data-conversation-role]") || []).filter((h) => {
+      const role = (h.getAttribute("data-conversation-role") || "").toLowerCase();
+      return role === "user" || role === "assistant";
+    });
+    const seenNodes = new Set();
+    const messages = [];
+    for (const heading of headings) {
+      const role = heading.getAttribute("data-conversation-role").toLowerCase();
+      const node = heading.parentElement || heading;
+      if (seenNodes.has(node)) continue;
+      seenNodes.add(node);
+      const msg = buildMessageFromNode(node, role, domToMd);
+      if (!msg) continue;
+      // sr-only heading / speaker labels are skipped by dom_to_markdown;
+      // strip them here too in case they reach the markdown as text.
+      msg.content = (msg.content || "")
+        .replace(CHATGPT_HEADING_PREFIX_RE, "")
+        .replace(CHATGPT_SPEAKER_LABEL_RE, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+      if (msg.content || (msg.attachments && msg.attachments.length > 0)) messages.push(msg);
+    }
+    return messages;
+  }
+
   const ADAPTERS = [
     {
       platform: "chatgpt",
@@ -1035,16 +1104,7 @@
       },
       getTitle: () => (document.title || "ChatGPT").replace(/\s*[-|]\s*ChatGPT$/i, "").trim() || "ChatGPT Conversation",
       extractSidebarConversationIds: () => extractSidebarIdsByLinkRegex(/\/c\/([a-zA-Z0-9_-]+)/, ["nav", "aside"]),
-      extractMessages: (domToMd) => {
-        const nodes = queryFirst(["[data-message-author-role]", "article[data-testid^='conversation-turn']"]);
-        return extractAlternating(nodes, (el, idx) => {
-          const attr = el.getAttribute("data-message-author-role");
-          if (attr) return attr === "user" ? "user" : "assistant";
-          const inner = el.querySelector("[data-message-author-role]");
-          if (inner) return inner.getAttribute("data-message-author-role") === "user" ? "user" : "assistant";
-          return idx % 2 === 0 ? "user" : "assistant";
-        }, domToMd);
-      }
+      extractMessages: (domToMd) => extractChatGptMessages(domToMd)
     },
     {
       platform: "claude",
@@ -1464,6 +1524,7 @@
     extractAiStudioMetadata,
     extractAiStudioBuildMessages,
     extractMuseMessages,
+    extractChatGptMessages,
     extractPlatformMetadata,
     isPageStreaming
   };
