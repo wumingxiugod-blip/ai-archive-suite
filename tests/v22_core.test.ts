@@ -1506,6 +1506,25 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       netParser.extractAccountIdFromJson({ data: { email: "c@d.com" } }),
       "c@d.com"
     );
+    // Claude /api/organizations: personal org name carries the email.
+    assert.equal(
+      netParser.extractAccountIdFromJson([
+        { name: "someone@example.com's Organization", uuid: "org-1" },
+      ]),
+      "someone@example.com"
+    );
+    assert.equal(netParser.extractAccountIdFromJson([{ name: "Team Org" }]), "");
+    // Muse /api/auth/check: no email, viewer_id is the identifier;
+    // access_token in the same payload must never be picked up.
+    assert.equal(
+      netParser.extractAccountIdFromJson({
+        ok: true,
+        access_token: "secret-token-value",
+        viewer_id: "viewer-123",
+        outcome: "ok",
+      }),
+      "viewer-123"
+    );
   });
 
   it("AI Studio Build view (/apps/<id>): h3-delimited <main> walk extracts user/model turns when ms-chat-turn selectors find nothing", () => {
