@@ -1,4 +1,4 @@
-# AI Archive Suite v3.1.0 — 完整操作手冊與按鈕功能說明
+# AI Archive Suite v3.2.0 — 完整操作手冊與按鈕功能說明
 
 本指南說明專案內所有啟動腳本、Windows 系統匣選單、Chrome 擴充功能、網頁儀表板（Dashboard）每個按鈕與欄位的功能及操作方式。
 
@@ -17,7 +17,7 @@
 
 ## 二、Windows 系統匣圖示（`tray_daemon.ps1`）
 
-使用 `install_autostart.bat` 或 `start_tray.vbs` 啟動後，工作列右下角（或 `^` 隱藏圖示區）會出現應用程式圖示（提示文字：`AI Archive Suite v3.0 終身封存背景運行中`）。
+使用 `install_autostart.bat` 或 `start_tray.vbs` 啟動後，工作列右下角（或 `^` 隱藏圖示區）會出現應用程式圖示（提示文字：`AI Archive Suite v3.2.0 終身封存背景運行中`）。
 
 ### 滑鼠操作與右鍵選單
 

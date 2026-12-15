@@ -2386,7 +2386,7 @@
           ? `<span class="badge amber" title="已設定外部心跳網址，僅發送空 GET 存活訊號，不含任何私人資料">外部心跳已啟用（會對外連線）</span>`
           : `<span class="badge">純本機模式（外部心跳未啟用）</span>`;
         const extBadge = st.extension_version
-          ? `<span class="acct-pill" title="最低相容版本 v${escapeHtml(st.min_compatible_extension_version || '3.1.0')}">Chrome 擴充 v${escapeHtml(st.extension_version)}</span>`
+          ? `<span class="acct-pill" title="最低相容版本 v${escapeHtml(st.min_compatible_extension_version || '3.2.0')}">Chrome 擴充 v${escapeHtml(st.extension_version)}</span>`
           : `<span class="meta-pill">Chrome 擴充尚未連線</span>`;
         pathBar.innerHTML = `<span>目前封存位置：<code>${escapeHtml(st.archive_dir)}</code></span>${srcBadge}${repoBadge}${hbBadge}${extBadge}`;
       }

@@ -38,6 +38,7 @@ import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
 import { probeSharpAtStartup } from "./src/storage/sharp_loader.ts";
 import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
 import { todayTaipei } from "./src/time.ts";
+import { APP_VERSION } from "./src/version.ts";
 import { createPreChangeSnapshot } from "./src/versioning.ts";
 import { DesktopWatcherManager } from "./src/watchers.ts";
 import { checkIntegrityAsync } from "./src/workers/task_worker.ts";
@@ -49,7 +50,7 @@ import {
 
 export { assertSqliteFts5Available, checkMinimumNodeVersion };
 
-export const APP_VERSION = "3.1.0";
+export { APP_VERSION };
 
 function verifyNodeRuntime(): void {
   const chk = checkMinimumNodeVersion(process.versions.node);
@@ -176,6 +177,7 @@ export function createApp(options?: {
   projectRoot?: string;
   archiveDirSource?: ArchiveDirSource;
   onAfterMigrationPhase1?: () => void | Promise<void>;
+  onShutdownRequest?: () => void;
 }) {
   const configPath = options?.configPath || CONFIG_PATH;
   const loadedMeta = options?.config
@@ -425,6 +427,31 @@ export function createApp(options?: {
   // Chromium MV3 extensions with host_permissions omit Origin on GET, so POST is preferred and GET kept for compatibility
   app.post("/api/auth/token", handleAuthTokenBootstrap);
   app.get("/api/auth/token", handleAuthTokenBootstrap);
+
+  // Graceful shutdown for the tray daemon: token-authenticated and
+  // loopback-only, so a stray web page or LAN client cannot stop the
+  // archive server. The tray waits for health to drop, then falls back
+  // to taskkill /F only if this does not take effect.
+  app.post("/api/shutdown", requireApiToken, (req, res) => {
+    const remote = String(req.socket?.remoteAddress || "");
+    const isLoopbackRemote =
+      remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+    if (!isLoopbackRemote) {
+      res.status(403).json({ detail: "Shutdown is restricted to loopback clients." });
+      return;
+    }
+    res.json({ ok: true, shutting_down: true });
+    if (options?.onShutdownRequest) {
+      // Let the response flush before tearing the server down.
+      setTimeout(() => {
+        try {
+          options.onShutdownRequest?.();
+        } catch {
+          // Shutdown hook must never crash the request path.
+        }
+      }, 50);
+    }
+  });
 
   // ==================== Integrity, Backup & Maintenance (F1, F2, A1, A4, B2, B3) ====================
 
@@ -1212,8 +1239,14 @@ export function createApp(options?: {
       res.status(400).json({ detail: "Missing platform query parameter" });
       return;
     }
-    const ids = storage.listExternalIds(platform, accountId || undefined);
-    res.json({ platform, account_id: accountId || "all", external_ids: ids });
+    const conversations = storage.listExternalConversationMeta(platform, accountId || undefined);
+    res.json({
+      platform,
+      account_id: accountId || "all",
+      // external_ids kept for older extension versions.
+      external_ids: conversations.map((c) => c.external_id),
+      conversations,
+    });
   });
 
   app.get("/api/conversations", requireApiToken, (req, res) => {
@@ -1682,9 +1715,14 @@ export function createApp(options?: {
       ].join("; ")
     );
     const rawHtml = fs.readFileSync(indexHtmlPath, "utf8");
-    const tokenMeta = `<meta name="ai-archive-token" content="${cfg.api_token}" />`;
+    // Never embed the API token in HTML when bound to a non-loopback
+    // address (npm run dev preview on 0.0.0.0): anyone who can reach
+    // the page could otherwise read the token out of the markup.
+    const tokenMeta = strictLoopback
+      ? `<meta name="ai-archive-token" content="${cfg.api_token}" />`
+      : "";
     const injectedHtml = rawHtml
-      .replace("</head>", `  ${tokenMeta}\n</head>`)
+      .replace("</head>", tokenMeta ? `  ${tokenMeta}\n</head>` : "</head>")
       .replace("<script>", `<script nonce="${nonce}">`);
     res.type("text/html; charset=utf-8").send(injectedHtml);
   });
@@ -1706,6 +1744,37 @@ if (isDirectEntry) {
   const { config: cfg, archive_dir_source: archiveDirSource } = loadConfigWithMeta(CONFIG_PATH);
   const host = process.env.HOST || cfg.host || "127.0.0.1";
   const port = Number(process.env.PORT || cfg.port || 18765);
+  let httpServer: ReturnType<typeof app.listen> | null = null;
+  let shuttingDown = false;
+  const gracefulShutdown = (reason: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[AI Archive] 收到關閉訊號 (${reason})，停止接受新連線並等待進行中寫入完成...`);
+    // Hard deadline: never hang forever on a stuck connection; the tray
+    // falls back to taskkill /F after its own wait, this is the last line.
+    const forceTimer = setTimeout(() => {
+      console.error("[AI Archive] 優雅關閉逾時，強制結束。");
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+    try { scheduler.stop(); } catch { /* ignore */ }
+    try { watcher.stop(); } catch { /* ignore */ }
+    try { inboxWatcher.stop(); } catch { /* ignore */ }
+    const finish = () => {
+      try { storage.close(); } catch { /* ignore */ }
+      clearTimeout(forceTimer);
+      console.log("[AI Archive] 已優雅關閉。");
+      process.exit(0);
+    };
+    if (httpServer) {
+      httpServer.close(() => finish());
+      // Drop idle keep-alive sockets so close() is not blocked by them;
+      // in-flight requests still run to completion.
+      httpServer.closeIdleConnections?.();
+    } else {
+      finish();
+    }
+  };
   const { app, storage, watcher, scheduler, inboxWatcher } = createApp({
     config: cfg,
     configPath: CONFIG_PATH,
@@ -1713,7 +1782,10 @@ if (isDirectEntry) {
     host,
     port,
     strictLoopback: isLoopbackHost(host),
+    onShutdownRequest: () => gracefulShutdown("POST /api/shutdown"),
   });
+  process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+  process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 
   if (cfg.desktop_watch_enabled && cfg.watch_desktop_apps) {
     watcher.start();
@@ -1722,7 +1794,7 @@ if (isDirectEntry) {
   scheduler.start();
   probeSharpAtStartup(); // 啟動時探測一次，sharp_unavailable 警示不必等到第一張圖片
 
-  app.listen(port, host, () => {
+  httpServer = app.listen(port, host, () => {
     console.log("=".repeat(64));
     console.log(`AI Archive Suite v${APP_VERSION}（終身封存版 · Node.js + SQLite）已啟動！`);
     console.log(`儀表板網址：http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`);

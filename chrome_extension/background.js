@@ -14,9 +14,9 @@ const MAX_QUEUE_ITEMS = 500;
 
 function getExtensionVersion() {
   try {
-    return String((chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "3.1.0");
+    return String((chrome.runtime.getManifest && chrome.runtime.getManifest().version) || "3.2.0");
   } catch (_) {
-    return "3.1.0";
+    return "3.2.0";
   }
 }
 
@@ -469,8 +469,14 @@ if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage)
       const accountId = encodeURIComponent(String(msg.account_id || ""));
       const qs = accountId ? `?platform=${platform}&account_id=${accountId}` : `?platform=${platform}`;
       getJsonFromDaemon(`/api/conversations/external-ids${qs}`)
-        .then((res) => sendResponse({ ok: true, external_ids: Array.isArray(res && res.external_ids) ? res.external_ids : [] }))
-        .catch((err) => sendResponse({ ok: false, external_ids: [], error: String(err) }));
+        .then((res) =>
+          sendResponse({
+            ok: true,
+            external_ids: Array.isArray(res && res.external_ids) ? res.external_ids : [],
+            conversations: Array.isArray(res && res.conversations) ? res.conversations : []
+          })
+        )
+        .catch((err) => sendResponse({ ok: false, external_ids: [], conversations: [], error: String(err) }));
       return true;
     }
   });

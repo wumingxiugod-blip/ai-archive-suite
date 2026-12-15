@@ -67,6 +67,7 @@ import {
   sniffMimeFromBytes,
   stripSnippetSentinels,
   utcNowIso,
+  writeFileAtomic,
 } from "./utils.ts";
 
 export class ArchiveStorage {
@@ -312,7 +313,7 @@ export class ArchiveStorage {
           new_content: String(r.new_content || ""),
         } satisfies PersistedAuditEvent)
       );
-      fs.writeFileSync(this.audit_log_path, `${lines.join("\n")}\n`, "utf8");
+      writeFileAtomic(this.audit_log_path, `${lines.join("\n")}\n`);
     } catch {
       // Non-fatal if archive_dir is temporarily read-only
     }
@@ -459,7 +460,7 @@ export class ArchiveStorage {
                 fs.mkdirSync(thumbsDir, { recursive: true });
                 const thumbFile = path.join(thumbsDir, `${digest}.webp`);
                 if (!fs.existsSync(thumbFile)) {
-                  fs.writeFileSync(thumbFile, webpBuf);
+                  writeFileAtomic(thumbFile, webpBuf);
                 }
                 thumbRelpath = `_assets/thumbs/${digest}.webp`;
               }
@@ -479,7 +480,7 @@ export class ArchiveStorage {
     fs.mkdirSync(subdir, { recursive: true });
     const outFile = path.join(subdir, `${digest}${ext}`);
     if (!fs.existsSync(outFile)) {
-      fs.writeFileSync(outFile, storedBytes);
+      writeFileAtomic(outFile, storedBytes);
     }
 
     const relpath = `_assets/${digest.slice(0, 2)}/${digest}${ext}`;
@@ -2163,6 +2164,10 @@ export class ArchiveStorage {
 
   listExternalIds(platform: string, accountId?: string): string[] {
     return corpusAnalytics.listExternalIds(this.getCtx(), platform, accountId);
+  }
+
+  listExternalConversationMeta(platform: string, accountId?: string) {
+    return corpusAnalytics.listExternalConversationMeta(this.getCtx(), platform, accountId);
   }
 
   mergeConversations(sourceId: number, targetId: number) {

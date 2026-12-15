@@ -16,6 +16,10 @@
   const FIRST_SEEN_STORAGE_KEY = "messageFirstSeenCache";
   const MAX_FIRST_SEEN_KEYS = 2000;
   const SIDEBAR_RECONCILE_INTERVAL_MS = 45000;
+  // Batch backup: always re-capture this many most-recent sidebar items
+  // even when already archived, so conversations continued on another
+  // device do not stay stale forever (sidebars are recency-ordered).
+  const BATCH_RECENT_RECHECK_COUNT = 10;
 
   let debounceTimer = null;
   let lastUrl = typeof location !== "undefined" ? location.href : "";
@@ -853,7 +857,8 @@
     } catch (_) {}
   }
 
-  async function fetchArchivedExternalIdsSet(platform, accountId) {
+  async function fetchArchivedConversationMeta(platform, accountId) {
+    const meta = new Map();
     try {
       if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.sendMessage) {
         const res = await chrome.runtime.sendMessage({
@@ -861,12 +866,169 @@
           platform,
           account_id: accountId
         });
+        if (res && res.ok && Array.isArray(res.conversations)) {
+          for (const c of res.conversations) {
+            if (c && c.external_id) {
+              meta.set(String(c.external_id), {
+                message_count: Number(c.message_count ?? 0),
+                updated_at: String(c.updated_at || "")
+              });
+            }
+          }
+          return meta;
+        }
+        // Older daemon: id list only, no counts/timestamps.
         if (res && res.ok && Array.isArray(res.external_ids)) {
-          return new Set(res.external_ids.map((x) => String(x)));
+          for (const id of res.external_ids) {
+            meta.set(String(id), { message_count: 0, updated_at: "" });
+          }
         }
       }
     } catch (_) {}
-    return new Set();
+    return meta;
+  }
+
+  /**
+   * Decide whether an archived sidebar item can be skipped.
+   * - Not archived -> capture.
+   * - Sidebar exposes message count / updated time and it is newer or
+   *   longer than the archive -> capture (continued elsewhere).
+   * - Sidebar exposes count/time and archive is at least as new -> skip.
+   * - No comparable metadata (the common case): re-capture the most
+   *   recent `recentRecheckCount` items, skip the rest.
+   */
+  function decideBatchSkip({ index, item, archivedMeta, recentRecheckCount = BATCH_RECENT_RECHECK_COUNT }) {
+    if (!archivedMeta) return { skip: false, reason: "not_archived" };
+    const itemCount =
+      item && typeof item.messageCount === "number" ? item.messageCount : null;
+    if (itemCount !== null && archivedMeta.message_count > 0) {
+      return itemCount > archivedMeta.message_count
+        ? { skip: false, reason: "message_count_grew" }
+        : { skip: true, reason: "message_count_unchanged" };
+    }
+    const itemUpdated = item && item.updatedAt ? Date.parse(item.updatedAt) : NaN;
+    const archivedUpdated = archivedMeta.updated_at
+      ? Date.parse(archivedMeta.updated_at)
+      : NaN;
+    if (Number.isFinite(itemUpdated) && Number.isFinite(archivedUpdated)) {
+      return itemUpdated > archivedUpdated
+        ? { skip: false, reason: "updated_elsewhere" }
+        : { skip: true, reason: "not_updated_since_archive" };
+    }
+    if (index < recentRecheckCount) {
+      return { skip: false, reason: "recent_recheck" };
+    }
+    return { skip: true, reason: "archived_not_recent" };
+  }
+
+  function findSidebarScrollBox(doc, platform, firstItemEl) {
+    const isScrollable = (el) =>
+      el &&
+      typeof el.scrollHeight === "number" &&
+      typeof el.clientHeight === "number" &&
+      el.scrollHeight > el.clientHeight + 40;
+    let cur = firstItemEl || null;
+    while (cur && cur !== doc.body) {
+      if (isScrollable(cur)) return cur;
+      cur = cur.parentElement;
+    }
+    const scopes = doc.querySelectorAll(
+      "[role='dialog'], nav, aside, [class*='sidebar'], [data-testid='sidebar']"
+    );
+    for (const scope of scopes || []) {
+      if (isScrollable(scope)) return scope;
+      const inner = scope.querySelectorAll ? scope.querySelectorAll("div, ul") : [];
+      for (const el of inner || []) {
+        if (isScrollable(el)) return el;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Scroll the sidebar (or Muse switcher dialog) to load more history
+   * items before batch backup, unioning items seen at each step (some
+   * sidebars virtualize and unmount off-screen rows). Bounded by step
+   * count and wall time; stops when no new items appear.
+   */
+  async function scrollSidebarToLoadMore(platform, doc, collectFn, options = {}) {
+    const maxSteps = options.maxSteps ?? 20;
+    const maxMs = options.maxMs ?? 8000;
+    const startedAt = Date.now();
+    const byKey = new Map();
+    const merge = (list) => {
+      let added = 0;
+      for (const item of list || []) {
+        const key = item.key || item.externalId || item.href || item.label;
+        if (!key) continue;
+        if (!byKey.has(key)) added++;
+        byKey.set(key, item);
+      }
+      return added;
+    };
+    let items = collectFn();
+    merge(items);
+    if (!items.length) return [];
+    const scrollBox =
+      platform === "google_ai"
+        ? findGoogleAiSidebarScrollBox(doc)
+        : findSidebarScrollBox(doc, platform, items[0] && items[0].el);
+    if (!scrollBox) return Array.from(byKey.values());
+    let stagnantRounds = 0;
+    for (let step = 0; step < maxSteps && Date.now() - startedAt < maxMs; step++) {
+      const beforeTop = scrollBox.scrollTop || 0;
+      // Step by most of a viewport instead of jumping to the bottom:
+      // virtualized sidebars only render the visible window, so a jump
+      // would skip the middle items entirely.
+      const stepPx =
+        scrollBox.clientHeight > 0 ? Math.floor(scrollBox.clientHeight * 0.8) : 400;
+      scrollBox.scrollTop = beforeTop + stepPx;
+      await new Promise((r) => setTimeout(r, 300));
+      const added = merge(collectFn());
+      const moved = (scrollBox.scrollTop || 0) > beforeTop;
+      if (added === 0 && !moved) {
+        stagnantRounds++;
+        if (stagnantRounds >= 2) break;
+      } else if (added === 0) {
+        stagnantRounds++;
+        if (stagnantRounds >= 3) break;
+      } else {
+        stagnantRounds = 0;
+      }
+      if (batchAbortRequested) break;
+    }
+    // Return to the top so re-finding the first items works and the
+    // user is not left scrolled to the bottom of their history.
+    try { scrollBox.scrollTop = 0; } catch (_) {}
+    await new Promise((r) => setTimeout(r, 200));
+    merge(collectFn());
+    return Array.from(byKey.values());
+  }
+
+  async function findLiveSidebarItem(platform, doc, item, collectFn) {
+    const matchInCurrent = () => {
+      const fresh = collectFn();
+      const found = fresh.find(
+        (x) => (item.key && x.key === item.key) || (item.href && x.href === item.href)
+      );
+      return found ? found.el : null;
+    };
+    let target = matchInCurrent();
+    if (target) return target;
+    if (item.el && item.el.isConnected) return item.el;
+    const scrollBox = findSidebarScrollBox(doc, platform, null);
+    if (scrollBox) {
+      for (let step = 0; step < 20; step++) {
+        const beforeTop = scrollBox.scrollTop || 0;
+        scrollBox.scrollTop = beforeTop + Math.max(300, (scrollBox.clientHeight || 600) - 80);
+        await new Promise((r) => setTimeout(r, 220));
+        target = matchInCurrent();
+        if (target) return target;
+        if ((scrollBox.scrollTop || 0) <= beforeTop) break;
+        if (batchAbortRequested) break;
+      }
+    }
+    return null;
   }
 
   function resolveSidebarItemExternalId(platform, item) {
@@ -900,19 +1062,29 @@
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
     const incrementalOnly = options.incrementalOnly !== false;
-    let items = [];
+    const recentRecheckCount =
+      typeof options.recentRecheckCount === "number"
+        ? Math.max(0, options.recentRecheckCount)
+        : BATCH_RECENT_RECHECK_COUNT;
+    const collectItems = () => {
+      if (adapter.platform === "google_ai") return collectGoogleAiSidebarThreads(document);
+      if (
+        window.AIArchiveAdapters &&
+        typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
+      ) {
+        return window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document);
+      }
+      return [];
+    };
     if (adapter.platform === "google_ai") {
       await ensureGoogleAiSidebarOpen(document);
-      items = collectGoogleAiSidebarThreads(document);
     } else if (adapter.platform === "muse") {
       await ensureMuseChatSwitcherOpen(document);
-      items = window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document);
-    } else if (
-      window.AIArchiveAdapters &&
-      typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
-    ) {
-      items = window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document);
     }
+    // Scroll-load the sidebar first so items below the fold are included.
+    batchAbortRequested = false;
+    const items = await scrollSidebarToLoadMore(adapter.platform, document, collectItems);
+    const sidebarLoadedCount = items.length;
 
     if (!items.length) {
       return {
@@ -923,7 +1095,10 @@
 
     batchRunning = true;
     batchAbortRequested = false;
-    const archivedSet = incrementalOnly ? await fetchArchivedExternalIdsSet(adapter.platform, accountId) : new Set();
+    const archivedMeta = incrementalOnly
+      ? await fetchArchivedConversationMeta(adapter.platform, accountId)
+      : new Map();
+    const capturedThisRun = new Set();
     const succeeded = [];
     const skipped = [];
     const failed = [];
@@ -942,7 +1117,20 @@
         }
 
         const expectedExternalId = resolveSidebarItemExternalId(adapter.platform, item);
-        if (incrementalOnly && expectedExternalId && archivedSet.has(expectedExternalId)) {
+        const preDecision =
+          incrementalOnly && expectedExternalId
+            ? decideBatchSkip({
+                index: i,
+                item,
+                archivedMeta: capturedThisRun.has(expectedExternalId)
+                  ? { message_count: 0, updated_at: "" }
+                  : archivedMeta.get(expectedExternalId),
+                recentRecheckCount: capturedThisRun.has(expectedExternalId)
+                  ? 0
+                  : recentRecheckCount
+              })
+            : { skip: false };
+        if (preDecision.skip) {
           skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
           emitBatchProgress({
             platform: adapter.platform,
@@ -978,14 +1166,7 @@
             if (adapter.platform === "muse") {
               await ensureMuseChatSwitcherOpen(document);
             }
-            const freshItems =
-              window.AIArchiveAdapters && typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
-                ? window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document)
-                : [];
-            const matched = freshItems.find(
-              (x) => (item.key && x.key === item.key) || (item.href && x.href === item.href)
-            );
-            targetEl = (matched && matched.el) || (item.el && item.el.isConnected ? item.el : null);
+            targetEl = await findLiveSidebarItem(adapter.platform, document, item, collectItems);
           }
 
           if (!targetEl) {
@@ -1015,7 +1196,19 @@
           // skip can only be decided after navigation, from the URL id.
           if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse" || adapter.platform === "grok")) {
             const currentExternalId = adapter.getConversationId(location.href);
-            if (currentExternalId && archivedSet.has(currentExternalId)) {
+            const postDecision = currentExternalId
+              ? decideBatchSkip({
+                  index: i,
+                  item,
+                  archivedMeta: capturedThisRun.has(currentExternalId)
+                    ? { message_count: 0, updated_at: "" }
+                    : archivedMeta.get(currentExternalId),
+                  recentRecheckCount: capturedThisRun.has(currentExternalId)
+                    ? 0
+                    : recentRecheckCount
+                })
+              : { skip: false };
+            if (postDecision.skip) {
               skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
               continue;
             }
@@ -1028,10 +1221,10 @@
               skipped.push({ label: item.label, reason: (res.result && res.result.reason) || "backend_skipped" });
             } else {
               succeeded.push({ label: item.label, status: st });
-              if (expectedExternalId) archivedSet.add(expectedExternalId);
+              if (expectedExternalId) capturedThisRun.add(expectedExternalId);
               if (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse" || adapter.platform === "grok") {
                 const currentExternalId = adapter.getConversationId(location.href);
-                if (currentExternalId) archivedSet.add(currentExternalId);
+                if (currentExternalId) capturedThisRun.add(currentExternalId);
               }
             }
           } else {
@@ -1048,12 +1241,13 @@
       }
 
       const summaryPrefix = aborted ? "⏹ 已中止批次" : "✓ 批次完成";
-      const summaryText = `${summaryPrefix}：成功 ${succeeded.length}、略過 ${skipped.length}、失敗 ${failed.length}（${accountId}）`;
+      const summaryText = `${summaryPrefix}：側欄共載入 ${sidebarLoadedCount} 筆，成功 ${succeeded.length}、略過 ${skipped.length}、失敗 ${failed.length}（${accountId}）`;
       showSavedToast(summaryText, aborted || failed.length ? "#b45309" : "#15803d");
       emitBatchProgress({
         platform: adapter.platform,
         current: items.length,
         total: items.length,
+        sidebarLoadedCount,
         label: summaryText,
         saved: succeeded.length,
         skipped: skipped.length,
@@ -1065,6 +1259,7 @@
         aborted,
         platform: adapter.platform,
         total: items.length,
+        sidebarLoadedCount,
         saved: succeeded.length,
         skippedCount: skipped.length,
         failedCount: failed.length,
@@ -1178,7 +1373,10 @@
       finalizeMessageAttachments,
       isExcludedTarget,
       resolveAccountInfo,
-      extractAccountFromProbeJson
+      extractAccountFromProbeJson,
+      decideBatchSkip,
+      scrollSidebarToLoadMore,
+      BATCH_RECENT_RECHECK_COUNT
     };
   }
 })(typeof window !== "undefined" ? window : globalThis);

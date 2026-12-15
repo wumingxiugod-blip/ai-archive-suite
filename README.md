@@ -1,10 +1,10 @@
-# AI Archive Suite v3.1.0 — 終身封存版（本機全平台個人對話資料庫）
+# AI Archive Suite v3.2.0 — 終身封存版（本機全平台個人對話資料庫）
 
 一套為數十年後仍可完整閱讀與獨立重建而設計的本機優先（Local-First）跨平台個人知識與對話封存系統：結合 **Node.js 22 內建 SQLite + FTS5 全文檢索**、**人類可讀 Markdown / `raw.json` 雙軌寫碟與零依賴重建**、**零伺服器離線閱讀器 (`offline_viewer.html`)**、**原圖原位元保真 (`keep_original_images`)**、**原始匯出檔唯讀保險庫 (`_imports_raw/`) 與一鍵重解析**、**串流異地備份與定期 SHA-256／解密驗證**、**本機唯讀 MCP Server**、**只增不刪事件日誌（Audit Log）**、**桌面端 AI 與個人筆記資料夾監控**，以及 **Chrome 擴充功能即時側錄**。
 
 ---
 
-## v3.1.0 終身封存版核心特色（含 v3.0.0 全能力＋規模與生態升級）
+## v3.2.0 終身封存版核心特色（含 v3.1.0 全能力＋Muse 支援、批次備份補漏與資料安全強化）
 
 ### 1. 檔案保真、零依賴重建、大檔匯入與保險庫重解析
 - **從資料夾完整重建資料庫（Worker 背景執行）**：就算 `archive.db` 損毀或遺失，只要保留 `AI_Archive/` 資料夾即可透過 `npm run rebuild-db` 完整重建 SQLite、FTS5 索引與使用者人工標註（優先讀 `raw.json`，無 `raw.json` 時自動降級解析 `conversation.md`，並從 `_user_metadata/life_stages.json` 與 `people.json` 保留原 ID 還原人生階段、人物與別名）。系統並透過 `worker_threads` 在背景執行定期完整性檢查與臨時 DB 重建比對驗證，不阻塞擴充側錄。
@@ -44,10 +44,11 @@
 ---
 
 ## 支援平台
-- **Chrome 擴充即時側錄（10 大 Web AI＋自動多帳號偵測＋增量側欄批次備份）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50`)、Google AI Studio（含系統指令／模型／參數）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot。
+- **Chrome 擴充即時側錄（11 大 Web AI＋自動多帳號偵測＋增量側欄批次備份）**：ChatGPT、Claude、Gemini、Google AI Mode (`udm=50`)、Google AI Studio（含系統指令／模型／參數）、Grok、DeepSeek、Qwen、Kimi、Microsoft Copilot、Muse（含主聊天室與副聊天室）。
+- **側欄批次備份支援平台**：ChatGPT、Claude、Grok、Kimi、Qwen、Muse、Google AI Mode。批次前會自動捲動側欄載入更多歷史項目，結尾顯示「側欄共載入 N 筆」；增量模式會重抓最近 10 篇已封存對話，避免在手機或別台電腦接續的對話永遠不更新。
 - **桌面端與筆記監控**：Cursor、Antigravity、Codex、VS Code Copilot，以及自訂本地筆記資料夾（`.md` / `.txt` / `.docx`）。
 - **LINE 本機媒體自動備份（opt-in）**：增量備份電腦版 LINE `Data`+`Cache` 的明文圖片/影片/語音（檔頭判斷）、`.eimg` 加密縮圖冷備份與 `.edb` 資料庫快照，sha256 去重；手機媒體可經 adb 拉取。`config.json` 設 `line_backup_enabled: true`、`line_backup_dest`（預設 `<archive_dir>/_line_backup`）後由維護排程定期執行，或 `POST /api/line-backup/scan` 手動觸發（`{"adb":true}` 拉手機、`{"dry_run":true}` 只統計）。獨立腳本版在 `scripts/line_backup.py`。注意：LINE 官方雲端備份與 `.eimg`/`.edb` 為加密格式，冷備份僅保存原檔、不能直接開啟。
-- **官方備份匯入（支援百 MB～4 GB 檔案）**：ChatGPT（含分支與引用）、Claude、DeepSeek、Grok、Qwen、Kimi、Google Takeout（含 Google Calendar `.ics`）、Meta (Instagram / Facebook / Messenger 完整分離與活動檔)、Discord（官方包與 Exporter 合併保護）、LINE (`.txt` 時間窗續接)、Chrome History、AI Archive `raw.json`。
+- **官方備份匯入（支援百 MB～4 GB 檔案）**：ChatGPT（含分支與引用）、Claude、DeepSeek、Grok、Qwen、Kimi、Muse（manifest / ZIP / JSON / TXT 匯出）、Google Takeout（含 Google Calendar `.ics`）、Meta (Instagram / Facebook / Messenger 完整分離與活動檔)、Discord（官方包與 Exporter 合併保護）、LINE (`.txt` 時間窗續接)、Chrome History、AI Archive `raw.json`。
 
 ---
 
