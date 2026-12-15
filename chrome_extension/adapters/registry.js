@@ -627,6 +627,47 @@
 
   function collectSidebarHistoryItems(platform, doc = typeof document !== "undefined" ? document : null) {
     if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    if (platform === "muse") {
+      // Muse (Dec 15 2026 probe): the chat list lives in a dialog opened
+      // by [data-testid="hatch-chat-switcher-trigger"]; rows are
+      // div[data-testid="hatch-thread-row"][role="button"] with no href
+      // or id, textContent = title + relative time ("傳訊給鄭承岡並自我介紹12h",
+      // "查看最新 Gmail週日", main chat row "主要聊天室2h"). Like Qwen,
+      // items carry no externalId: batch clicks each row and resolves
+      // the id from the URL after navigation (/thread/<uuid>, or / for
+      // the main chat). Key is title (relative-time suffix stripped,
+      // it changes while the batch runs) + occurrence index.
+      const rowEls = Array.from(
+        doc.querySelectorAll('[data-testid="hatch-thread-row"]') || []
+      );
+      const items = [];
+      const labelCounts = new Map();
+      for (const el of rowEls) {
+        if (el.getAttribute && el.getAttribute("aria-hidden") === "true") continue;
+        if (typeof el.closest === "function" && el.closest("[inert], [aria-hidden='true']")) continue;
+        if (typeof el.getBoundingClientRect === "function") {
+          const rect = el.getBoundingClientRect();
+          if (rect && (rect.width === 0 || rect.height === 0)) continue;
+        }
+        const raw = (el.textContent || "").replace(/\s+/g, " ").trim();
+        const label = raw
+          .replace(/(?:\d+[smhd]|\d+\s*(?:分鐘|小時|天|週|個月|年)前?|週[一二三四五六日天]|昨天|今天|剛剛)$/, "")
+          .trim()
+          .slice(0, 80);
+        if (!label) continue;
+        const occurrence = labelCounts.get(label) || 0;
+        labelCounts.set(label, occurrence + 1);
+        items.push({
+          el,
+          label,
+          href: "",
+          threadId: "",
+          externalId: "",
+          key: `muse:${label}#${occurrence}`
+        });
+      }
+      return items;
+    }
     const configByPlatform = {
       qwen: {
         selectors: [
@@ -1022,48 +1063,105 @@
 
   /**
    * Muse (muse.ai) live conversation extraction.
-   * Observed structure (Dec 2026, live console probe on /thread/<uuid>):
+   * Observed structure (Dec 2026 live console probes, main chat on
+   * muse.ai/ and side chats on /thread/<uuid>):
    * - No shadow DOM hiding turns, no iframes, no message data-testid /
    *   data-message-id / data-turn-id, no <article> turns.
-   * - Turns are the direct children of the [role="log"] container:
-   *   <div class="flex flex-col gap-2"> per turn, plus date dividers
-   *   (<div class="pt-10 pb-4 text-center">, e.g. "12月10日 下午4:09").
-   * - Role is in the text itself: user turns start with "用戶訊息：",
-   *   assistant turns with "助理訊息：" (English UI: "User message:" /
-   *   "Assistant message:"). The prefix is stripped from saved content.
+   * - Messages are direct children of the [role="log"] container
+   *   (<div class="flex flex-col gap-2"> each), plus date dividers
+   *   (<div class="pt-10 pb-4 text-center"> / "py-4 text-center").
+   * - Each message renders in ONE of two forms depending on the
+   *   virtualised viewport window:
+   *   a) sr-only form: empty div.opacity-0 plus
+   *      span.sr-only.whitespace-pre holding the full text prefixed
+   *      "用戶訊息：" / "助理訊息：" (English: "User message:" /
+   *      "Assistant message:"). domToMd skips sr-only subtrees, so
+   *      these convert to "" — taking only prefix turns (the original
+   *      adapter) failed side chats with
+   *      no_messages_or_attachments_found, and silently dropped
+   *      whichever main-chat turns were in visible form.
+   *   b) visible form: div.opacity-100 wrapping the bubble; user
+   *      bubbles are right-aligned (group/msg ... ms-auto items-end)
+   *      and their text starts with "你：", assistant bubbles have no
+   *      label. Attachment cards are their own log child.
+   * - So extraction walks ALL log children in order: prefix turns use
+   *   the sr-only text (plain text), visible bubbles go through
+   *   domToMd (Markdown / images / file cards), date dividers and
+   *   empty placeholders are skipped, and an adjacent visible+sr-only
+   *   pair with identical role+content is de-duplicated in case both
+   *   forms of one message are ever rendered together.
    * - document.title is generic ("聊天室 — Muse"), so the title comes
    *   from the first user turn instead.
    * - Content may contain [[hatch_widget:...]] UI tokens; strip them.
    * - No per-turn timestamps in the DOM; capture time is used.
    */
   const MUSE_TURN_PREFIX_RE = /^(用戶訊息|助理訊息|User message|Assistant message)[:：]\s*/;
+  const MUSE_VISIBLE_USER_RE = /^(你|You)[:：]\s*/;
   const MUSE_WIDGET_RE = /\[\[hatch_widget:[^\]]+\]\]/g;
 
   function extractMuseMessages(domToMd, doc = typeof document !== "undefined" ? document : null) {
     if (!doc || typeof doc.querySelector !== "function") return [];
     const log = doc.querySelector('[role="log"]');
     if (!log) return [];
-    const turns = Array.from(log.children || []).filter((el) => {
+    const cleanMuseText = (raw) =>
+      String(raw || "")
+        .replace(MUSE_WIDGET_RE, "")
+        .replace(MUSE_TURN_PREFIX_RE, "")
+        .replace(/\n{3,}/g, "\n\n")
+        .trim();
+    const messages = [];
+    let lastForm = "";
+    for (const el of Array.from(log.children || [])) {
       const t = (el.textContent || "").trim();
-      return /^(用戶訊息|助理訊息|User message|Assistant message)[:：]/.test(t);
-    });
-    if (!turns.length) return [];
-    const messages = extractAlternating(turns, (el) => {
-      const t = (el.textContent || "").trim();
-      return /^(用戶訊息|User message)[:：]/.test(t) ? "user" : "assistant";
-    }, domToMd);
-    return messages
-      .map((m) => {
-        const content = (m.content || "")
-          .replace(MUSE_WIDGET_RE, "")
-          .replace(MUSE_TURN_PREFIX_RE, "")
-          .replace(/\n{3,}/g, "\n\n")
-          .trim();
-        const out = { ...m, content };
-        if (out.role === "assistant" && !out.model_name) out.model_name = "Muse";
-        return out;
-      })
-      .filter((m) => Boolean(m.content) || (m.attachments && m.attachments.length > 0));
+      const cls = typeof el.className === "string" ? el.className : "";
+      if (/\btext-center\b/.test(cls)) continue; // date divider
+      const prefixMatch = t.match(/^(用戶訊息|助理訊息|User message|Assistant message)[:：]/);
+      let role;
+      let form;
+      if (prefixMatch) {
+        form = "sr";
+        role = /^(用戶訊息|User message)$/.test(prefixMatch[1]) ? "user" : "assistant";
+      } else {
+        form = "visible";
+        const html = typeof el.innerHTML === "string" ? el.innerHTML : "";
+        role =
+          MUSE_VISIBLE_USER_RE.test(t) || html.includes("ms-auto") ? "user" : "assistant";
+      }
+      const msg = buildMessageFromNode(el, role, domToMd);
+      let content = cleanMuseText(msg ? msg.content : "");
+      if (form === "visible") content = content.replace(MUSE_VISIBLE_USER_RE, "").trim();
+      const attachments = (msg && msg.attachments) || [];
+      if (!content && !attachments.length) {
+        // sr-only form (domToMd skips it) or a visible bubble domToMd
+        // could not convert: fall back to the plain text.
+        const srEl =
+          el.querySelector && typeof el.querySelector === "function"
+            ? el.querySelector(".sr-only")
+            : null;
+        content = cleanMuseText(srEl ? srEl.textContent : t).replace(
+          MUSE_VISIBLE_USER_RE,
+          ""
+        ).trim();
+      }
+      if (!content && !attachments.length) continue;
+      const prev = messages[messages.length - 1];
+      if (
+        prev &&
+        lastForm &&
+        lastForm !== form &&
+        prev.role === role &&
+        prev.content === content &&
+        !(prev.attachments && prev.attachments.length) &&
+        !attachments.length
+      ) {
+        continue; // same message rendered in both forms
+      }
+      const out = { ...(msg || { role, attachments }), role, content, attachments };
+      if (out.role === "assistant" && !out.model_name) out.model_name = "Muse";
+      messages.push(out);
+      lastForm = form;
+    }
+    return messages;
   }
 
   /**
@@ -1595,7 +1693,16 @@
       match: (url) => /^https:\/\/muse\.ai\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/thread\/([a-zA-Z0-9_-]+)/);
-        return m ? m[1] : "muse_" + hashStr(url);
+        if (m) return m[1];
+        // Main chat lives on muse.ai/ (sometimes with query params such
+        // as ?activation_view=setup); hash origin+path only so the id
+        // stays stable across query-string variants.
+        try {
+          const u = new URL(url);
+          return "muse_" + hashStr(u.origin + u.pathname);
+        } catch (_) {
+          return "muse_" + hashStr(url);
+        }
       },
       getTitle: (extractedMessages) => {
         const firstUser = (extractedMessages || []).find(
@@ -1607,6 +1714,7 @@
         }
         return "Muse Conversation";
       },
+      supportsBatchSidebarBackup: true,
       sidebarSelectors: ["nav", "aside"],
       extractSidebarConversationIds: (doc) =>
         extractSidebarIdsByLinkRegex(/\/thread\/([a-zA-Z0-9_-]+)/, ["nav", "aside"], doc),

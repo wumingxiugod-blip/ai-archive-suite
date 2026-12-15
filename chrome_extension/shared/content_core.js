@@ -688,6 +688,29 @@
     return collectGoogleAiSidebarThreads(doc).length > 0;
   }
 
+  // Muse chat list is a dialog behind the chat switcher trigger; rows
+  // ([data-testid="hatch-thread-row"]) only exist while it is open, and
+  // clicking a row navigates and closes it, so batch re-opens it
+  // before collecting / re-finding each row.
+  async function ensureMuseChatSwitcherOpen(doc = document, maxWaitMs = 2500) {
+    const rowCount = () =>
+      window.AIArchiveAdapters && typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
+        ? window.AIArchiveAdapters.collectSidebarHistoryItems("muse", doc).length
+        : 0;
+    if (rowCount() > 0) return true;
+    const trigger = doc.querySelector('[data-testid="hatch-chat-switcher-trigger"]');
+    if (!trigger) return false;
+    if (trigger.getAttribute && trigger.getAttribute("aria-expanded") !== "true") {
+      trigger.click();
+    }
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      if (rowCount() > 0) return true;
+    }
+    return rowCount() > 0;
+  }
+
   function findGoogleAiSidebarScrollBox(doc = document) {
     const listRoot = doc.querySelector("[data-xid='threads-list-root'], #aim-lhs-panel-threads-view-container");
     let cur = listRoot;
@@ -804,9 +827,9 @@
   async function batchBackupSidebarHistory(explicitAccountId = "", options = {}) {
     if (batchRunning) return { ok: false, reason: "already_running" };
     const adapter = window.AIArchiveAdapters && window.AIArchiveAdapters.getAdapterForUrl(location.href);
-    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi"]);
+    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi", "muse"]);
     if (!adapter || !supportedBatchPlatforms.has(adapter.platform)) {
-      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi）" };
+      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi、Muse）" };
     }
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
@@ -815,6 +838,9 @@
     if (adapter.platform === "google_ai") {
       await ensureGoogleAiSidebarOpen(document);
       items = collectGoogleAiSidebarThreads(document);
+    } else if (adapter.platform === "muse") {
+      await ensureMuseChatSwitcherOpen(document);
+      items = window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document);
     } else if (
       window.AIArchiveAdapters &&
       typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
@@ -883,6 +909,9 @@
             await ensureGoogleAiSidebarOpen(document);
             targetEl = await findLiveGoogleAiThreadElement(document, item);
           } else {
+            if (adapter.platform === "muse") {
+              await ensureMuseChatSwitcherOpen(document);
+            }
             const freshItems =
               window.AIArchiveAdapters && typeof window.AIArchiveAdapters.collectSidebarHistoryItems === "function"
                 ? window.AIArchiveAdapters.collectSidebarHistoryItems(adapter.platform, document)
@@ -916,9 +945,9 @@
             break;
           }
 
-          // Qwen sidebar items carry no conversation id, so incremental
+          // Qwen/Muse sidebar items carry no conversation id, so incremental
           // skip can only be decided after navigation, from the URL id.
-          if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi")) {
+          if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse")) {
             const currentExternalId = adapter.getConversationId(location.href);
             if (currentExternalId && archivedSet.has(currentExternalId)) {
               skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
@@ -934,7 +963,7 @@
             } else {
               succeeded.push({ label: item.label, status: st });
               if (expectedExternalId) archivedSet.add(expectedExternalId);
-              if (adapter.platform === "qwen" || adapter.platform === "kimi") {
+              if (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse") {
                 const currentExternalId = adapter.getConversationId(location.href);
                 if (currentExternalId) archivedSet.add(currentExternalId);
               }
