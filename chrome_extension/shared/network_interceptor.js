@@ -15,7 +15,7 @@
     /(\/backend-api\/conversation|\/chat_conversations|\/completion|\/api\/v0\/chat\/|\/api\/v1\/chats|\/rest\/app-chat\/|\/batchexecute|\/\$rpc\/|MakerSuiteService|\/api\/chat\/|\/c\/api\/conversations|\/conversations\/|\/messages)/i;
 
   const ACCOUNT_URL_RE =
-    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/auth\/check(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v[12]\/auths\/?(?:\?|$)|\/api\/v2\/users\/status(?:\?|$)|\/api\/bootstrap\/[^/]+\/current_user_access(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
+    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/auth\/check(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v[12]\/auths\/?(?:\?|$)|\/api\/v2\/users\/status(?:\?|$)|\/api\/bootstrap\/[^/]+\/current_user_access(?:\?|$)|\/api\/organizations(?:\?|$)|\/api\/session(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
 
   const SEND_URL_RE =
     /(\/backend-api\/conversation$|\/backend-api\/f\/conversation|\/completion$|\/api\/v0\/chat\/completion|\/api\/v1\/chats\/.*\/completions|\/rest\/app-chat\/conversations\/.*\/responses|\/api\/chat\/.*\/completion|GenerateContent|StreamGenerateContent)/i;
@@ -408,6 +408,22 @@
    */
   function extractAccountIdFromJson(data) {
     if (!data || typeof data !== "object") return "";
+    // Claude /api/organizations returns an array; the personal org name
+    // is "<email>'s Organization" (probed Dec 15 2026).
+    if (Array.isArray(data)) {
+      for (const item of data.slice(0, 5)) {
+        if (!item || typeof item !== "object") continue;
+        for (const raw of [item.email, item.email_address, item.name]) {
+          if (typeof raw !== "string") continue;
+          const m = raw.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i);
+          if (m) {
+            const clean = sanitizeAccountId(m[0]);
+            if (clean) return clean;
+          }
+        }
+      }
+      return "";
+    }
     const candidates = [
       data.email,
       data.email_address,
@@ -432,6 +448,11 @@
       data.user && data.user.handle,
       data.data && data.data.username,
       data.data && data.data.biz_data && data.data.biz_data.mobile_number_masked,
+      // Muse /api/auth/check has no email; viewer_id is the stable
+      // account identifier (probed Dec 15 2026). Never read the
+      // access_token that shares this response.
+      data.viewer_id,
+      data.viewer && data.viewer.id,
       data.account_id,
       data.user && data.user.id,
       data.data && data.data.id,
