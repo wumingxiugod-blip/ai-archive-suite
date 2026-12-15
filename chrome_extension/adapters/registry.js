@@ -625,8 +625,91 @@
     return "default";
   }
 
+  /**
+   * Read-only account email from DOM aria-label/title/data-email.
+   * Grok (Dec 15 2026 probe) puts the signed-in email in the account
+   * button's aria-label; Qwen/Claude/Kimi show only the display name.
+   */
+  function detectDomEmailAccountId(doc = typeof document !== "undefined" ? document : null) {
+    const EMAIL_RE = /([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/;
+    try {
+      if (!doc || typeof doc.querySelectorAll !== "function") return "default";
+      const nodes = doc.querySelectorAll(
+        "[data-email], a[aria-label*='@'], button[aria-label*='@'], img[alt*='@']"
+      );
+      for (const el of nodes) {
+        const candidates = [
+          el.getAttribute && el.getAttribute("data-email"),
+          el.getAttribute && el.getAttribute("aria-label"),
+          el.getAttribute && el.getAttribute("title"),
+          el.getAttribute && el.getAttribute("alt")
+        ];
+        for (const text of candidates) {
+          if (!text) continue;
+          const m = String(text).match(EMAIL_RE);
+          if (m) return sanitizeAccountIdentifier(m[1]) || "default";
+        }
+      }
+    } catch (_) {}
+    return "default";
+  }
+
   function collectSidebarHistoryItems(platform, doc = typeof document !== "undefined" ? document : null) {
     if (!doc || typeof doc.querySelectorAll !== "function") return [];
+    if (platform === "grok") {
+      // Grok (Dec 15 2026 probe on grok.com/c/<uuid>): sidebar history
+      // items are plain <button>title</button> with no href/id, each
+      // immediately followed in document order by an actions button
+      // aria-label="<title> 的動作". Nav buttons (新增對話/程式庫/專案/聊天)
+      // have no such paired actions button. Like Qwen/Muse, items
+      // carry no externalId: batch clicks each title button and
+      // resolves the id from the URL after navigation (/c/<uuid>).
+      // Key is title + occurrence index.
+      const scopes = Array.from(
+        doc.querySelectorAll("nav, aside, [class*='sidebar']") || []
+      );
+      const buttons = [];
+      const seenBtn = new Set();
+      for (const scope of scopes.length ? scopes : [doc]) {
+        for (const btn of Array.from(scope.querySelectorAll("button") || [])) {
+          if (seenBtn.has(btn)) continue;
+          seenBtn.add(btn);
+          buttons.push(btn);
+        }
+      }
+      const items = [];
+      const labelCounts = new Map();
+      for (let i = 0; i < buttons.length; i++) {
+        const aria =
+          (buttons[i].getAttribute && buttons[i].getAttribute("aria-label")) || "";
+        const m = aria.match(/^(.+?)\s*的動作$/);
+        if (!m) continue;
+        const label = m[1].replace(/\s+/g, " ").trim().slice(0, 80);
+        if (!label) continue;
+        // Title button is the nearest preceding button with that text.
+        let titleBtn = null;
+        for (let j = i - 1; j >= 0 && j >= i - 3; j--) {
+          const t = (buttons[j].textContent || "").replace(/\s+/g, " ").trim();
+          if (t === label) { titleBtn = buttons[j]; break; }
+        }
+        if (!titleBtn) continue;
+        if (typeof titleBtn.getBoundingClientRect === "function") {
+          const rect = titleBtn.getBoundingClientRect();
+          if (rect && (rect.width === 0 || rect.height === 0)) continue;
+        }
+        const occurrence = labelCounts.get(label) || 0;
+        labelCounts.set(label, occurrence + 1);
+        items.push({
+          el: titleBtn,
+          label,
+          href: "",
+          threadId: "",
+          externalId: "",
+          key: `grok:${label}#${occurrence}`
+        });
+      }
+      return items;
+    }
     if (platform === "muse") {
       // Muse (Dec 15 2026 probe): the chat list lives in a dialog opened
       // by [data-testid="hatch-chat-switcher-trigger"]; rows are
@@ -669,6 +752,14 @@
       return items;
     }
     const configByPlatform = {
+      claude: {
+        selectors: [
+          "nav a[href*='/chat/']",
+          "aside a[href*='/chat/']",
+          "[class*='sidebar'] a[href*='/chat/']"
+        ],
+        idRegex: /\/chat\/([a-zA-Z0-9_-]+)/
+      },
       qwen: {
         selectors: [
           "nav a[href*='/c/']",
@@ -1339,6 +1430,7 @@
     {
       platform: "claude",
       label: "Claude",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/claude\.ai\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/chat\/([a-zA-Z0-9_-]+)/);
@@ -1594,9 +1686,14 @@
     {
       platform: "grok",
       label: "Grok",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/(grok\.com|x\.com\/i\/grok)/i.test(url),
+      getAccountId: () => detectDomEmailAccountId(),
       getConversationId: (url) => {
-        const m = url.match(/\/chat\/([a-zA-Z0-9_-]+)/) || url.match(/conversation=([a-zA-Z0-9_-]+)/);
+        const m =
+          url.match(/\/chat\/([a-zA-Z0-9_-]+)/) ||
+          url.match(/\/c\/([a-zA-Z0-9_-]+)/) ||
+          url.match(/conversation=([a-zA-Z0-9_-]+)/);
         return m ? m[1] : "grok_" + hashStr(url);
       },
       getTitle: () => (document.title || "Grok").replace(/\s*[-|/]\s*Grok$/i, "").trim() || "Grok Conversation",
@@ -1654,6 +1751,21 @@
       platform: "kimi",
       label: "Kimi",
       supportsBatchSidebarBackup: true,
+      // Dec 15 2026 probes: no email in DOM (user menu shows display
+      // name only) and no JSON account endpoint visible in resource
+      // timing. localStorage msh_user_id is a stable 20-char account
+      // id; use it as the account identifier (not an email).
+      getAccountId: () => {
+        try {
+          const raw =
+            typeof localStorage !== "undefined"
+              ? localStorage.getItem("msh_user_id") || ""
+              : "";
+          return sanitizeAccountIdentifier(raw) || "default";
+        } catch (_) {
+          return "default";
+        }
+      },
       match: (url) => /^https:\/\/(kimi\.moonshot\.cn|(?:www\.)?kimi\.(?:com|ai))\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/chat\/([a-zA-Z0-9_-]+)/);
@@ -1745,6 +1857,7 @@
     extractAiStudioMetadata,
     extractAiStudioBuildMessages,
     extractMuseMessages,
+    detectDomEmailAccountId,
     extractChatGptMessages,
     extractGrokMessages,
     extractKimiMessages,
