@@ -752,6 +752,14 @@
       return items;
     }
     const configByPlatform = {
+      chatgpt: {
+        selectors: [
+          "nav a[href*='/c/']",
+          "aside a[href*='/c/']",
+          "[class*='sidebar'] a[href*='/c/']"
+        ],
+        idRegex: /\/c\/([a-zA-Z0-9_-]+)/
+      },
       claude: {
         selectors: [
           "nav a[href*='/chat/']",
@@ -1418,6 +1426,7 @@
     {
       platform: "chatgpt",
       label: "ChatGPT",
+      supportsBatchSidebarBackup: true,
       match: (url) => /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//i.test(url),
       getConversationId: (url) => {
         const m = url.match(/\/c\/([a-zA-Z0-9_-]+)/);
