@@ -827,9 +827,9 @@
   async function batchBackupSidebarHistory(explicitAccountId = "", options = {}) {
     if (batchRunning) return { ok: false, reason: "already_running" };
     const adapter = window.AIArchiveAdapters && window.AIArchiveAdapters.getAdapterForUrl(location.href);
-    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi", "muse"]);
+    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi", "muse", "claude", "grok"]);
     if (!adapter || !supportedBatchPlatforms.has(adapter.platform)) {
-      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi、Muse）" };
+      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi、Muse、Claude、Grok）" };
     }
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
@@ -947,7 +947,7 @@
 
           // Qwen/Muse sidebar items carry no conversation id, so incremental
           // skip can only be decided after navigation, from the URL id.
-          if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse")) {
+          if (incrementalOnly && (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse" || adapter.platform === "grok")) {
             const currentExternalId = adapter.getConversationId(location.href);
             if (currentExternalId && archivedSet.has(currentExternalId)) {
               skipped.push({ label: item.label, reason: "已在封存庫（增量略過）" });
@@ -963,7 +963,7 @@
             } else {
               succeeded.push({ label: item.label, status: st });
               if (expectedExternalId) archivedSet.add(expectedExternalId);
-              if (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse") {
+              if (adapter.platform === "qwen" || adapter.platform === "kimi" || adapter.platform === "muse" || adapter.platform === "grok") {
                 const currentExternalId = adapter.getConversationId(location.href);
                 if (currentExternalId) archivedSet.add(currentExternalId);
               }

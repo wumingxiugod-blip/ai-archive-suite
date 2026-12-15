@@ -15,7 +15,7 @@
     /(\/backend-api\/conversation|\/chat_conversations|\/completion|\/api\/v0\/chat\/|\/api\/v1\/chats|\/rest\/app-chat\/|\/batchexecute|\/\$rpc\/|MakerSuiteService|\/api\/chat\/|\/c\/api\/conversations|\/conversations\/|\/messages)/i;
 
   const ACCOUNT_URL_RE =
-    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/auth\/check(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v1\/auths\/?(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
+    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/auth\/check(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v[12]\/auths\/?(?:\?|$)|\/api\/v2\/users\/status(?:\?|$)|\/api\/bootstrap\/[^/]+\/current_user_access(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
 
   const SEND_URL_RE =
     /(\/backend-api\/conversation$|\/backend-api\/f\/conversation|\/completion$|\/api\/v0\/chat\/completion|\/api\/v1\/chats\/.*\/completions|\/rest\/app-chat\/conversations\/.*\/responses|\/api\/chat\/.*\/completion|GenerateContent|StreamGenerateContent)/i;
@@ -410,9 +410,19 @@
     if (!data || typeof data !== "object") return "";
     const candidates = [
       data.email,
+      data.email_address,
       data.user && data.user.email,
+      data.user && data.user.email_address,
       data.account && data.account.email,
+      data.account && data.account.email_address,
+      data.current_user && data.current_user.email,
+      data.current_user && data.current_user.email_address,
+      data.profile && data.profile.email,
+      data.user_info && data.user_info.email,
+      data.result && data.result.email,
       data.data && data.data.email,
+      data.data && data.data.email_address,
+      data.data && data.data.account && data.data.account.email_address,
       data.data && data.data.biz_data && data.data.biz_data.email,
       data.data && data.data.user && data.data.user.email,
       data.username,

@@ -1357,6 +1357,133 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     assert.equal(adapter.supportsBatchSidebarBackup, true);
   });
 
+  it("Claude/Grok batch + account: Claude /chat/ sidebar links, Grok title+actions button pairs, Grok /c/ id and DOM email", () => {
+    // Dec 15 2026 probes: Claude sidebar is a[href="/chat/<uuid>"] links;
+    // Grok sidebar history is <button>title</button> followed by an
+    // actions button aria-label="<title> 的動作", conversation URL is
+    // grok.com/c/<uuid>?rid=..., account email sits in a button aria-label.
+    const fakeLink = (href: string, text: string): any => ({
+      nodeType: 1,
+      tagName: "A",
+      textContent: text,
+      getAttribute: (a: string) => (a === "href" ? href : ""),
+      closest: () => null,
+    });
+    const claudeDoc: any = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("/chat/")
+          ? [
+              fakeLink("/chat/812b2abf-9c6a-4365-95b2-93e437a62d8e", "讀書報告論文核對"),
+              fakeLink("/chat/f6d72396-38a4-4172-b00d-7ad3d4f168e0", "muse 与 hydrogen 跑分对比"),
+              fakeLink("/chats", "全部對話"),
+            ]
+          : [],
+    };
+    const claudeItems = registry.collectSidebarHistoryItems("claude", claudeDoc);
+    assert.deepEqual(
+      claudeItems.map((i: any) => [i.label, i.externalId]),
+      [
+        ["讀書報告論文核對", "812b2abf-9c6a-4365-95b2-93e437a62d8e"],
+        ["muse 与 hydrogen 跑分对比", "f6d72396-38a4-4172-b00d-7ad3d4f168e0"],
+      ]
+    );
+    assert.equal(
+      registry.getAdapterForUrl("https://claude.ai/chat/812b2abf-9c6a-4365-95b2-93e437a62d8e")
+        .supportsBatchSidebarBackup,
+      true
+    );
+
+    const fakeBtn = (text: string, aria = ""): any => ({
+      nodeType: 1,
+      tagName: "BUTTON",
+      textContent: text,
+      getAttribute: (a: string) => (a === "aria-label" ? aria : ""),
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 180, height: 32 }),
+    });
+    const grokButtons = [
+      fakeBtn("新增對話CtrlJ"),
+      fakeBtn("程式庫"),
+      fakeBtn("聊天"),
+      fakeBtn("", "聊天選項"),
+      fakeBtn("感想"),
+      fakeBtn("", "感想 的動作"),
+      fakeBtn("詢問 AI 模型身份"),
+      fakeBtn("", "詢問 AI 模型身份 的動作"),
+      fakeBtn("感想"),
+      fakeBtn("", "感想 的動作"),
+    ];
+    const grokScope: any = {
+      querySelectorAll: (sel: string) => (sel === "button" ? grokButtons : []),
+    };
+    const grokDoc: any = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("nav") ? [grokScope] : [],
+    };
+    const grokItems = registry.collectSidebarHistoryItems("grok", grokDoc);
+    assert.deepEqual(
+      grokItems.map((i: any) => [i.label, i.key]),
+      [
+        ["感想", "grok:感想#0"],
+        ["詢問 AI 模型身份", "grok:詢問 AI 模型身份#0"],
+        ["感想", "grok:感想#1"],
+      ]
+    );
+
+    const grokAdapter = registry.getAdapterForUrl(
+      "https://grok.com/c/29b26677-54ec-4f66-a275-be284099f9f5?rid=54b566ba"
+    );
+    assert.equal(grokAdapter.supportsBatchSidebarBackup, true);
+    assert.equal(
+      grokAdapter.getConversationId(
+        "https://grok.com/c/29b26677-54ec-4f66-a275-be284099f9f5?rid=54b566ba"
+      ),
+      "29b26677-54ec-4f66-a275-be284099f9f5"
+    );
+
+    const emailDoc: any = {
+      querySelectorAll: () => [
+        {
+          getAttribute: (a: string) =>
+            a === "aria-label" ? "wumingxiugod@gmail.com" : "",
+        },
+      ],
+    };
+    assert.equal(registry.detectDomEmailAccountId(emailDoc), "wumingxiugod@gmail.com");
+    assert.equal(
+      registry.detectDomEmailAccountId({ querySelectorAll: () => [] }),
+      "default"
+    );
+
+    // Kimi account id from localStorage msh_user_id (no email in DOM).
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevStorage = g.localStorage;
+    try {
+      g.localStorage = {
+        getItem: (k: string) => (k === "msh_user_id" ? "d9sq-example-user-id" : null),
+      };
+      const kimiAdapter = registry.getAdapterForUrl(
+        "https://www.kimi.ai/chat/19fef074-c332-8c71-8000-09df18dbb91f"
+      );
+      assert.equal(kimiAdapter.getAccountId(), "d9sq-example-user-id");
+      g.localStorage = { getItem: () => null };
+      assert.equal(kimiAdapter.getAccountId(), "default");
+    } finally {
+      if (prevStorage === undefined) delete g.localStorage;
+      else g.localStorage = prevStorage;
+    }
+
+    // Account JSON shapes: Claude email_address, nested result email.
+    assert.equal(
+      netParser.extractAccountIdFromJson({ account: { email_address: "a@b.com" } }),
+      "a@b.com"
+    );
+    assert.equal(
+      netParser.extractAccountIdFromJson({ data: { email: "c@d.com" } }),
+      "c@d.com"
+    );
+  });
+
   it("AI Studio Build view (/apps/<id>): h3-delimited <main> walk extracts user/model turns when ms-chat-turn selectors find nothing", () => {
     // Fake Build-page DOM: bare text nodes under <main>, one h3 per model
     // turn, an attachment button on the user turn, action buttons closing
