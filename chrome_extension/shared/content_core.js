@@ -222,6 +222,72 @@
     return resolveAccountInfo(adapter).accountId;
   }
 
+  // Active account probe fallback (Dec 15 2026): some platforms never
+  // call their account endpoint on chat pages (Claude caches the org
+  // list), so passive interception sees nothing. Fetch the known
+  // same-origin account endpoint once per page load and extract the
+  // identifier locally; credentials stay in the browser.
+  const ACCOUNT_PROBE_BY_PLATFORM = {
+    claude: { path: "/api/organizations", method: "GET" },
+    muse: { path: "/api/auth/check", method: "POST" },
+    qwen: { path: "/api/v2/auths/", method: "GET" }
+  };
+  let accountProbeDone = false;
+
+  function extractAccountFromProbeJson(json) {
+    if (!json || typeof json !== "object") return "";
+    const emailRe = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i;
+    const items = Array.isArray(json) ? json.slice(0, 5) : [json];
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      for (const raw of [item.email, item.email_address, item.name]) {
+        if (typeof raw !== "string") continue;
+        const m = raw.match(emailRe);
+        if (m) return m[0];
+      }
+    }
+    if (!Array.isArray(json)) {
+      const nested = [json.data, json.user, json.account, json.current_user];
+      for (const n of nested) {
+        if (!n || typeof n !== "object") continue;
+        for (const raw of [n.email, n.email_address]) {
+          if (typeof raw === "string" && emailRe.test(raw)) return raw.trim();
+        }
+      }
+      // Muse: no email anywhere in-page; viewer_id is the identifier.
+      if (typeof json.viewer_id === "string" && json.viewer_id.trim()) {
+        return json.viewer_id.trim();
+      }
+    }
+    return "";
+  }
+
+  async function probeAccountEndpoint() {
+    if (accountProbeDone || networkDetectedAccountId) return;
+    if (typeof fetch !== "function" || typeof location === "undefined") return;
+    const adapter =
+      typeof window !== "undefined" &&
+      window.AIArchiveAdapters &&
+      window.AIArchiveAdapters.getAdapterForUrl(location.href);
+    const cfg = adapter && ACCOUNT_PROBE_BY_PLATFORM[adapter.platform];
+    if (!cfg) return;
+    accountProbeDone = true;
+    try {
+      const resp = await fetch(cfg.path, {
+        method: cfg.method,
+        credentials: "include",
+        headers: { accept: "application/json" }
+      });
+      if (!resp || !resp.ok) return;
+      const json = await resp.json();
+      const acct = extractAccountFromProbeJson(json);
+      if (acct && acct !== networkDetectedAccountId) {
+        networkDetectedAccountId = acct;
+        lastSignature = "";
+      }
+    } catch (_) {}
+  }
+
   function detectPartialScrollView() {
     if (typeof document === "undefined") return false;
     try {
@@ -1050,11 +1116,16 @@
     setTimeout(() => {
       if (autoSyncEnabled) captureAndSend(false);
     }, 4000);
+
+    setTimeout(() => {
+      void probeAccountEndpoint();
+    }, 1500);
   }
 
   if (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       if (msg && msg.type === "GET_PAGE_INFO") {
+        void probeAccountEndpoint();
         const adapter = window.AIArchiveAdapters.getAdapterForUrl(location.href);
         let externalId = "";
         if (adapter) {
@@ -1106,7 +1177,8 @@
       collectGoogleAiSidebarThreads,
       finalizeMessageAttachments,
       isExcludedTarget,
-      resolveAccountInfo
+      resolveAccountInfo,
+      extractAccountFromProbeJson
     };
   }
 })(typeof window !== "undefined" ? window : globalThis);
