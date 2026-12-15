@@ -1514,6 +1514,30 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       "someone@example.com"
     );
     assert.equal(netParser.extractAccountIdFromJson([{ name: "Team Org" }]), "");
+    // Claude single-org GET /api/organizations/<uuid> object shape.
+    assert.equal(
+      netParser.extractAccountIdFromJson({
+        name: "someone@example.com's Organization",
+        uuid: "org-1",
+      }),
+      "someone@example.com"
+    );
+    // Active probe extraction (content_core fallback fetch).
+    assert.equal(
+      contentCore.extractAccountFromProbeJson([
+        { name: "someone@example.com's Organization" },
+      ]),
+      "someone@example.com"
+    );
+    assert.equal(
+      contentCore.extractAccountFromProbeJson({ viewer_id: "viewer-123" }),
+      "viewer-123"
+    );
+    assert.equal(
+      contentCore.extractAccountFromProbeJson({ data: { email: "a@b.com" } }),
+      "a@b.com"
+    );
+    assert.equal(contentCore.extractAccountFromProbeJson({ name: "No Email" }), "");
     // Muse /api/auth/check: no email, viewer_id is the identifier;
     // access_token in the same payload must never be picked up.
     assert.equal(
