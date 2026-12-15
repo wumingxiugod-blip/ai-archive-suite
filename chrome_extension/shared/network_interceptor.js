@@ -15,7 +15,7 @@
     /(\/backend-api\/conversation|\/chat_conversations|\/completion|\/api\/v0\/chat\/|\/api\/v1\/chats|\/rest\/app-chat\/|\/batchexecute|\/\$rpc\/|MakerSuiteService|\/api\/chat\/|\/c\/api\/conversations|\/conversations\/|\/messages)/i;
 
   const ACCOUNT_URL_RE =
-    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v1\/auths\/?(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
+    /(\/backend-api\/me(?:\?|$)|\/api\/auth\/session(?:\?|$)|\/api\/auth\/check(?:\?|$)|\/api\/v0\/users\/current|\/api\/v1\/users\/me|\/api\/v1\/auths\/?(?:\?|$)|\/api\/user(?:\?|$|\/info|\/profile)|\/rest\/app-chat\/user|\/userinfo(?:\?|$))/i;
 
   const SEND_URL_RE =
     /(\/backend-api\/conversation$|\/backend-api\/f\/conversation|\/completion$|\/api\/v0\/chat\/completion|\/api\/v1\/chats\/.*\/completions|\/rest\/app-chat\/conversations\/.*\/responses|\/api\/chat\/.*\/completion|GenerateContent|StreamGenerateContent)/i;

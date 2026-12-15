@@ -1102,13 +1102,13 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
     // Fake Muse thread DOM from the live console probe: turns are direct
     // children of [role="log"], role is a text prefix, date dividers share
     // the container but carry no prefix.
-    const fakeEl = (text: string): any => ({
+    const fakeEl = (text: string, cls = "flex flex-col gap-2"): any => ({
       nodeType: 1,
       tagName: "DIV",
       childNodes: [],
       shadowRoot: null,
       textContent: text,
-      className: "flex flex-col gap-2",
+      className: cls,
       getAttribute: () => "",
       querySelector: () => null,
       querySelectorAll: () => [],
@@ -1119,7 +1119,7 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       tagName: "DIV",
       className: "mx-auto w-full max-w-3xl min-w-0 @container flex flex-col",
       children: [
-        fakeEl("12月10日 下午4:09"),
+        fakeEl("12月10日 下午4:09", "pt-10 pb-4 text-center"),
         fakeEl("用戶訊息：github"),
         fakeEl("助理訊息：GitHub 已經連著了，帳號是 wumingxiugod-blip。想做什麼？ [[hatch_widget:widget-a72a52dc-859c-4ada-9925-964b8dd6a87f]]"),
         fakeEl("用戶訊息：看其他儲存庫"),
@@ -1157,6 +1157,11 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
         adapter.getConversationId("https://muse.ai/thread/ad44ef30-a468-4499-b140-b14b7b2fcc57"),
         "ad44ef30-a468-4499-b140-b14b7b2fcc57"
       );
+      // Main chat on muse.ai/ keeps a stable id across query variants.
+      assert.equal(
+        adapter.getConversationId("https://muse.ai/?activation_view=setup"),
+        adapter.getConversationId("https://muse.ai/")
+      );
 
       const msgs = adapter.extractMessages((node: any) => ({ markdown: node.textContent, images: [], files: [] }));
       assert.equal(msgs.length, 3);
@@ -1190,6 +1195,166 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       if (prevLoc === undefined) delete (g as any).location;
       else (g as any).location = prevLoc;
     }
+  });
+
+  it("Muse side chat: turn div holds only span.sr-only text, domToMd returns empty, sr-only fallback extracts turns", () => {
+    // Fake side-chat DOM from the Dec 15 2026 probe: each log turn is
+    // div.flex.flex-col.gap-2 > div.opacity-0 (empty) +
+    // span.sr-only.whitespace-pre (full prefixed text). The visible
+    // bubble is not inside the log turn, and domToMd skips sr-only
+    // subtrees, so it returns "" for every turn.
+    const fakeTurn = (text: string): any => ({
+      nodeType: 1,
+      tagName: "DIV",
+      childNodes: [],
+      shadowRoot: null,
+      textContent: text,
+      className: "flex flex-col gap-2",
+      getAttribute: () => "",
+      querySelector: (sel: string) =>
+        sel === ".sr-only" ? { textContent: text } : null,
+      querySelectorAll: () => [],
+      closest: () => null,
+    });
+    const fakeLog: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      className: "mx-auto w-full max-w-3xl min-w-0 @container flex flex-col",
+      children: [
+        fakeTurn("用戶訊息：主聊天室可以擷取內容，但是副聊天室不行 AI ARCHIVE"),
+        fakeTurn("助理訊息：我查一下。 [[hatch_widget:widget-0e36f54b]]"),
+        fakeTurn("用戶訊息：mUSE"),
+      ],
+    };
+    const fakeDoc: any = {
+      title: "聊天室 — Muse",
+      body: fakeLog,
+      querySelector: (sel: string) => (sel === '[role="log"]' ? fakeLog : null),
+      querySelectorAll: () => [],
+    };
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevDoc = g.document;
+    try {
+      g.document = fakeDoc;
+      const msgs = registry.extractMuseMessages(
+        () => ({ markdown: "", images: [], files: [] }),
+        fakeDoc
+      );
+      assert.equal(msgs.length, 3);
+      assert.equal(msgs[0].role, "user");
+      assert.equal(msgs[0].content, "主聊天室可以擷取內容，但是副聊天室不行 AI ARCHIVE");
+      assert.equal(msgs[1].role, "assistant");
+      assert.equal(msgs[1].content, "我查一下。");
+      assert.equal(msgs[1].model_name, "Muse");
+      assert.equal(msgs[2].role, "user");
+      assert.equal(msgs[2].content, "mUSE");
+    } finally {
+      if (prevDoc === undefined) delete g.document;
+      else g.document = prevDoc;
+    }
+  });
+
+  it("Muse mixed forms: visible bubbles (你： user, unlabelled assistant) and sr-only turns extract in order without duplicates", () => {
+    // Dec 15 2026 probes (main chat muse.ai/ + side chat /thread/<uuid>):
+    // each message is one log child in either visible form
+    // (div.opacity-100 bubble; user text starts 你：, assistant unlabelled)
+    // or sr-only form (用戶訊息：/助理訊息： prefix, domToMd returns "").
+    // Date dividers are text-center; empty placeholders have no text.
+    const fakeEl = (text: string, cls = "flex flex-col gap-2"): any => ({
+      nodeType: 1,
+      tagName: "DIV",
+      childNodes: [],
+      shadowRoot: null,
+      textContent: text,
+      className: cls,
+      innerHTML: "",
+      getAttribute: () => "",
+      querySelector: (sel: string) =>
+        sel === ".sr-only" && /^(用戶訊息|助理訊息)[:：]/.test(text)
+          ? { textContent: text }
+          : null,
+      querySelectorAll: () => [],
+      closest: () => null,
+    });
+    const fakeLog: any = {
+      nodeType: 1,
+      tagName: "DIV",
+      className: "mx-auto w-full max-w-3xl min-w-0 @container flex flex-col",
+      children: [
+        fakeEl("12月14日 下午9:35", "pt-10 pb-4 text-center"),
+        fakeEl("你：幫我傳信息給鄭承岡"),
+        fakeEl("送出了，我確認訊息已經進到對話裡。"),
+        fakeEl(""),
+        fakeEl("用戶訊息：每10秒檢查，盯15分鐘"),
+        fakeEl("助理訊息：好，開始盯了。"),
+        // Same message rendered in both forms adjacently: keep one.
+        fakeEl("你：他回表情符號也算回"),
+        fakeEl("用戶訊息：他回表情符號也算回"),
+      ],
+    };
+    const fakeDoc: any = {
+      title: "聊天室 — Muse",
+      body: fakeLog,
+      querySelector: (sel: string) => (sel === '[role="log"]' ? fakeLog : null),
+      querySelectorAll: () => [],
+    };
+    const msgs = registry.extractMuseMessages(
+      (node: any) => ({
+        // domToMd skips sr-only subtrees: prefix turns convert to "".
+        markdown: /^(用戶訊息|助理訊息)[:：]/.test(node.textContent) ? "" : node.textContent,
+        images: [],
+        files: [],
+      }),
+      fakeDoc
+    );
+    assert.deepEqual(
+      msgs.map((m: any) => [m.role, m.content]),
+      [
+        ["user", "幫我傳信息給鄭承岡"],
+        ["assistant", "送出了，我確認訊息已經進到對話裡。"],
+        ["user", "每10秒檢查，盯15分鐘"],
+        ["assistant", "好，開始盯了。"],
+        ["user", "他回表情符號也算回"],
+      ]
+    );
+  });
+
+  it("Muse batch backup: hatch-thread-row items collected by title+occurrence, relative-time suffix stripped", () => {
+    // Dec 15 2026 probe: chat-switcher dialog rows are
+    // div[data-testid="hatch-thread-row"][role="button"], no href/id,
+    // textContent = title + relative time.
+    const fakeRow = (text: string): any => ({
+      nodeType: 1,
+      tagName: "DIV",
+      textContent: text,
+      getAttribute: () => "",
+      closest: () => null,
+      getBoundingClientRect: () => ({ width: 200, height: 36 }),
+    });
+    const rows = [
+      fakeRow("主要聊天室2h"),
+      fakeRow("主聊天室 與 副聊天室 差異1m"),
+      fakeRow("傳訊給鄭承岡並自我介紹12h"),
+      fakeRow("查看最新 Gmail週日"),
+      fakeRow("查看最新 Gmail週六"),
+    ];
+    const fakeDoc: any = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("hatch-thread-row") ? rows : [],
+    };
+    const items = registry.collectSidebarHistoryItems("muse", fakeDoc);
+    assert.deepEqual(
+      items.map((i: any) => [i.label, i.key, i.externalId]),
+      [
+        ["主要聊天室", "muse:主要聊天室#0", ""],
+        ["主聊天室 與 副聊天室 差異", "muse:主聊天室 與 副聊天室 差異#0", ""],
+        ["傳訊給鄭承岡並自我介紹", "muse:傳訊給鄭承岡並自我介紹#0", ""],
+        ["查看最新 Gmail", "muse:查看最新 Gmail#0", ""],
+        ["查看最新 Gmail", "muse:查看最新 Gmail#1", ""],
+      ]
+    );
+    const adapter = registry.getAdapterForUrl("https://muse.ai/");
+    assert.equal(adapter.supportsBatchSidebarBackup, true);
   });
 
   it("AI Studio Build view (/apps/<id>): h3-delimited <main> walk extracts user/model turns when ms-chat-turn selectors find nothing", () => {
