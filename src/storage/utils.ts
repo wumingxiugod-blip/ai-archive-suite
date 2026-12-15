@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import type { ChannelType, StoredAttachmentMeta } from "./types.ts";
 
@@ -371,4 +372,61 @@ export function parseIsoMs(iso: string | undefined): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Atomic file write: write to a temp file in the same directory, fsync,
+ * then rename over the target. A crash / taskkill / power loss mid-write
+ * leaves either the old file or the complete new file, never a truncated
+ * one. Rename on Windows can transiently fail with EPERM/EBUSY/EACCES
+ * while antivirus or the search indexer holds the target, so retry a
+ * few times with a short synchronous sleep.
+ */
+export function writeFileAtomic(
+  targetPath: string,
+  data: string | Buffer,
+  encoding: BufferEncoding = "utf8"
+): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.tmp_${process.pid}_${crypto.randomBytes(6).toString("hex")}_${path.basename(targetPath)}`
+  );
+  try {
+    const fd = fs.openSync(tmpPath, "w");
+    try {
+      if (typeof data === "string") {
+        fs.writeSync(fd, data, null, encoding);
+      } else {
+        fs.writeSync(fd, data);
+      }
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        fs.renameSync(tmpPath, targetPath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as NodeJS.ErrnoException)?.code || "";
+        if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") throw err;
+        if (attempt < 4) {
+          // Short synchronous backoff (50/100/200/400 ms); Atomics.wait
+          // is allowed on Node's main thread.
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50 * 2 ** attempt);
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(`writeFileAtomic rename failed: ${targetPath}`);
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // Leftover .tmp_* is harmless; next write uses a fresh name.
+    }
+  }
 }

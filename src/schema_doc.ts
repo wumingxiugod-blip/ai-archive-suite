@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { todayTaipei } from "./time.ts";
+import { APP_VERSION } from "./version.ts";
 
 export const ARCHIVE_SCHEMA_VERSION = 4;
 
@@ -44,14 +45,14 @@ function readPackageVersions(): { appVersion: string; dependencies: Record<strin
         dependencies?: Record<string, string>;
       };
       return {
-        appVersion: String(pkg.version || "3.0.0"),
+        appVersion: String(pkg.version || APP_VERSION),
         dependencies: pkg.dependencies || {},
       };
     }
   } catch {
     // Fallback below
   }
-  return { appVersion: "3.0.0", dependencies: {} };
+  return { appVersion: APP_VERSION, dependencies: {} };
 }
 
 export function generateFutureMeReadme(options?: {

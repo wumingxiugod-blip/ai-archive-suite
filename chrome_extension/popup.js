@@ -325,7 +325,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
         if (res && res.ok) {
           const prefix = res.aborted ? "批次已中止" : "批次完成";
-          statusMsg.textContent = `${prefix}（帳號：${res.accountId}）：成功 ${res.saved}、略過 ${res.skippedCount || 0}、失敗 ${res.failedCount || 0}（共 ${res.total} 篇）`;
+          statusMsg.textContent = `${prefix}（帳號：${res.accountId}）：側欄共載入 ${res.sidebarLoadedCount ?? res.total} 筆，成功 ${res.saved}、略過 ${res.skippedCount || 0}、失敗 ${res.failedCount || 0}`;
           const lines = [];
           if (res.succeeded && res.succeeded.length) {
             lines.push(`【成功 ${res.succeeded.length} 篇】`);

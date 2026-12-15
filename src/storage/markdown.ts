@@ -4,7 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { ARCHIVE_SCHEMA_VERSION } from "../schema_doc.ts";
 import { toTaipeiTime } from "../time.ts";
 import type { ConversationBranch, DeletedMessageRecord, PersistedAuditEvent, StoredMessage } from "./types.ts";
-import { PLATFORM_LABELS } from "./utils.ts";
+import { PLATFORM_LABELS, writeFileAtomic } from "./utils.ts";
 
 export interface WriteFilesInput {
   folder_relpath: string;
@@ -211,7 +211,7 @@ export function writeConversationFiles(
     }
   }
 
-  fs.writeFileSync(path.join(convDir, "conversation.md"), `${lines.join("\n").trimEnd()}\n`, "utf8");
+  writeFileAtomic(path.join(convDir, "conversation.md"), `${lines.join("\n").trimEnd()}\n`);
 
   if (ctx.save_raw_json) {
     let convEvents: PersistedAuditEvent[] = [];
@@ -249,10 +249,9 @@ export function writeConversationFiles(
     } catch {
       convEvents = [];
     }
-    fs.writeFileSync(
+    writeFileAtomic(
       path.join(convDir, "raw.json"),
-      `${JSON.stringify({ schema_version: ARCHIVE_SCHEMA_VERSION, ...conv, events: convEvents }, null, 2)}\n`,
-      "utf8"
+      `${JSON.stringify({ schema_version: ARCHIVE_SCHEMA_VERSION, ...conv, events: convEvents }, null, 2)}\n`
     );
   }
 }

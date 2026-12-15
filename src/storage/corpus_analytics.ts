@@ -354,7 +354,23 @@ ctx: StorageContext,options?: {
 
 // ==================== P0-3: Incremental Sidebar External IDs ====================
 
-export function listExternalIds(ctx: StorageContext, platform: string, accountId?: string): string[] {
+export interface ExternalConversationMeta {
+  external_id: string;
+  message_count: number;
+  updated_at: string;
+}
+
+/**
+ * Archived conversations for incremental sidebar batch backup. Returns
+ * message_count/updated_at alongside the id so the extension can tell
+ * "already archived and unchanged" apart from "continued elsewhere"
+ * instead of skipping purely on id presence.
+ */
+export function listExternalConversationMeta(
+  ctx: StorageContext,
+  platform: string,
+  accountId?: string
+): ExternalConversationMeta[] {
   const platKey = (platform || "").trim().toLowerCase();
   if (!platKey) return [];
   const clauses = ["platform = ?", "is_deleted = 0"];
@@ -364,9 +380,27 @@ export function listExternalIds(ctx: StorageContext, platform: string, accountId
     params.push(sanitizeAccountId(accountId));
   }
   const rows = ctx.db
-    .prepare(`SELECT external_id FROM conversations WHERE ${clauses.join(" AND ")}`)
-    .all(...params) as Array<{ external_id?: string }>;
-  return rows.map((r) => String(r.external_id || "")).filter(Boolean);
+    .prepare(
+      `SELECT external_id, message_count, updated_at FROM conversations
+       WHERE ${clauses.join(" AND ")}
+       ORDER BY updated_at DESC, id DESC`
+    )
+    .all(...params) as Array<{
+    external_id?: string;
+    message_count?: number;
+    updated_at?: string;
+  }>;
+  return rows
+    .filter((r) => Boolean(r.external_id))
+    .map((r) => ({
+      external_id: String(r.external_id),
+      message_count: Number(r.message_count ?? 0),
+      updated_at: String(r.updated_at || ""),
+    }));
+}
+
+export function listExternalIds(ctx: StorageContext, platform: string, accountId?: string): string[] {
+  return listExternalConversationMeta(ctx, platform, accountId).map((r) => r.external_id);
 }
 
 export function mergeConversations(

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { APP_VERSION } from "./version.ts";
 import os from "node:os";
 import path from "node:path";
 import { repairReplica, runDirectoryMirrorBackup, verifyBackupReplica } from "./backup.ts";
@@ -27,7 +28,9 @@ import type { ExportReminderItem, MaintenanceRunRecord, PlatformHealthItem } fro
 import { parseTimestampMs, todayTaipei } from "./time.ts";
 import { getYearlyReviewPath, writeYearlyReviewHtml } from "./yearly_review.ts";
 
-export const MIN_COMPATIBLE_EXTENSION_VERSION = "3.1.0";
+// Extension must match the app version: DOM adapters change between
+// releases, and an old extension silently captures nothing on new DOM.
+export const MIN_COMPATIBLE_EXTENSION_VERSION = APP_VERSION;
 
 export function compareSemver(a: string, b: string): number {
   const parse = (v: string) =>

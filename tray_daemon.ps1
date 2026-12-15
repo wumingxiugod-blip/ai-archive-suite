@@ -1,4 +1,4 @@
-﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.0.0)
+﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.2.0)
 # Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
 
 param([string]$ProjectDir = "")
@@ -80,14 +80,71 @@ function Get-ListeningServerPid {
     return 0
 }
 
-function Invoke-ArchiveApi($method, $endpoint) {
+function Invoke-ArchiveApi($method, $endpoint, $timeoutSec = 20) {
     Reload-LocalConfig
     $headers = @{}
     if ($script:ApiToken) { $headers["X-Archive-Token"] = $script:ApiToken }
-    return Invoke-RestMethod -Uri "$BaseUrl$endpoint" -Method $method -Headers $headers -TimeoutSec 20
+    return Invoke-RestMethod -Uri "$BaseUrl$endpoint" -Method $method -Headers $headers -TimeoutSec $timeoutSec
+}
+
+# Long-running endpoints (/api/backup/run, /api/backup/verify,
+# /api/maintenance/rebuild-verify) only respond after the work finishes,
+# which can take minutes on a large archive. Run them in a background
+# runspace with a long timeout so the tray menu and watchdog timer are
+# never blocked, and report completion via balloon tip when done.
+$script:BackgroundOps = New-Object System.Collections.ArrayList
+
+function Start-ArchiveApiBackground($name, $endpoints, $menuItem, $onComplete) {
+    Reload-LocalConfig
+    $baseUrl = $BaseUrl
+    $apiToken = $script:ApiToken
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript({
+        param($BaseUrl, $ApiToken, $Endpoints)
+        $results = @()
+        foreach ($endpoint in $Endpoints) {
+            $headers = @{}
+            if ($ApiToken) { $headers["X-Archive-Token"] = $ApiToken }
+            $results += Invoke-RestMethod -Uri "$BaseUrl$endpoint" -Method POST -Headers $headers -TimeoutSec 600
+        }
+        return $results
+    }).AddArgument($baseUrl).AddArgument($apiToken).AddArgument($endpoints)
+    $handle = $ps.BeginInvoke()
+    if ($menuItem) { $menuItem.Enabled = $false }
+    [void]$script:BackgroundOps.Add(@{
+        Name = $name
+        PowerShell = $ps
+        Handle = $handle
+        MenuItem = $menuItem
+        OnComplete = $onComplete
+    })
+    Write-Log "Background operation started: $name"
+}
+
+function Complete-BackgroundOps {
+    foreach ($op in @($script:BackgroundOps)) {
+        if (-not $op.Handle.IsCompleted) { continue }
+        [void]$script:BackgroundOps.Remove($op)
+        if ($op.MenuItem) { $op.MenuItem.Enabled = $true }
+        try {
+            $results = @($op.PowerShell.EndInvoke($op.Handle))
+            if ($op.PowerShell.HadErrors -and $results.Count -eq 0) {
+                $errText = ($op.PowerShell.Streams.Error | Select-Object -First 1).Exception.Message
+                throw $errText
+            }
+            & $op.OnComplete $results $null
+            Write-Log "Background operation finished: $($op.Name)"
+        } catch {
+            & $op.OnComplete $null $_.Exception.Message
+            Write-Log "Background operation failed: $($op.Name): $($_.Exception.Message)"
+        } finally {
+            $op.PowerShell.Dispose()
+        }
+    }
 }
 
 function Start-ArchiveServer {
+    $script:Stopping = $false
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) { return }
     if (Test-ArchiveHealth) {
         $script:AttachedExternal = $true
@@ -107,20 +164,50 @@ function Start-ArchiveServer {
 }
 
 function Stop-RunningServerProcess {
-    if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+    # Ask the server to shut down gracefully first (POST /api/shutdown
+    # with the API token) so in-flight writes finish and the DB closes
+    # cleanly; only fall back to taskkill /F if it does not stop.
+    $script:Stopping = $true
+    $stoppedGracefully = $false
+    if (Test-ArchiveHealth) {
         try {
-            & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
+            Invoke-ArchiveApi "POST" "/api/shutdown" 5 | Out-Null
         } catch {}
-        $script:ServerProc = $null
-    } elseif ($script:AttachedExternal) {
-        $extPid = Get-ListeningServerPid
-        if ($extPid -gt 0) {
-            try {
-                & taskkill /PID $extPid /T /F | Out-Null
-            } catch {}
+        $deadline = (Get-Date).AddSeconds(8)
+        while ((Get-Date) -lt $deadline) {
+            $procExited = (-not $script:ServerProc) -or $script:ServerProc.HasExited
+            if ($procExited -and -not (Test-ArchiveHealth)) {
+                $stoppedGracefully = $true
+                break
+            }
+            if ($script:AttachedExternal -and -not (Test-ArchiveHealth)) {
+                $stoppedGracefully = $true
+                break
+            }
+            Start-Sleep -Milliseconds 400
         }
-        $script:AttachedExternal = $false
+        if ($stoppedGracefully) {
+            Write-Log "AI Archive Suite server shut down gracefully."
+        }
     }
+    if (-not $stoppedGracefully) {
+        if ($script:ServerProc -and -not $script:ServerProc.HasExited) {
+            Write-Log "Graceful shutdown did not take effect; force-killing server process tree."
+            try {
+                & taskkill /PID $script:ServerProc.Id /T /F | Out-Null
+            } catch {}
+        } elseif ($script:AttachedExternal) {
+            $extPid = Get-ListeningServerPid
+            if ($extPid -gt 0) {
+                Write-Log "Graceful shutdown did not take effect; force-killing attached server PID $extPid."
+                try {
+                    & taskkill /PID $extPid /T /F | Out-Null
+                } catch {}
+            }
+        }
+    }
+    $script:ServerProc = $null
+    $script:AttachedExternal = $false
 }
 
 function Stop-ArchiveServer {
@@ -192,7 +279,7 @@ function Check-MaintenanceAlerts {
 # Build NotifyIcon
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = [System.Drawing.SystemIcons]::Application
-$tray.Text = "AI Archive Suite v3.0 終身封存背景運行中 ($BaseUrl)"
+$tray.Text = "AI Archive Suite v3.2.0 終身封存背景運行中 ($BaseUrl)"
 $tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -202,30 +289,31 @@ $itemOpen.Add_Click({ Start-Process $BaseUrl })
 
 $itemBackup = $menu.Items.Add("立即執行異地備份")
 $itemBackup.Add_Click({
-    try {
-        $res = Invoke-ArchiveApi "POST" "/api/backup/run"
-        if ($res.ok) {
+    $tray.ShowBalloonTip(3000, "AI Archive 異地備份執行中", "備份在背景執行，完成後會再通知（封存越大耗時越久）。", [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-ArchiveApiBackground "backup-run" @("/api/backup/run") $itemBackup {
+        param($results, $errorMessage)
+        if ($errorMessage) {
+            $tray.ShowBalloonTip(5000, "AI Archive 異地備份失敗", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
+        } elseif ($results[0].ok) {
             $tray.ShowBalloonTip(4000, "AI Archive 異地備份完成", "已成功同步所有異地備份目標與 SHA-256 清單。", [System.Windows.Forms.ToolTipIcon]::Info)
         } else {
             $tray.ShowBalloonTip(6000, "AI Archive 異地備份失敗", "部分或全部備份目標失敗，請開啟儀表板「封存維護中心」檢視。", [System.Windows.Forms.ToolTipIcon]::Error)
         }
-    } catch {
-        $tray.ShowBalloonTip(5000, "AI Archive 異地備份失敗", "$($_.Exception.Message)", [System.Windows.Forms.ToolTipIcon]::Error)
     }
 })
 
 $itemVerify = $menu.Items.Add("立即校驗所有副本與重建驗證")
 $itemVerify.Add_Click({
-    try {
-        $rep = Invoke-ArchiveApi "POST" "/api/backup/verify"
-        $reb = Invoke-ArchiveApi "POST" "/api/maintenance/rebuild-verify"
-        if ($rep.ok -and $reb.ok) {
+    $tray.ShowBalloonTip(3000, "AI Archive 校驗執行中", "副本校驗與重建驗證在背景執行，完成後會再通知。", [System.Windows.Forms.ToolTipIcon]::Info)
+    Start-ArchiveApiBackground "verify" @("/api/backup/verify", "/api/maintenance/rebuild-verify") $itemVerify {
+        param($results, $errorMessage)
+        if ($errorMessage) {
+            $tray.ShowBalloonTip(5000, "AI Archive 校驗執行錯誤", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
+        } elseif ($results[0].ok -and $results[1].ok) {
             $tray.ShowBalloonTip(4500, "AI Archive 校驗全部通過", "異地副本 SHA-256 與資料庫重建驗證均正常。", [System.Windows.Forms.ToolTipIcon]::Info)
         } else {
             $tray.ShowBalloonTip(7000, "AI Archive 校驗發現異常", "請立即開啟儀表板「封存維護中心」檢視詳細異常清單！", [System.Windows.Forms.ToolTipIcon]::Error)
         }
-    } catch {
-        $tray.ShowBalloonTip(5000, "AI Archive 校驗執行錯誤", "$($_.Exception.Message)", [System.Windows.Forms.ToolTipIcon]::Error)
     }
 })
 
@@ -256,7 +344,7 @@ $tray.Add_DoubleClick({ Start-Process $BaseUrl })
 
 # Start server immediately
 Start-ArchiveServer
-$tray.ShowBalloonTip(3000, "AI Archive Suite v3.0 已於背景啟動", "24/7 終身封存與自動維護排程運行中，雙擊系統匣圖示開啟儀表板。", [System.Windows.Forms.ToolTipIcon]::Info)
+$tray.ShowBalloonTip(3000, "AI Archive Suite v3.2.0 已於背景啟動", "24/7 終身封存與自動維護排程運行中，雙擊系統匣圖示開啟儀表板。", [System.Windows.Forms.ToolTipIcon]::Info)
 
 # Health watchdog timer (auto-restart if Node crashes)
 $timer = New-Object System.Windows.Forms.Timer
@@ -294,6 +382,12 @@ $alertTimer.Add_Tick({
     }
 })
 $alertTimer.Start()
+
+# Poll background long-running operations for completion
+$bgOpsTimer = New-Object System.Windows.Forms.Timer
+$bgOpsTimer.Interval = 2000
+$bgOpsTimer.Add_Tick({ Complete-BackgroundOps })
+$bgOpsTimer.Start()
 
 [System.Windows.Forms.Application]::Run()
 $mutex.ReleaseMutex()

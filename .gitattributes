@@ -1,3 +1,10 @@
 # R4: Prevent Git CRLF conversion on golden-file fixtures so byte-for-byte
 # format regression tests remain identical on Windows and Linux.
 tests/fixtures/** -text
+
+# Windows scripts must keep CRLF line endings: cmd.exe goto/label parsing
+# and some PowerShell/VBS hosts misbehave with LF-only files.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.vbs text eol=crlf

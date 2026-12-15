@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "../src/config.ts";
 import { assertSqliteFts5Available } from "../src/runtime_check.ts";
 import { ArchiveStorage } from "../src/storage.ts";
+import { APP_VERSION } from "../src/version.ts";
 
 export interface JsonRpcRequest {
   jsonrpc?: string;
@@ -124,7 +125,7 @@ export function handleMcpRequest(
         },
         serverInfo: {
           name: "ai-archive-suite-mcp",
-          version: "3.1.0",
+          version: APP_VERSION,
         },
       },
     };

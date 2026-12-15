@@ -1137,7 +1137,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     }
   });
 
-  it("S4: Chrome extension version synced to 3.1.0, X-Extension-Version recorded in /api/health, and outdated version raises extension_outdated warning", async () => {
+  it("S4: Chrome extension version synced to package.json (3.2.0), X-Extension-Version recorded in /api/health, and outdated version raises extension_outdated warning", async () => {
     const manifestJson = JSON.parse(
       fs.readFileSync(path.resolve(process.cwd(), "chrome_extension/manifest.json"), "utf8")
     ) as { version: string };
@@ -1146,7 +1146,8 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     ) as { version: string };
     assert.equal(manifestJson.version, pkgJson.version, "chrome_extension/manifest.json version must match package.json");
     assert.equal(compareSemver("2.4.0", MIN_COMPATIBLE_EXTENSION_VERSION) < 0, true);
-    assert.equal(compareSemver("3.1.0", MIN_COMPATIBLE_EXTENSION_VERSION) >= 0, true);
+    assert.equal(compareSemver("3.1.0", MIN_COMPATIBLE_EXTENSION_VERSION) < 0, true, "3.1.0 extension must be below the 3.2.0 minimum");
+    assert.equal(compareSemver(pkgJson.version, MIN_COMPATIBLE_EXTENSION_VERSION) >= 0, true);
 
     const tmp = makeTempDir("ai-archive-s4-");
     const archiveDir = path.join(tmp, "AI_Archive");
@@ -1183,18 +1184,18 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
         "Outdated extension version 2.4.0 must emit extension_outdated warning"
       );
 
-      // Update extension to 3.1.0 -> warning clears
+      // Update extension to the current version -> warning clears
       const h2 = await fetch(`${srv.base}/api/health`, {
-        headers: { "X-Extension-Version": "3.1.0" },
+        headers: { "X-Extension-Version": pkgJson.version },
       });
       const health2 = (await h2.json()) as { extension_version: string | null };
-      assert.equal(health2.extension_version, "3.1.0");
+      assert.equal(health2.extension_version, pkgJson.version);
 
       const st2 = scheduler.getMaintenanceStatus();
       assert.equal(
         st2.alerts.some((a) => a.code === "extension_outdated"),
         false,
-        "Up-to-date extension version 3.1.0 must clear extension_outdated warning"
+        "Up-to-date extension version must clear extension_outdated warning"
       );
     } finally {
       await srv.close();
