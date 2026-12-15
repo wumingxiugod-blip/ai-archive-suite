@@ -1393,6 +1393,30 @@ describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Rev
       true
     );
 
+    // ChatGPT batch: sidebar /c/<uuid> links (live structure unverified).
+    const chatgptDoc: any = {
+      querySelectorAll: (sel: string) =>
+        sel.includes("/c/")
+          ? [
+              fakeLink("/c/6a6b7c8d-1234-5678-9abc-def012345678", "判定組織切片"),
+              fakeLink("/c/11112222-3333-4444-5555-666677778888", "第二篇"),
+            ]
+          : [],
+    };
+    const chatgptItems = registry.collectSidebarHistoryItems("chatgpt", chatgptDoc);
+    assert.deepEqual(
+      chatgptItems.map((i: any) => [i.label, i.externalId]),
+      [
+        ["判定組織切片", "6a6b7c8d-1234-5678-9abc-def012345678"],
+        ["第二篇", "11112222-3333-4444-5555-666677778888"],
+      ]
+    );
+    assert.equal(
+      registry.getAdapterForUrl("https://chatgpt.com/c/6a6b7c8d-1234-5678-9abc-def012345678")
+        .supportsBatchSidebarBackup,
+      true
+    );
+
     const fakeBtn = (text: string, aria = ""): any => ({
       nodeType: 1,
       tagName: "BUTTON",

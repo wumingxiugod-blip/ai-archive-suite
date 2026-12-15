@@ -827,9 +827,9 @@
   async function batchBackupSidebarHistory(explicitAccountId = "", options = {}) {
     if (batchRunning) return { ok: false, reason: "already_running" };
     const adapter = window.AIArchiveAdapters && window.AIArchiveAdapters.getAdapterForUrl(location.href);
-    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi", "muse", "claude", "grok"]);
+    const supportedBatchPlatforms = new Set(["google_ai", "qwen", "kimi", "muse", "claude", "grok", "chatgpt"]);
     if (!adapter || !supportedBatchPlatforms.has(adapter.platform)) {
-      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi、Muse、Claude、Grok）" };
+      return { ok: false, reason: "目前頁面不支援側邊欄批次補抓（支援 Google AI 模式、Qwen、Kimi、Muse、Claude、Grok、ChatGPT）" };
     }
 
     const accountId = (explicitAccountId || "").trim() || resolveAccountId(adapter);
