@@ -49,6 +49,11 @@ jobs:
           REQUIRE_PYTHON_TESTS: "1"
         run: npm run test:ci
 
+      - name: Windows tray/autostart smoke test
+        if: matrix.os == 'windows-latest' && matrix.node-version == '24'
+        shell: powershell
+        run: .\scripts\windows_smoke.ps1
+
       - name: Annotate failed tests
         if: failure()
         run: node scripts/ci_annotate_failures.mjs test-results.tap
