@@ -21,6 +21,7 @@ import { writeConversationFiles } from "./markdown.ts";
 import type { WriteFilesInput } from "./markdown.ts";
 import * as peopleStages from "./people_stages.ts";
 import * as queries from "./queries.ts";
+import * as review from "./review.ts";
 import { toDeletedMessage, toStoredMessage } from "./row_mappers.ts";
 import { initArchiveDb } from "./schema.ts";
 import { getSharp } from "./sharp_loader.ts";
@@ -58,16 +59,20 @@ import {
   looseMatchKey,
   MAX_PREVIOUS_VERSIONS,
   normalizeForLooseMatch,
+  normalizeLoneSurrogates,
   parseIsoMs,
   parseJsonSafe,
   sanitizeAccountId,
   sanitizeExternalUrl,
   sanitizeFilename,
+  safePreview,
   shortHash,
   sniffMimeFromBytes,
   stripSnippetSentinels,
   utcNowIso,
   writeFileAtomic,
+  rollbackQuietly,
+  CONSISTENCY_MARKER_SQL,
 } from "./utils.ts";
 
 export class ArchiveStorage {
@@ -247,6 +252,20 @@ export class ArchiveStorage {
     this.db.exec(`VACUUM INTO '${escapedSnapshotPath}';`);
   }
 
+  /**
+   * Cheap write-activity marker for backup consistency checks: row counts and
+   * max ids. Any conversation/message/event/asset write during a backup
+   * freeze changes at least one field (edits record audit events).
+   */
+  getConsistencyMarker(): Record<string, number | string> {
+    const row = this.db.prepare(CONSISTENCY_MARKER_SQL).get() as Record<string, unknown>;
+    const out: Record<string, number | string> = {};
+    for (const [k, v] of Object.entries(row || {})) {
+      out[k] = typeof v === "number" ? v : String(v ?? "");
+    }
+    return out;
+  }
+
   private getCtx(): StorageContext {
     return {
       db: this.db,
@@ -320,6 +339,25 @@ export class ArchiveStorage {
   }
 
   private recordEvent(event: Omit<AuditEvent, "id" | "recorded_at">): void {
+    // Normalize lone surrogates before writing to BOTH SQLite and the
+    // JSONL audit log, otherwise the DB stores U+FFFD while the JSONL
+    // keeps \uXXXX escapes and rebuild dedup sees them as different events.
+    const n = (v: string | undefined) =>
+      v === undefined ? v : normalizeLoneSurrogates(v);
+    event = {
+      ...event,
+      event_type: normalizeLoneSurrogates(event.event_type || "") as typeof event.event_type,
+      occurred_at: normalizeLoneSurrogates(event.occurred_at || ""),
+      last_seen_at: n(event.last_seen_at),
+      platform: normalizeLoneSurrogates(event.platform || ""),
+      account_id: normalizeLoneSurrogates(event.account_id || ""),
+      conversation_title: normalizeLoneSurrogates(event.conversation_title || ""),
+      role: n(event.role),
+      speaker: n(event.speaker),
+      content_preview: n(event.content_preview),
+      previous_content: n(event.previous_content),
+      new_content: n(event.new_content),
+    };
     const recordedAt = utcNowIso();
     this.db
       .prepare(
@@ -361,7 +399,7 @@ export class ArchiveStorage {
           last_seen_at: event.last_seen_at || "",
           platform: event.platform,
           account_id: event.account_id,
-          external_id: externalId,
+          external_id: normalizeLoneSurrogates(externalId),
           conversation_title: event.conversation_title,
           role: event.role || "",
           speaker: event.speaker || "",
@@ -825,8 +863,53 @@ export class ArchiveStorage {
             .run(now, convIdFast);
           this.db.exec("COMMIT;");
         } catch (err) {
-          this.db.exec("ROLLBACK;");
+          rollbackQuietly(this.db);
           throw err;
+        }
+        // Compensation: content hash matched, but the on-disk folder may
+        // be missing (e.g. an earlier writeFiles was interrupted after
+        // COMMIT). Rewrite the disk files so rebuild_verify can see it.
+        try {
+          const folderRel = String(existingRow.folder_relpath || "");
+          const absDir = folderRel
+            ? review.resolveInsideArchive(this.getCtx(), folderRel)
+            : null;
+          const hasDiskFile =
+            absDir !== null &&
+            absDir !== path.resolve(this.archive_dir) &&
+            fs.existsSync(path.join(absDir, "raw.json")) &&
+            fs.existsSync(path.join(absDir, "conversation.md"));
+          if (absDir !== null && absDir !== path.resolve(this.archive_dir) && !hasDiskFile) {
+            const existingConv = this.getConversation(convIdFast, { eventsLimit: 1 });
+            if (existingConv) {
+              this.writeFiles({
+                folder_relpath: existingConv.folder_relpath,
+                platform: existingConv.platform,
+                account_id: existingConv.account_id,
+                external_id: existingConv.external_id,
+                title: existingConv.title,
+                url: existingConv.url,
+                source_type: existingConv.source_type,
+                model_name: existingConv.model_name,
+                system_prompt: existingConv.system_prompt,
+                custom_instructions: existingConv.custom_instructions,
+                project_name: existingConv.project_name,
+                model_params: existingConv.model_params,
+                has_sensitive: existingConv.has_sensitive,
+                sensitive_types: existingConv.sensitive_types,
+                branches: existingConv.branches,
+                created_at: existingConv.created_at,
+                updated_at: existingConv.updated_at,
+                last_seen_at: now,
+                is_deleted: existingConv.is_deleted,
+                deleted_at: existingConv.deleted_at,
+                messages: existingConv.messages,
+                deleted_messages: existingConv.deleted_messages,
+              });
+            }
+          }
+        } catch {
+          // Non-fatal: rebuild review UI can still repair missing folders.
         }
         return {
           status: "unchanged",
@@ -959,7 +1042,7 @@ export class ArchiveStorage {
           role: nm.role,
           speaker: nm.speaker,
           seq: nm.seq,
-          content_preview: nm.content_md.slice(0, 140),
+          content_preview: safePreview(nm.content_md, 140),
           previous_content: prevSlot.content_md,
           new_content: nm.content_md,
         });
@@ -1079,7 +1162,7 @@ export class ArchiveStorage {
             role: nm.role,
             speaker: nm.speaker,
             seq: nm.seq,
-            content_preview: nm.content_md.slice(0, 140),
+            content_preview: safePreview(nm.content_md, 140),
             new_content: nm.content_md,
           });
         }
@@ -1190,7 +1273,7 @@ export class ArchiveStorage {
             role: pm.role,
             speaker: pm.speaker,
             seq: pm.seq,
-            content_preview: pm.content_md.slice(0, 140),
+            content_preview: safePreview(pm.content_md, 140),
             previous_content: pm.content_md,
           });
         }
@@ -1324,7 +1407,7 @@ export class ArchiveStorage {
         );
         this.db.exec("COMMIT;");
       } catch (err) {
-        this.db.exec("ROLLBACK;");
+        rollbackQuietly(this.db);
         throw err;
       }
 
@@ -1427,7 +1510,7 @@ export class ArchiveStorage {
       );
       this.db.exec("COMMIT;");
     } catch (err) {
-      this.db.exec("ROLLBACK;");
+      rollbackQuietly(this.db);
       throw err;
     }
 
@@ -1452,7 +1535,7 @@ export class ArchiveStorage {
         role: m.role,
         speaker: m.speaker,
         seq: m.seq,
-        content_preview: m.content_md.slice(0, 140),
+        content_preview: safePreview(m.content_md, 140),
         new_content: m.content_md,
       });
     }
@@ -2180,6 +2263,26 @@ export class ArchiveStorage {
 
   findDuplicateOrSimilarConversations(limit = 40) {
     return corpusAnalytics.findDuplicateOrSimilarConversations(this.getCtx(), limit);
+  }
+
+  compareConversations(idA: number, idB: number) {
+    return review.compareConversations(this.getCtx(), idA, idB);
+  }
+
+  ignoreDuplicatePair(idA: number, idB: number) {
+    return review.ignoreDuplicatePair(this.getCtx(), idA, idB);
+  }
+
+  getRebuildReviewDetails() {
+    return review.getRebuildReviewDetails(this.getCtx());
+  }
+
+  repairMissingConversationFolders(conversationIds: number[]) {
+    return review.repairMissingConversationFolders(this.getCtx(), conversationIds);
+  }
+
+  repairAuditSurrogates() {
+    return review.repairAuditSurrogates(this.getCtx());
   }
 
   listPendingOcrAssets(limit = 50) {

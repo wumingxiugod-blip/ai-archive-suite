@@ -8,7 +8,7 @@ import type {
   SpeakerSuggestion,
   StoredMessage,
 } from "./types.ts";
-import { shortHash, utcNowIso } from "./utils.ts";
+import { rollbackQuietly, shortHash, utcNowIso } from "./utils.ts";
 
 export function listLifeStages(ctx: StorageContext): LifeStageRecord[] {
   const rows = ctx.db
@@ -228,7 +228,7 @@ ctx: StorageContext,input: {
     }
     ctx.db.exec("COMMIT;");
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 
@@ -282,7 +282,7 @@ ctx: StorageContext,
     }
     ctx.db.exec("COMMIT;");
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 
@@ -418,7 +418,7 @@ ctx: StorageContext,input: {
       );
       ctx.db.exec("COMMIT;");
     } catch (err) {
-      ctx.db.exec("ROLLBACK;");
+      rollbackQuietly(ctx.db);
       throw err;
     }
 

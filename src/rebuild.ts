@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { detectSensitivePatterns, sanitizeBranches, sanitizeCitations, sanitizeModelParams } from "./detectors.ts";
 import {
   ArchiveStorage,
   guessMimeFromFilename,
+  normalizeLoneSurrogates,
   PLATFORM_LABELS,
   sanitizeAccountId,
   shortHash,
@@ -20,6 +20,8 @@ import type {
   StoredMessage,
 } from "./storage.ts";
 import { readLifeStagesMetadataFile, readPeopleMetadataFile } from "./user_metadata.ts";
+import { makeTempDirNearSync } from "./backup.ts";
+import { describeStorageError } from "./storage/utils.ts";
 
 export interface RebuildResult {
   ok: boolean;
@@ -501,22 +503,25 @@ function scanAssetsForRebuild(assetsDir: string): Array<{
   return results;
 }
 
-function auditEventKey(evt: PersistedAuditEvent): string {
+export function auditEventKey(evt: PersistedAuditEvent): string {
+  // Normalize lone surrogates: _audit_events.jsonl may carry \uXXXX lone
+  // surrogate escapes while SQLite/raw.json hold U+FFFD for the same event.
+  const n = (v: string) => normalizeLoneSurrogates(String(v ?? ""));
   return JSON.stringify([
-    evt.event_type,
-    evt.occurred_at,
-    evt.recorded_at,
-    evt.last_seen_at,
-    evt.platform,
-    evt.account_id,
-    evt.external_id,
-    evt.conversation_title,
-    evt.role,
-    evt.speaker,
+    n(evt.event_type),
+    n(evt.occurred_at),
+    n(evt.recorded_at),
+    n(evt.last_seen_at),
+    n(evt.platform),
+    n(evt.account_id),
+    n(evt.external_id),
+    n(evt.conversation_title),
+    n(evt.role),
+    n(evt.speaker),
     evt.seq,
-    evt.content_preview,
-    evt.previous_content,
-    evt.new_content,
+    n(evt.content_preview),
+    n(evt.previous_content),
+    n(evt.new_content),
   ]);
 }
 
@@ -849,7 +854,7 @@ function compareRebuildSnapshots(
  */
 export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerifyResult {
   const checkedAt = utcNowIso();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-rebuild-verify-"));
+  const tmpDir = makeTempDirNearSync(liveStorage.archive_dir, ".ai-archive-rebuild-verify-");
   const tmpDbPath = path.join(tmpDir, "rebuilt.db");
 
   try {
@@ -872,6 +877,8 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
     } finally {
       rebuiltStorage.close();
     }
+  } catch (err) {
+    throw new Error(describeStorageError(err, `rebuild-verify 失敗（暫存位於 ${path.dirname(tmpDir)} 同磁碟）`), { cause: err });
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -889,7 +896,7 @@ export async function verifyArchiveRebuildAsync(
   liveStorage: ArchiveStorage
 ): Promise<RebuildVerifyResult> {
   const checkedAt = utcNowIso();
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-rebuild-verify-"));
+  const tmpDir = makeTempDirNearSync(liveStorage.archive_dir, ".ai-archive-rebuild-verify-");
   const tmpDbPath = path.join(tmpDir, "rebuilt.db");
 
   try {
@@ -910,6 +917,8 @@ export async function verifyArchiveRebuildAsync(
       workerOut.rebuiltSnap,
       checkedAt
     );
+  } catch (err) {
+    throw new Error(describeStorageError(err, `rebuild-verify 失敗（暫存位於 ${path.dirname(tmpDir)} 同磁碟）`), { cause: err });
   } finally {
     try {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1017,7 +1026,7 @@ export function verifyReplicaRebuild(replicaDir: string): ReplicaRebuildVerifyRe
     }
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-archive-replica-rebuild-"));
+  const tmpDir = makeTempDirNearSync(resolvedReplica, ".ai-archive-replica-rebuild-");
   const tmpDbPath = path.join(tmpDir, "replica_rebuilt.db");
   try {
     const summary = rebuildDatabaseFromArchiveDir(resolvedReplica, {
@@ -1059,7 +1068,7 @@ export function verifyReplicaRebuild(replicaDir: string): ReplicaRebuildVerifyRe
       errors,
     };
   } catch (err) {
-    errors.push(err instanceof Error ? err.message : String(err));
+    errors.push(describeStorageError(err, `副本重建失敗（暫存位於 ${path.dirname(tmpDir)} 同磁碟）`));
     return {
       ok: false,
       destination: resolvedReplica,

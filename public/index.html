@@ -324,6 +324,18 @@
     .filter-drawer-grid { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
     .load-more-wrap { padding: 8px; text-align: center; }
     .load-more-wrap button { width: 100%; }
+    .compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+    @media (max-width: 960px) { .compare-grid { grid-template-columns: 1fr; } }
+    .compare-col { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+    .compare-msg { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; background: var(--panel-2); }
+    .compare-msg.same { border-color: rgba(34,197,94,0.55); background: rgba(34,197,94,0.10); }
+    .compare-msg.only { border-color: rgba(245,158,11,0.6); background: rgba(245,158,11,0.10); }
+    .compare-msg.first-diff { outline: 2px solid var(--err); }
+    .compare-msg-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; display:flex; gap:6px; flex-wrap:wrap; }
+    .compare-msg-body { white-space: pre-wrap; word-break: break-word; line-height: 1.55; max-height: 320px; overflow-y: auto; }
+    .review-details { margin-top: 8px; }
+    .review-details summary { cursor: pointer; font-weight: 600; }
+    .diff-char { background: rgba(239,68,68,0.35); padding: 0 2px; border-radius: 3px; font-weight: 700; }
     .in-conv-bar {
       display: flex; align-items: center; gap: 6px; padding: 8px 20px;
       background: var(--panel); border-bottom: 1px solid var(--border); font-size: 12px; flex-wrap: wrap;
@@ -668,6 +680,15 @@
             <button type="button" id="btnRefreshDuplicates" style="padding:4px 9px;font-size:11.5px;">重新偵測</button>
           </h3>
           <div id="duplicatesBox" style="font-size:12.5px;color:var(--muted);">載入中...</div>
+          <div id="duplicateCompareBox"></div>
+        </div>
+
+        <div class="card">
+          <h3>
+            <span>重建驗證不一致審查（rebuild_verify）</span>
+            <button type="button" id="btnRefreshRebuildReview" style="padding:4px 9px;font-size:11.5px;">重新檢查</button>
+          </h3>
+          <div id="rebuildReviewBox" style="font-size:12.5px;color:var(--muted);">載入中...</div>
         </div>
 
         <div class="grid-2">
@@ -1357,6 +1378,7 @@
         loadYearlyReviews();
         loadAnalytics();
         loadDuplicates();
+        loadRebuildReview();
       }
     }
     document.querySelectorAll(".nav-tab").forEach(btn => {
@@ -2299,7 +2321,18 @@
     }
     document.getElementById("btnRefreshAnalytics").addEventListener("click", loadAnalytics);
 
-    // ==================== P3-5: Cross-platform Duplicates / Similar Conversations ====================
+    // ==================== P3-5: Duplicate manual review ====================
+    let currentCompare = null;
+
+    function dupReasonText(pair) {
+      const parts = [pair.reason || "疑似重複"];
+      if (pair.title_same) parts.push("標題相同（不代表內容相同）");
+      if (typeof pair.first_prompt_similarity === "number") {
+        parts.push(`首則提問相似 ${Math.round(pair.first_prompt_similarity * 100)}%`);
+      }
+      return parts.join(" · ");
+    }
+
     async function loadDuplicates() {
       const box = document.getElementById("duplicatesBox");
       if (!box) return;
@@ -2309,7 +2342,7 @@
         const data = await res.json();
         const items = data.items || [];
         if (!items.length) {
-          box.innerHTML = `<span style="color:var(--muted);">目前未偵測到高度相似或重複的對話。</span>`;
+          box.innerHTML = `<span style="color:var(--muted);">目前未偵測到高度相似或重複的對話（已忽略的配對不會再出現）。</span>`;
           return;
         }
         box.innerHTML = "";
@@ -2326,14 +2359,37 @@
                 <strong>#${a.id} [${escapeHtml(a.platform)}] ${escapeHtml(a.title)}</strong> (${a.message_count} 則)
                 <span style="color:var(--muted);"> ↔ </span>
                 <strong>#${b.id} [${escapeHtml(b.platform)}] ${escapeHtml(b.title)}</strong> (${b.message_count} 則)
-                <div style="font-size:11px;color:var(--muted);margin-top:2px;">原因：${escapeHtml(pair.reason)}（相似度 ${Math.round((pair.similarity || 0) * 100)}%）</div>
+                <div style="font-size:11px;color:var(--muted);margin-top:2px;">原因：${escapeHtml(dupReasonText(pair))}。內容是否相同請按「對照審查」。</div>
               </div>
-              <div style="display:flex;gap:6px;">
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="primary" data-compare="1" style="padding:3px 8px;font-size:11px;">對照審查</button>
+                <button type="button" data-ignore="1" style="padding:3px 8px;font-size:11px;">不是重複</button>
                 <button type="button" data-relate="1" style="padding:3px 8px;font-size:11px;">標記關聯</button>
-                <button type="button" class="primary" data-merge="1" style="padding:3px 8px;font-size:11px;">合併至 #${a.id}</button>
               </div>
             </div>
           `;
+          row.querySelector("button[data-compare]").addEventListener("click", () => openDuplicateCompare(a.id, b.id));
+          row.querySelector("button[data-ignore]").addEventListener("click", async (e) => {
+            if (!confirm(`確定 #${a.id} 與 #${b.id} 不是重複？之後這組不會再出現在清單。`)) return;
+            const btn = e.currentTarget;
+            setBtnBusy(btn, true, "處理中...");
+            try {
+              const r = await fetch("/api/maintenance/duplicates/ignore", {
+                method: "POST",
+                headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ a: a.id, b: b.id })
+              });
+              const d = await r.json().catch(() => ({}));
+              if (r.ok) {
+                showToast(`已忽略配對 #${a.id} ↔ #${b.id}`);
+                if (currentCompare && ((currentCompare.a.id === a.id && currentCompare.b.id === b.id) || (currentCompare.a.id === b.id && currentCompare.b.id === a.id))) {
+                  document.getElementById("duplicateCompareBox").innerHTML = ""; currentCompare = null;
+                }
+                loadDuplicates();
+              }
+              else showToast(d.detail || "忽略失敗");
+            } finally { setBtnBusy(btn, false); }
+          });
           row.querySelector("button[data-relate]").addEventListener("click", async () => {
             const r = await fetch(`/api/conversations/${a.id}/relate`, {
               method: "POST",
@@ -2341,20 +2397,7 @@
               body: JSON.stringify({ related_id: b.id })
             });
             if (r.ok) { showToast(`已將對話 #${a.id} 與 #${b.id} 標記為關聯！`); loadDuplicates(); }
-          });
-          row.querySelector("button[data-merge]").addEventListener("click", async () => {
-            const r = await fetch(`/api/conversations/${a.id}/merge`, {
-              method: "POST",
-              headers: authHeaders({ "Content-Type": "application/json" }),
-              body: JSON.stringify({ source_id: b.id })
-            });
-            const d = await r.json();
-            if (r.ok) {
-              showToast(`合併完成！新增 ${d.added_messages || 0} 則不重複訊息至對話 #${a.id}`);
-              loadDuplicates(); loadStats(); loadConversations(false);
-            } else {
-              showToast(d.detail || "合併失敗");
-            }
+            else { const d = await r.json().catch(() => ({})); showToast(d.detail || "標記關聯失敗"); }
           });
           box.appendChild(row);
         });
@@ -2362,7 +2405,241 @@
         box.innerHTML = `<span style="color:var(--err);">無法載入疑似重複對話：${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
       }
     }
+
+    function renderCompareMessages(messages, side, firstDiffSeq) {
+      if (!messages.length) return `<div style="color:var(--muted);font-size:12px;">（無訊息）</div>`;
+      return messages.map(m => {
+        const statusText = m.status === "same"
+          ? `相同（對應對方 #${m.matched_seq}）`
+          : (side === "a" ? "僅左邊有" : "僅右邊有");
+        const isFirstDiff = firstDiffSeq !== null && firstDiffSeq !== undefined && m.seq === firstDiffSeq;
+        return `
+          <div class="compare-msg ${m.status === "same" ? "same" : "only"}${isFirstDiff ? " first-diff" : ""}">
+            <div class="compare-msg-head">
+              <span>#${m.seq}</span><span>${escapeHtml(m.speaker || m.role)}</span>
+              <span>${escapeHtml(statusText)}</span>
+              ${isFirstDiff ? `<span style="color:#fca5a5;font-weight:700;">← 第一處不同</span>` : ""}
+              ${m.content_truncated ? `<span>（內容過長，已截斷顯示，前 ${m.content_md.length} / 共 ${m.content_length} 字）</span>` : ""}
+            </div>
+            <div class="compare-msg-body">${escapeHtml(m.content_md)}</div>
+          </div>`;
+      }).join("");
+    }
+
+    async function openDuplicateCompare(aId, bId) {
+      const box = document.getElementById("duplicateCompareBox");
+      if (!box) return;
+      box.innerHTML = `<div class="alert-card" style="margin-top:10px;">載入對照中...</div>`;
+      box.scrollIntoView({ behavior: "smooth", block: "start" });
+      try {
+        const res = await fetch(`/api/maintenance/duplicates/compare?a=${aId}&b=${bId}`, { headers: authHeaders() });
+        const d = await res.json();
+        if (!res.ok) { box.innerHTML = `<div class="alert-card critical" style="margin-top:10px;">${escapeHtml(d.detail || "載入對照失敗")}</div>`; return; }
+        currentCompare = d;
+        const st = d.stats || {};
+        const ratePct = Math.round((st.content_same_rate || 0) * 100);
+        const firstDiff = st.first_diff;
+        const mergeAdded = (d.merge_preview && d.merge_preview.added_messages) || [];
+        box.innerHTML = `
+          <div class="alert-card info" style="margin-top:10px;">
+            <div style="font-weight:700;">對照審查：#${d.a.id} [${escapeHtml(d.a.platform)}] ${escapeHtml(d.a.title)} ↔ #${d.b.id} [${escapeHtml(d.b.platform)}] ${escapeHtml(d.b.title)}</div>
+            <div style="font-size:12.5px;margin-top:6px;line-height:1.7;">
+              標題${d.title_same ? "相同" : "不同"}${typeof d.first_prompt_similarity === "number" ? ` · 首則提問相似 ${Math.round(d.first_prompt_similarity * 100)}%` : ""}<br>
+              左邊 ${st.a_count} 則 · 右邊 ${st.b_count} 則 · 相同 ${st.same_count} 則 · 僅左邊 ${st.only_a_count} 則 · 僅右邊 ${st.only_b_count} 則<br>
+              <strong>內容相同率 ${ratePct}%</strong>（相同訊息 / 全部不重複訊息）
+              ${firstDiff ? ` · 第一處不同：左邊 #${firstDiff.a_seq === null ? "（無）" : firstDiff.a_seq} / 右邊 #${firstDiff.b_seq === null ? "（無）" : firstDiff.b_seq}（紅框）` : " · 逐則完全相同"}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">
+              <button type="button" data-cmp-ignore="1" style="padding:4px 10px;font-size:12px;">不是重複（忽略這組）</button>
+              <button type="button" data-cmp-relate="1" style="padding:4px 10px;font-size:12px;">標記關聯</button>
+              <button type="button" class="primary" data-cmp-merge="1" style="padding:4px 10px;font-size:12px;">合併右邊到左邊（新增 ${d.merge_preview ? d.merge_preview.added_count : 0} 則）</button>
+              <button type="button" data-cmp-close="1" style="padding:4px 10px;font-size:12px;">關閉對照</button>
+            </div>
+            ${mergeAdded.length ? `
+              <details class="review-details">
+                <summary>合併預覽：將新增的 ${d.merge_preview.added_count} 則（顯示前 ${mergeAdded.length} 則）</summary>
+                ${mergeAdded.map(m => `<div class="compare-msg only" style="margin-top:6px;"><div class="compare-msg-head"><span>右邊 #${m.seq}</span><span>${escapeHtml(m.role)}</span></div><div class="compare-msg-body">${escapeHtml(m.content_preview)}</div></div>`).join("")}
+              </details>` : `<div style="font-size:12px;color:var(--muted);margin-top:6px;">合併不會新增任何訊息（右邊內容左邊都有）。</div>`}
+          </div>
+          <div class="compare-grid">
+            <div class="compare-col">
+              <div style="font-weight:700;font-size:13px;">左邊 #${d.a.id}（${st.a_count} 則）</div>
+              ${renderCompareMessages(d.messages_a || [], "a", firstDiff ? firstDiff.a_seq : null)}
+            </div>
+            <div class="compare-col">
+              <div style="font-weight:700;font-size:13px;">右邊 #${d.b.id}（${st.b_count} 則）</div>
+              ${renderCompareMessages(d.messages_b || [], "b", firstDiff ? firstDiff.b_seq : null)}
+            </div>
+          </div>
+        `;
+        box.querySelector("button[data-cmp-close]").addEventListener("click", () => { box.innerHTML = ""; currentCompare = null; });
+        box.querySelector("button[data-cmp-ignore]").addEventListener("click", async (e) => {
+          if (!confirm(`確定 #${d.a.id} 與 #${d.b.id} 不是重複？之後這組不會再出現。`)) return;
+          const btn = e.currentTarget; setBtnBusy(btn, true, "處理中...");
+          try {
+            const r = await fetch("/api/maintenance/duplicates/ignore", {
+              method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ a: d.a.id, b: d.b.id })
+            });
+            if (r.ok) { showToast("已忽略這組配對"); box.innerHTML = ""; currentCompare = null; loadDuplicates(); }
+            else { const dd = await r.json().catch(() => ({})); showToast(dd.detail || "忽略失敗"); }
+          } finally { setBtnBusy(btn, false); }
+        });
+        box.querySelector("button[data-cmp-relate]").addEventListener("click", async () => {
+          const r = await fetch(`/api/conversations/${d.a.id}/relate`, {
+            method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ related_id: d.b.id })
+          });
+          if (r.ok) showToast(`已標記 #${d.a.id} 與 #${d.b.id} 為關聯`);
+          else { const dd = await r.json().catch(() => ({})); showToast(dd.detail || "標記關聯失敗"); }
+        });
+        box.querySelector("button[data-cmp-merge]").addEventListener("click", async (e) => {
+          const added = d.merge_preview ? d.merge_preview.added_count : 0;
+          if (!confirm(`確定把右邊 #${d.b.id} 合併到左邊 #${d.a.id}？將新增 ${added} 則訊息，右邊對話會被軟刪除。`)) return;
+          const btn = e.currentTarget; setBtnBusy(btn, true, "合併中...");
+          try {
+            const r = await fetch(`/api/conversations/${d.a.id}/merge`, {
+              method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ source_id: d.b.id })
+            });
+            const dd = await r.json().catch(() => ({}));
+            if (r.ok) {
+              showToast(`合併完成！新增 ${dd.added_messages || 0} 則至 #${d.a.id}`);
+              box.innerHTML = ""; currentCompare = null; loadDuplicates(); loadStats(); loadConversations(false);
+            } else showToast(dd.detail || "合併失敗");
+          } finally { setBtnBusy(btn, false); }
+        });
+      } catch (err) {
+        box.innerHTML = `<div class="alert-card critical" style="margin-top:10px;">載入對照失敗：${escapeHtml(err && err.message ? err.message : String(err))}</div>`;
+      }
+    }
     document.getElementById("btnRefreshDuplicates").addEventListener("click", loadDuplicates);
+
+    // ==================== Rebuild-verify manual review ====================
+    async function rerunRebuildVerifyAndRefresh() {
+      showToast("正在重跑重建驗證...");
+      const res = await fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
+      else showToast(data.ok ? "重建驗證通過！" : `重建驗證仍有 ${(data.mismatches || []).length} 項不一致`);
+      await loadRebuildReview();
+      loadMaintenanceCenter();
+    }
+
+    async function loadRebuildReview() {
+      const box = document.getElementById("rebuildReviewBox");
+      if (!box) return;
+      try {
+        const res = await fetch("/api/maintenance/rebuild-review", { headers: authHeaders() });
+        if (!res.ok) { box.innerHTML = `<span style="color:var(--err);">無法載入審查明細（HTTP ${res.status}）</span>`; return; }
+        const d = await res.json();
+        const lc = d.live_counts || {};
+        let html = `<div style="margin-bottom:8px;">資料庫目前：有效對話 ${lc.active_conversations} 篇 · 有效訊息 ${lc.active_messages} 則 · 事件 ${lc.total_events} 筆（檢查時間 ${escapeHtml(fmtTs(d.checked_at))}）</div>`;
+        if (d.ok) {
+          html += `<div class="alert-card" style="border-color:rgba(34,197,94,0.45);color:#86efac;">✅ 沒有缺檔對話，也沒有代理字元不一致的事件。</div>`;
+          box.innerHTML = html;
+          return;
+        }
+        (d.items || []).forEach(item => {
+          if (item.type === "missing_conversation_folders") {
+            html += `<div class="alert-card warning">
+              <strong>${escapeHtml(item.title)}</strong>
+              <div style="font-size:12px;color:var(--muted);margin-top:3px;">${escapeHtml(item.detail)}</div>
+              ${(item.conversations || []).map(c => `
+                <details class="review-details">
+                  <summary>#${c.conversation_id} [${escapeHtml(c.platform)}/${escapeHtml(c.account_id)}] ${escapeHtml(c.title)}（${c.message_count} 則）</summary>
+                  <div style="font-size:12px;color:var(--muted);margin:6px 0;">預期路徑：<code>${escapeHtml((c.expected_files || []).join(" 或 "))}</code>${c.folder_exists ? "（資料夾存在但缺檔案）" : "（資料夾不存在）"}</div>
+                  ${(c.preview_messages || []).map(m => `
+                    <div class="compare-msg only" style="margin-top:6px;">
+                      <div class="compare-msg-head"><span>#${m.seq}</span><span>${escapeHtml(m.role)}</span>${m.content_truncated ? "<span>（已截斷）</span>" : ""}</div>
+                      <div class="compare-msg-body">${escapeHtml(m.content_md)}</div>
+                    </div>`).join("")}
+                  <div style="margin-top:8px;">
+                    <button type="button" class="primary" data-repair-missing="${c.conversation_id}" style="padding:4px 10px;font-size:12px;">補寫這篇的磁碟檔</button>
+                  </div>
+                </details>`).join("")}
+              <div style="margin-top:8px;">
+                <button type="button" class="primary" data-repair-missing-all="1" style="padding:4px 10px;font-size:12px;">全部補寫（${(item.conversations || []).length} 篇）</button>
+              </div>
+            </div>`;
+          } else if (item.type === "audit_surrogate_events") {
+            html += `<div class="alert-card warning">
+              <strong>${escapeHtml(item.title)}</strong>
+              <div style="font-size:12px;color:var(--muted);margin-top:3px;">${escapeHtml(item.detail)}</div>
+              ${(item.events || []).map(ev => `
+                <details class="review-details">
+                  <summary>_audit_events.jsonl 第 ${ev.line_number} 行 · ${escapeHtml(ev.event_type)} · ${escapeHtml(ev.conversation_title)}</summary>
+                  <div style="font-size:12px;margin:6px 0;line-height:1.7;">
+                    欄位 <code>${escapeHtml(ev.field)}</code> 第 ${ev.diff_index} 個字元不同：
+                    jsonl 是 <span class="diff-char">${escapeHtml(ev.jsonl_code_point)}</span>，
+                    資料庫是 <span class="diff-char">${escapeHtml(ev.db_code_point)}</span><br>
+                    jsonl 預覽：${escapeHtml(ev.jsonl_preview)}<br>
+                    資料庫預覽：${escapeHtml(ev.db_preview)}
+                  </div>
+                </details>`).join("")}
+              <div style="margin-top:8px;">
+                <button type="button" class="primary" data-repair-surrogates="1" style="padding:4px 10px;font-size:12px;">備份後對齊這 ${(item.events || []).length} 筆</button>
+              </div>
+            </div>`;
+          }
+        });
+        box.innerHTML = html;
+
+        box.querySelectorAll("button[data-repair-missing]").forEach(btn => {
+          btn.addEventListener("click", async () => {
+            const id = Number(btn.getAttribute("data-repair-missing"));
+            if (!confirm(`確定從資料庫補寫對話 #${id} 的磁碟檔？不會覆寫既有檔案。`)) return;
+            setBtnBusy(btn, true, "補寫中...");
+            try {
+              const r = await fetch("/api/maintenance/rebuild-review/repair-missing-folders", {
+                method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+                body: JSON.stringify({ conversation_ids: [id] })
+              });
+              const dd = await r.json().catch(() => ({}));
+              if (r.ok && (dd.repaired || []).includes(id)) {
+                showToast(`已補寫 #${id}，重跑驗證中...`);
+                await rerunRebuildVerifyAndRefresh();
+              } else showToast((dd.skipped && dd.skipped[0] && dd.skipped[0].reason) || dd.detail || "補寫未執行");
+            } finally { setBtnBusy(btn, false); }
+          });
+        });
+        const allBtn = box.querySelector("button[data-repair-missing-all]");
+        if (allBtn) allBtn.addEventListener("click", async () => {
+          const ids = Array.from(box.querySelectorAll("button[data-repair-missing]")).map(b => Number(b.getAttribute("data-repair-missing")));
+          if (!confirm(`確定補寫全部 ${ids.length} 篇缺檔對話？不會覆寫既有檔案。`)) return;
+          setBtnBusy(allBtn, true, "補寫中...");
+          try {
+            const r = await fetch("/api/maintenance/rebuild-review/repair-missing-folders", {
+              method: "POST", headers: authHeaders({ "Content-Type": "application/json" }),
+              body: JSON.stringify({ conversation_ids: ids })
+            });
+            const dd = await r.json().catch(() => ({}));
+            if (r.ok) {
+              showToast(`已補寫 ${(dd.repaired || []).length} 篇，重跑驗證中...`);
+              await rerunRebuildVerifyAndRefresh();
+            } else showToast(dd.detail || "補寫失敗");
+          } finally { setBtnBusy(allBtn, false); }
+        });
+        const surBtn = box.querySelector("button[data-repair-surrogates]");
+        if (surBtn) surBtn.addEventListener("click", async () => {
+          if (!confirm("確定對齊事件日誌的孤立代理字元？會先備份 _audit_events.jsonl（檔名含時間戳），備份失敗就不修。")) return;
+          setBtnBusy(surBtn, true, "修復中...");
+          try {
+            const r = await fetch("/api/maintenance/rebuild-review/repair-audit-surrogates", {
+              method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}"
+            });
+            const dd = await r.json().catch(() => ({}));
+            if (r.ok) {
+              showToast(`已對齊 ${(dd.repaired_lines || []).length} 筆（備份 ${dd.backup_relpath || "無"}），重跑驗證中...`);
+              await rerunRebuildVerifyAndRefresh();
+            } else showToast(dd.detail || "修復失敗");
+          } finally { setBtnBusy(surBtn, false); }
+        });
+      } catch (err) {
+        box.innerHTML = `<span style="color:var(--err);">無法載入審查明細：${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
+      }
+    }
+    document.getElementById("btnRefreshRebuildReview").addEventListener("click", loadRebuildReview);
 
     // ==================== A1, A3, A4, B2, B3, P0-7: Maintenance Center ====================
     async function loadMaintenanceCenter() {

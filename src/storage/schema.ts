@@ -3,7 +3,7 @@ import { sanitizeBranches } from "../detectors.ts";
 import { ARCHIVE_SCHEMA_VERSION, SCHEMA_MIGRATIONS } from "../schema_doc.ts";
 import { toTaipeiDate } from "../time.ts";
 import type { ConversationBranch } from "./types.ts";
-import { inferChannelType, parseJsonSafe, stripSnippetSentinels, utcNowIso } from "./utils.ts";
+import { inferChannelType, parseJsonSafe, rollbackQuietly, stripSnippetSentinels, utcNowIso } from "./utils.ts";
 
 export function initArchiveDb(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout=5000;");
@@ -197,6 +197,13 @@ export function initArchiveDb(db: DatabaseSync): void {
       FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
     );
 
+    CREATE TABLE IF NOT EXISTS duplicate_review_ignored (
+      id_a INTEGER NOT NULL,
+      id_b INTEGER NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (id_a, id_b)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_conv_active_updated
       ON conversations(is_deleted, updated_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_conv_all_updated
@@ -370,7 +377,7 @@ export function migrateColumnsIfNeeded(db: DatabaseSync): void {
         }
         db.exec("COMMIT;");
       } catch (err) {
-        db.exec("ROLLBACK;");
+        rollbackQuietly(db);
         throw err;
       }
       lastId = Number(batch[batch.length - 1].id);

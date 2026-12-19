@@ -14,8 +14,8 @@ import { ARCHIVE_SCHEMA_VERSION } from "./schema_doc.ts";
 import { ensureSoftwareSnapshot } from "./software_snapshot.ts";
 import { writeStandaloneRestoreTool } from "./standalone_restore.ts";
 import { writeOfflineViewer } from "./static_viewer.ts";
-import { utcNowIso } from "./storage.ts";
-import type { ArchiveStorage, IntegrityCheckResult } from "./storage.ts";
+import { ArchiveStorage, CONSISTENCY_MARKER_SQL, describeStorageError, utcNowIso } from "./storage.ts";
+import type { IntegrityCheckResult } from "./storage.ts";
 import { toTaipeiDate, todayTaipei } from "./time.ts";
 import { preserveExistingReplicaFile, pruneBackupVersions } from "./versioning.ts";
 
@@ -112,12 +112,22 @@ interface SourceFileDescriptor {
  * Streams a file in 64 KB chunks to compute SHA-256, CRC-32, and byte size without loading into RAM.
  */
 export async function hashFileStream(
-  filePath: string
+  filePath: string,
+  options?: { maxBytes?: number }
 ): Promise<{ sha256: string; crc32: number; size_bytes: number }> {
   const sha = crypto.createHash("sha256");
   let crc = 0;
   let sizeBytes = 0;
-  const rs = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+  const maxBytes = options?.maxBytes;
+  if (maxBytes === 0) {
+    return { sha256: sha.digest("hex"), crc32: 0, size_bytes: 0 };
+  }
+  const rs = fs.createReadStream(filePath, {
+    highWaterMark: 64 * 1024,
+    ...(typeof maxBytes === "number" && maxBytes > 0
+      ? { start: 0, end: maxBytes - 1 }
+      : {}),
+  });
   for await (const chunk of rs) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     sha.update(buf);
@@ -137,6 +147,201 @@ function hashBuffer(buf: Buffer): { sha256: string; crc32: number; size_bytes: n
     crc32: zlib.crc32(buf) >>> 0,
     size_bytes: buf.length,
   };
+}
+
+/** Thrown when archive data changed during a backup freeze; caller retries. */
+export class BackupDataChangedError extends Error {
+  constructor(detail: string) {
+    super(`備份期間資料有寫入（${detail}），為避免產出時間不一致的備份已中止該次嘗試。`);
+    this.name = "BackupDataChangedError";
+  }
+}
+
+/**
+ * Temp dir on the same disk as the archive (sibling of archive_dir), falling
+ * back to os.tmpdir(). DB snapshots/rebuild DBs are GB-scale; /tmp is often a
+ * small tmpfs and SQLITE_FULL there used to surface as a fake rollback error.
+ */
+const STALE_TEMP_MS = 24 * 3600_000;
+
+/** Remove our own stale temp dirs (>24h) left by crashes/power loss. */
+function cleanupStaleTempDirs(parentDir: string): void {
+  try {
+    for (const name of fs.readdirSync(parentDir)) {
+      if (!name.startsWith(".ai-archive-")) continue;
+      const full = path.join(parentDir, name);
+      try {
+        const st = fs.statSync(full);
+        if (st.isDirectory() && Date.now() - st.mtimeMs > STALE_TEMP_MS) {
+          fs.rmSync(full, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore individual failures
+      }
+    }
+  } catch {
+    // parent unreadable; mkdtemp below will surface the real error/fallback
+  }
+}
+
+export async function makeTempDirNear(archiveDir: string, prefix: string): Promise<string> {
+  const parent = path.dirname(path.resolve(archiveDir));
+  cleanupStaleTempDirs(parent);
+  try {
+    return await fsp.mkdtemp(path.join(parent, prefix));
+  } catch (err) {
+    console.warn(
+      `[ai-archive] 無法在封存同磁碟建立暫存目錄（${parent}），退回系統暫存：${err instanceof Error ? err.message : String(err)}`
+    );
+    return fsp.mkdtemp(path.join(os.tmpdir(), prefix.replace(/^\./, "")));
+  }
+}
+
+export function makeTempDirNearSync(archiveDir: string, prefix: string): string {
+  const parent = path.dirname(path.resolve(archiveDir));
+  cleanupStaleTempDirs(parent);
+  try {
+    return fs.mkdtempSync(path.join(parent, prefix));
+  } catch (err) {
+    console.warn(
+      `[ai-archive] 無法在封存同磁碟建立暫存目錄（${parent}），退回系統暫存：${err instanceof Error ? err.message : String(err)}`
+    );
+    return fs.mkdtempSync(path.join(os.tmpdir(), prefix.replace(/^\./, "")));
+  }
+}
+
+interface FrozenSource extends SourceFileDescriptor {
+  sha256: string;
+  crc32: number;
+  size_bytes: number;
+  mtimeMs?: number;
+  ino?: number;
+}
+
+/**
+ * Freeze = record size/mtime/ino and hash exactly the frozen byte range.
+ * Appends after the freeze (e.g. _audit_events.jsonl) are excluded by the
+ * byte limit; in-place changes are caught by re-stat / stream hash checks.
+ */
+async function freezeSources(sources: SourceFileDescriptor[]): Promise<FrozenSource[]> {
+  const out: FrozenSource[] = [];
+  for (const src of sources) {
+    if (src.buffer) {
+      out.push({ ...src, ...hashBuffer(src.buffer) });
+      continue;
+    }
+    const before = await fsp.stat(src.absPath!);
+    const info = await hashFileStream(src.absPath!, { maxBytes: before.size });
+    if (info.size_bytes !== before.size) {
+      throw new BackupDataChangedError(`${src.relPath} 讀取中被截斷`);
+    }
+    const after = await fsp.stat(src.absPath!);
+    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino) {
+      throw new BackupDataChangedError(`${src.relPath} 在凍結期間被修改`);
+    }
+    out.push({
+      ...src,
+      ...info,
+      mtimeMs: before.mtimeMs,
+      ino: before.ino,
+    });
+  }
+  return out;
+}
+
+/** Re-collect and confirm the frozen file set is still exactly what is on disk. */
+async function assertFrozenUnchanged(
+  archiveDir: string,
+  frozen: FrozenSource[],
+  excludeResolvedDirs: string[] = []
+): Promise<void> {
+  const frozenFiles = new Map(
+    frozen.filter((f) => f.absPath && f.relPath !== "archive.db").map((f) => [f.relPath, f])
+  );
+  const current = await collectArchiveFilesAsync(archiveDir, excludeResolvedDirs);
+  const currentPaths = new Set(current.map((c) => c.relPath));
+  for (const rel of frozenFiles.keys()) {
+    if (!currentPaths.has(rel)) {
+      throw new BackupDataChangedError(`${rel} 在備份期間消失`);
+    }
+  }
+  for (const cur of current) {
+    const f = frozenFiles.get(cur.relPath);
+    if (!f) {
+      throw new BackupDataChangedError(`新增檔案 ${cur.relPath}`);
+    }
+    const st = await fsp.stat(cur.absPath!);
+    if (st.size !== f.size_bytes || st.mtimeMs !== f.mtimeMs || st.ino !== f.ino) {
+      throw new BackupDataChangedError(`${cur.relPath} 在備份期間被修改`);
+    }
+  }
+}
+
+type ConsistencyMarker = ReturnType<ArchiveStorage["getConsistencyMarker"]>;
+
+function markersEqual(a: ConsistencyMarker, b: ConsistencyMarker): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
+  return [...keys].every((k) => a[k] === b[k]);
+}
+
+/** Marker + manifest stats read from the snapshot DB itself (same instant). */
+function readSnapshotMarkerAndStats(snapshotPath: string): {
+  marker: ConsistencyMarker;
+  stats: BackupManifest["stats"];
+  integrity: IntegrityCheckResult;
+} {
+  const db = new DatabaseSync(snapshotPath, { readOnly: true });
+  try {
+    const one = (sql: string) => db.prepare(sql).get() as Record<string, unknown>;
+    const markerRow = one(CONSISTENCY_MARKER_SQL);
+    const marker: ConsistencyMarker = {};
+    for (const [k, v] of Object.entries(markerRow || {})) {
+      marker[k] = typeof v === "number" ? v : String(v ?? "");
+    }
+    const conv = one(
+      `SELECT SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END) AS active_cnt,
+              SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) AS del_cnt
+       FROM conversations`
+    );
+    const msg = one(
+      `SELECT SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END) AS active_cnt,
+              SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END) AS del_cnt
+       FROM messages`
+    );
+    const n = (r: Record<string, unknown>, k: string) => Number(r?.[k] || 0);
+    let integrity: IntegrityCheckResult;
+    try {
+      const rows = db.prepare("PRAGMA integrity_check;").all() as Array<Record<string, unknown>>;
+      const messages = rows.map((r) => String(Object.values(r)[0] ?? "")).filter(Boolean);
+      integrity = {
+        ok: messages.length === 1 && messages[0].toLowerCase() === "ok",
+        messages: messages.length > 0 ? messages : ["unknown"],
+        checked_at: utcNowIso(),
+        db_size_bytes: fs.statSync(snapshotPath).size,
+      };
+    } catch (err) {
+      integrity = {
+        ok: false,
+        messages: [describeStorageError(err, "快照完整性檢查失敗")],
+        checked_at: utcNowIso(),
+        db_size_bytes: 0,
+      };
+    }
+    return {
+      marker,
+      integrity,
+      stats: {
+        total_conversations: n(conv, "active_cnt"),
+        deleted_conversations: n(conv, "del_cnt"),
+        total_messages: n(msg, "active_cnt"),
+        deleted_messages: n(msg, "del_cnt"),
+        total_events: Number(marker.events || 0),
+        total_assets: Number(marker.assets || 0),
+      },
+    };
+  } finally {
+    db.close();
+  }
 }
 
 function isPathInsideOrEqual(candidate: string, parent: string): boolean {
@@ -511,16 +716,20 @@ export async function streamArchiveBackupZip(
     configPath?: string;
     encryptSensitive?: boolean;
     passphrase?: string;
+    /** Freeze attempts before giving up (default 3). */
+    maxFreezeAttempts?: number;
+    /** Test/extension hook: runs after files are frozen, before DB snapshot. */
+    onBeforeDbSnapshot?: (attempt: number) => void | Promise<void>;
   }
 ): Promise<StreamZipResult> {
-  const integrity = storage.checkIntegrity();
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ai-archive-backup-"));
-  const snapshotPath = path.join(tmpDir, "archive.db");
+  const tmpDir = await makeTempDirNear(storage.archive_dir, ".ai-archive-backup-");
   const stamp = utcNowIso().replace(/[-:]/g, "").replace("T", "-").replace("Z", "");
   const filename = `ai-archive-backup-${stamp}.zip`;
+  const maxAttempts = Math.max(1, options?.maxFreezeAttempts ?? 3);
 
   try {
-    storage.createVacuumSnapshot(snapshotPath);
+    // Refresh derived files BEFORE freezing so their writes are part of the
+    // frozen instant, not a change during it.
     try {
       writeOfflineViewer(storage);
     } catch {
@@ -537,60 +746,110 @@ export async function streamArchiveBackupZip(
       // Best-effort software snapshot refresh before archiving
     }
 
-    const sources: SourceFileDescriptor[] = [
-      { relPath: "archive.db", absPath: snapshotPath },
-      ...(await collectArchiveFilesAsync(storage.archive_dir)),
-    ];
-
-    const sanitizedCfg = buildSanitizedConfigBuffer(options?.configPath);
-    if (sanitizedCfg) {
-      sources.push({ relPath: "config.json", buffer: sanitizedCfg });
-    }
-
+    // Consistency strategy (no write lock, writes keep flowing):
+    // 1. Record a DB write marker, then freeze+hash every archive file
+    //    (byte-limited, so later jsonl appends are excluded).
+    // 2. VACUUM the DB snapshot LAST.
+    // 3. Verify snapshot marker == start marker and the file set is
+    //    unchanged; any write during the freeze retries the whole freeze.
+    // 4. Stream exactly the frozen bytes, verifying SHA-256 per entry;
+    //    a mid-stream change aborts instead of emitting an inconsistent zip.
+    let frozen: FrozenSource[] | null = null;
+    let snapshotPath = "";
+    let snapshotStats: BackupManifest["stats"] | null = null;
+    let integrity: IntegrityCheckResult | null = null;
     let includesSensitiveBundle = false;
-    if (options?.encryptSensitive && options?.passphrase) {
-      const sensitivePayload = collectSensitivePayload(storage);
-      const encBuf = encryptSensitiveSubset(
-        sensitivePayload,
-        options.passphrase,
-        sensitivePayload.count
+    let lastChanged: BackupDataChangedError | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts && !frozen; attempt += 1) {
+      try {
+        const markerStart = storage.getConsistencyMarker();
+        const fileSources = await collectArchiveFilesAsync(storage.archive_dir);
+        const sanitizedCfg = buildSanitizedConfigBuffer(options?.configPath);
+        if (sanitizedCfg) {
+          fileSources.push({ relPath: "config.json", buffer: sanitizedCfg });
+        }
+        includesSensitiveBundle = false;
+        const frozenFiles = await freezeSources(fileSources);
+        if (options?.onBeforeDbSnapshot) {
+          await options.onBeforeDbSnapshot(attempt);
+        }
+        snapshotPath = path.join(tmpDir, `archive-attempt${attempt}.db`);
+        try {
+          storage.createVacuumSnapshot(snapshotPath);
+        } catch (err) {
+          throw new Error(describeStorageError(err, "建立 archive.db 快照失敗"), { cause: err });
+        }
+        const snap = readSnapshotMarkerAndStats(snapshotPath);
+        if (!markersEqual(markerStart, snap.marker)) {
+          throw new BackupDataChangedError("資料庫在凍結期間有新寫入");
+        }
+        await assertFrozenUnchanged(storage.archive_dir, frozenFiles);
+        const dbInfo = await hashFileStream(snapshotPath);
+        frozen = [
+          { relPath: "archive.db", absPath: snapshotPath, ...dbInfo },
+          ...frozenFiles,
+        ];
+        // Sensitive subset is read from the snapshot DB itself, same instant.
+        if (options?.encryptSensitive && options?.passphrase) {
+          const snapStorage = new ArchiveStorage({
+            archive_dir: storage.archive_dir,
+            db_path: snapshotPath,
+            read_only: true,
+          });
+          try {
+            const sensitivePayload = collectSensitivePayload(snapStorage);
+            const encBuf = encryptSensitiveSubset(
+              sensitivePayload,
+              options.passphrase,
+              sensitivePayload.count
+            );
+            frozen.push({
+              relPath: "sensitive_encrypted.enc.json",
+              buffer: encBuf,
+              ...hashBuffer(encBuf),
+            });
+            includesSensitiveBundle = true;
+          } finally {
+            snapStorage.close();
+          }
+        }
+        snapshotStats = snap.stats;
+        integrity = snap.integrity;
+      } catch (err) {
+        if (err instanceof BackupDataChangedError) {
+          lastChanged = err;
+          // Drop this attempt's snapshot immediately; keeping every retry's
+          // multi-GB DB around can itself exhaust the disk.
+          if (snapshotPath) {
+            await fsp.rm(snapshotPath, { force: true }).catch(() => {});
+            snapshotPath = "";
+          }
+          frozen = null;
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!frozen || !snapshotStats || !integrity) {
+      throw new Error(
+        `備份期間資料持續寫入，${maxAttempts} 次凍結嘗試都無法取得一致快照，已中止備份（未產出不一致的 zip）。請稍後再試。最後原因：${lastChanged?.message || "unknown"}`
       );
-      sources.push({ relPath: "sensitive_encrypted.enc.json", buffer: encBuf });
-      includesSensitiveBundle = true;
     }
 
-    // Pass 1 (streaming, 64 KB chunks): compute SHA-256 + CRC-32 + byte size for every file
-    const hashedEntries: Array<
-      SourceFileDescriptor & { sha256: string; crc32: number; size_bytes: number }
-    > = [];
-    let totalBytes = 0;
-
-    for (const src of sources) {
-      const info = src.buffer ? hashBuffer(src.buffer) : await hashFileStream(src.absPath!);
-      hashedEntries.push({ ...src, ...info });
-      totalBytes += info.size_bytes;
-    }
-
-    const stats = storage.getStats();
+    const totalBytes = frozen.reduce((sum, e) => sum + e.size_bytes, 0);
     const manifest: BackupManifest = {
       backup_format: "ai-archive-suite-backup-v3",
       schema_version: ARCHIVE_SCHEMA_VERSION,
       created_at: utcNowIso(),
       integrity,
-      stats: {
-        total_conversations: stats.total_conversations,
-        deleted_conversations: stats.deleted_conversations,
-        total_messages: stats.total_messages,
-        deleted_messages: stats.deleted_messages,
-        total_events: stats.total_events,
-        total_assets: stats.total_assets,
-      },
-      includes_config: Boolean(sanitizedCfg),
-      config_sanitized: Boolean(sanitizedCfg),
+      stats: snapshotStats,
+      includes_config: frozen.some((e) => e.relPath === "config.json"),
+      config_sanitized: frozen.some((e) => e.relPath === "config.json"),
       includes_sensitive_encrypted_bundle: includesSensitiveBundle,
-      files_count: hashedEntries.length,
+      files_count: frozen.length,
       total_bytes: totalBytes,
-      files: hashedEntries.map((e) => ({
+      files: frozen.map((e) => ({
         path: e.relPath,
         size_bytes: e.size_bytes,
         sha256: e.sha256,
@@ -599,8 +858,8 @@ export async function streamArchiveBackupZip(
 
     const manifestBuf = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`, "utf8");
     const manifestHash = hashBuffer(manifestBuf);
-    const allZipEntries = [
-      ...hashedEntries,
+    const allZipEntries: FrozenSource[] = [
+      ...frozen,
       {
         relPath: "backup_manifest.json",
         buffer: manifestBuf,
@@ -608,7 +867,7 @@ export async function streamArchiveBackupZip(
       },
     ];
 
-    // Pass 2 (streaming): write ZIP local headers + streamed file payloads + central directory
+    // Stream ZIP: exactly the frozen byte range per entry, hash-verified.
     const { dosTime, dosDate } = dosDateTime(new Date());
     const centralRecords: Buffer[] = [];
     let offset = 0;
@@ -632,11 +891,26 @@ export async function streamArchiveBackupZip(
           offset += entry.buffer.length;
         }
       } else if (entry.absPath) {
-        const rs = fs.createReadStream(entry.absPath, { highWaterMark: 64 * 1024 });
-        for await (const chunk of rs) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          await writeStreamChunk(outputStream, buf);
-          offset += buf.length;
+        const sha = crypto.createHash("sha256");
+        let written = 0;
+        if (entry.size_bytes > 0) {
+          const rs = fs.createReadStream(entry.absPath, {
+            highWaterMark: 64 * 1024,
+            start: 0,
+            end: entry.size_bytes - 1,
+          });
+          for await (const chunk of rs) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            sha.update(buf);
+            written += buf.length;
+            await writeStreamChunk(outputStream, buf);
+            offset += buf.length;
+          }
+        }
+        if (written !== entry.size_bytes || sha.digest("hex") !== entry.sha256) {
+          throw new BackupDataChangedError(
+            `${entry.relPath} 在寫出期間被修改，zip 已中止（不完整，請重新備份）`
+          );
         }
       }
 
@@ -703,6 +977,8 @@ export async function runDirectoryMirrorBackup(
     versionQuarterlyKeep?: boolean;
     versionDbMaxKeep?: number;
     includeSoftwareSnapshot?: boolean;
+    /** Test/extension hook: runs after copying, before the consistency gate. */
+    onBeforeConsistencyGate?: () => void | Promise<void>;
   }
 ): Promise<DirectoryBackupResult> {
   const effectiveNowMs =
@@ -735,7 +1011,7 @@ export async function runDirectoryMirrorBackup(
     };
   }
 
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "ai-archive-mirror-"));
+  const tmpDir = await makeTempDirNear(storage.archive_dir, ".ai-archive-mirror-");
   const snapshotPath = path.join(tmpDir, "archive.db");
 
   try {
@@ -761,6 +1037,10 @@ export async function runDirectoryMirrorBackup(
     const sources: SourceFileDescriptor[] = [];
     let dbSnapshotSkipped = false;
     let preservedDbEntry: ManifestFileEntry | null = null;
+    // DB snapshot is taken AFTER files are copied (see below) so DB, jsonl
+    // and conversation files share one instant; marker detects mid-copy writes.
+    let needDbSnapshot = false;
+    let snapshotStats: BackupManifest["stats"] | null = null;
 
     if (dbPolicy === "skip") {
       dbSnapshotSkipped = true;
@@ -785,12 +1065,10 @@ export async function runDirectoryMirrorBackup(
         reusedWeekly = false;
       }
       if (!reusedWeekly) {
-        storage.createVacuumSnapshot(snapshotPath);
-        sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
+        needDbSnapshot = true;
       }
     } else {
-      storage.createVacuumSnapshot(snapshotPath);
-      sources.push({ relPath: "archive.db", absPath: snapshotPath, immutableHint: false });
+      needDbSnapshot = true;
     }
 
     // Refresh offline viewer + sharded full-text index (U1), standalone restore tool (M5c), and software snapshot (M5b)
@@ -812,7 +1090,15 @@ export async function runDirectoryMirrorBackup(
       }
     }
 
+    const markerStart = storage.getConsistencyMarker();
+    const statsAtStart = storage.getStats();
     sources.push(...(await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest])));
+    const sourceStatMap = new Map<string, { size: number; mtimeMs: number; ino: number }>();
+    for (const src of sources) {
+      if (!src.absPath) continue;
+      const st = await fsp.stat(src.absPath);
+      sourceStatMap.set(src.relPath, { size: st.size, mtimeMs: st.mtimeMs, ino: st.ino });
+    }
 
     const sanitizedCfg = buildSanitizedConfigBuffer(options?.configPath);
     if (sanitizedCfg) {
@@ -947,6 +1233,13 @@ export async function runDirectoryMirrorBackup(
           writtenBytes += buf.length;
         });
         await pipeline(rs, ws);
+        const expectedBytes = sourceStatMap.get(src.relPath)?.size ?? srcStat.size;
+        if (writtenBytes !== expectedBytes) {
+          await fsp.rm(tmpTarget, { force: true }).catch(() => {});
+          throw new BackupDataChangedError(
+            `${src.relPath} 複製期間大小改變（預期 ${expectedBytes}，實際 ${writtenBytes}）`
+          );
+        }
         // If destination was read-only (e.g., _imports_raw 0o444), ensure replace succeeds
         try {
           await fsp.chmod(destPath, 0o644);
@@ -984,6 +1277,87 @@ export async function runDirectoryMirrorBackup(
       manifestFiles.unshift(preservedDbEntry);
       skippedUnchanged += 1;
       totalBytes += preservedDbEntry.size_bytes;
+    }
+
+    if (options?.onBeforeConsistencyGate) {
+      await options.onBeforeConsistencyGate();
+    }
+    // Consistency gate: source must not have changed while copying, and the
+    // DB snapshot (taken now, last) must match the marker from copy start.
+    // On mismatch we fail explicitly WITHOUT updating the manifest; already
+    // copied files are re-verified/repaired by the next run.
+    {
+      const current = await collectArchiveFilesAsync(storage.archive_dir, [resolvedDest]);
+      const currentPaths = new Set(current.map((c) => c.relPath));
+      for (const rel of sourceStatMap.keys()) {
+        if (!currentPaths.has(rel)) throw new BackupDataChangedError(`${rel} 在備份期間消失`);
+      }
+      for (const cur of current) {
+        const before = sourceStatMap.get(cur.relPath);
+        if (!before) throw new BackupDataChangedError(`新增檔案 ${cur.relPath}`);
+        const st = await fsp.stat(cur.absPath!);
+        if (st.size !== before.size || st.mtimeMs !== before.mtimeMs || st.ino !== before.ino) {
+          throw new BackupDataChangedError(`${cur.relPath} 在備份期間被修改`);
+        }
+      }
+    }
+    if (!needDbSnapshot && !markersEqual(markerStart, storage.getConsistencyMarker())) {
+      throw new BackupDataChangedError("資料庫在鏡像複製期間有新寫入，請重跑備份");
+    }
+    if (needDbSnapshot) {
+      try {
+        storage.createVacuumSnapshot(snapshotPath);
+      } catch (err) {
+        throw new Error(describeStorageError(err, "建立 archive.db 快照失敗"), { cause: err });
+      }
+      const snap = readSnapshotMarkerAndStats(snapshotPath);
+      if (!markersEqual(markerStart, snap.marker)) {
+        throw new BackupDataChangedError("資料庫在鏡像複製期間有新寫入，請重跑備份");
+      }
+      snapshotStats = snap.stats;
+      const destDbPath = path.join(resolvedDest, "archive.db");
+      let destDbStat: fs.Stats | null = null;
+      try {
+        const st = await fsp.stat(destDbPath);
+        if (st.isFile()) destDbStat = st;
+      } catch {
+        destDbStat = null;
+      }
+      const dbInfo = await hashFileStream(snapshotPath);
+      const prevDbEntry = prevManifestMap.get("archive.db");
+      const dbUnchanged =
+        destDbStat !== null &&
+        destDbStat.size === dbInfo.size_bytes &&
+        prevDbEntry !== undefined &&
+        prevDbEntry.sha256 === dbInfo.sha256;
+      if (dbUnchanged) {
+        skippedUnchanged += 1;
+      } else {
+        if (destDbStat) {
+          const saved = await preserveExistingReplicaFile(
+            resolvedDest,
+            "archive.db",
+            destDbPath,
+            backupTaipeiDate
+          );
+          if (saved) versionedFiles += 1;
+        }
+        const tmpDbTarget = `${destDbPath}.tmp_${process.pid}`;
+        try {
+          await fsp.copyFile(snapshotPath, tmpDbTarget);
+          await fsp.rename(tmpDbTarget, destDbPath);
+        } catch (err) {
+          await fsp.rm(tmpDbTarget, { force: true }).catch(() => {});
+          throw new Error(describeStorageError(err, "寫入鏡像 archive.db 失敗"), { cause: err });
+        }
+        copiedFiles += 1;
+      }
+      totalBytes += dbInfo.size_bytes;
+      manifestFiles.unshift({
+        path: "archive.db",
+        size_bytes: dbInfo.size_bytes,
+        sha256: dbInfo.sha256,
+      });
     }
 
     // M2: Enforce _versions/ retention policy
@@ -1048,19 +1422,19 @@ export async function runDirectoryMirrorBackup(
       await walkDest(resolvedDest);
     }
 
-    const stats = storage.getStats();
+    const liveStats = snapshotStats ? null : statsAtStart;
     const manifest: BackupManifest = {
       backup_format: "ai-archive-suite-backup-v3",
       schema_version: ARCHIVE_SCHEMA_VERSION,
       created_at: ranAt,
       integrity,
-      stats: {
-        total_conversations: stats.total_conversations,
-        deleted_conversations: stats.deleted_conversations,
-        total_messages: stats.total_messages,
-        deleted_messages: stats.deleted_messages,
-        total_events: stats.total_events,
-        total_assets: stats.total_assets,
+      stats: snapshotStats || {
+        total_conversations: liveStats!.total_conversations,
+        deleted_conversations: liveStats!.deleted_conversations,
+        total_messages: liveStats!.total_messages,
+        deleted_messages: liveStats!.deleted_messages,
+        total_events: liveStats!.total_events,
+        total_assets: liveStats!.total_assets,
       },
       includes_config: Boolean(sanitizedCfg),
       config_sanitized: Boolean(sanitizedCfg),

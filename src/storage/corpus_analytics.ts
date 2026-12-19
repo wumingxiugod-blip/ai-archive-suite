@@ -9,6 +9,7 @@ import {
   toTaipeiTime,
 } from "../time.ts";
 import type { StorageContext } from "./context.ts";
+import { listIgnoredDuplicatePairs } from "./review.ts";
 import { toStoredMessage } from "./row_mappers.ts";
 import type {
   ChannelType,
@@ -26,6 +27,7 @@ import {
   sanitizeAccountId,
   shortHash,
   utcNowIso,
+  rollbackQuietly,
 } from "./utils.ts";
 
 function buildCorpusRecordsForConversation(
@@ -550,7 +552,7 @@ ctx: StorageContext,
       .run(now, sourceId);
     ctx.db.exec("COMMIT;");
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 
@@ -637,7 +639,7 @@ export function linkRelatedConversations(ctx: StorageContext, idA: number, idB: 
       .run(JSON.stringify(listB), idB);
     ctx.db.exec("COMMIT;");
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 
@@ -646,7 +648,10 @@ export function linkRelatedConversations(ctx: StorageContext, idA: number, idB: 
 
 export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit = 40): Array<{
   reason: string;
+  /** Legacy field: first-prompt similarity (NOT whole-content similarity). */
   similarity: number;
+  title_same: boolean;
+  first_prompt_similarity: number | null;
   conversations: Array<{
     id: number;
     platform: string;
@@ -715,6 +720,8 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
   const results: Array<{
     reason: string;
     similarity: number;
+    title_same: boolean;
+    first_prompt_similarity: number | null;
     conversations: Array<{
       id: number;
       platform: string;
@@ -726,6 +733,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     }>;
   }> = [];
   const seenPairs = new Set<string>();
+  const ignoredPairs = listIgnoredDuplicatePairs(ctx);
 
   for (let i = 0; i < items.length && results.length < limit; i += 1) {
     const a = items[i];
@@ -733,24 +741,33 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       const b = items[j];
       const pairKey = `${Math.min(a.id, b.id)}:${Math.max(a.id, b.id)}`;
       if (seenPairs.has(pairKey)) continue;
+      if (ignoredPairs.has(pairKey)) continue;
 
+      const titleSame = Boolean(
+        a.normTitle && a.normTitle.length >= 6 && a.normTitle === b.normTitle
+      );
+      const promptSim =
+        a.normPrompt.length >= 20 && b.normPrompt.length >= 20
+          ? Number(jaccard(a.promptGrams, b.promptGrams).toFixed(4))
+          : null;
       let reason = "";
-      let sim = 0;
-      if (a.normTitle && a.normTitle.length >= 6 && a.normTitle === b.normTitle) {
+      // Honest similarity: never report title equality as 100% content
+      // similarity. `similarity` is the first-prompt similarity (0 when
+      // unknown); use compare API for whole-content same rate.
+      let sim = promptSim ?? 0;
+      if (titleSame) {
         reason = a.platform === b.platform ? "同平台標題完全相同" : "跨平台標題完全相同";
-        sim = 1.0;
-      } else if (a.normPrompt.length >= 20 && b.normPrompt.length >= 20) {
-        const jSim = jaccard(a.promptGrams, b.promptGrams);
-        if (jSim >= 0.72) {
-          reason = a.platform === b.platform ? "首則提問高度相似" : "跨平台重複提問";
-          sim = Number(jSim.toFixed(2));
-        }
+      } else if (promptSim !== null && promptSim >= 0.72) {
+        reason = a.platform === b.platform ? "首則提問高度相似" : "跨平台重複提問";
+        sim = promptSim;
       }
       if (reason) {
         seenPairs.add(pairKey);
         results.push({
           reason,
           similarity: sim,
+          title_same: titleSame,
+          first_prompt_similarity: promptSim,
           conversations: [
             {
               id: a.id,
@@ -776,7 +793,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     }
   }
 
-  return results.sort((x, y) => y.similarity - x.similarity);
+  return results.sort((x, y) => Number(y.title_same) - Number(x.title_same) || y.similarity - x.similarity);
 }
 
 // ==================== P3-2: Asset Text / OCR Indexing ====================

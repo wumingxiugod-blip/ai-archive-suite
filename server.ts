@@ -677,6 +677,87 @@ export function createApp(options?: {
     res.json({ items: storage.findDuplicateOrSimilarConversations(limit) });
   });
 
+  // Strict id: only a positive integer number or pure-digit string.
+  // Number(true)===1 / Number([2])===2 must not slip through.
+  const parseStrictId = (v: unknown): number | null => {
+    if (typeof v === "number") return Number.isInteger(v) && v > 0 ? v : null;
+    if (typeof v === "string" && /^\d+$/.test(v.trim())) {
+      const n = Number(v.trim());
+      return Number.isInteger(n) && n > 0 ? n : null;
+    }
+    return null;
+  };
+
+  // Manual duplicate review: side-by-side content comparison
+  app.get("/api/maintenance/duplicates/compare", requireApiToken, (req, res) => {
+    const a = parseStrictId(req.query.a);
+    const b = parseStrictId(req.query.b);
+    if (a === null || b === null || a === b) {
+      res.status(400).json({ detail: "請提供有效的 a 與 b 對話 id" });
+      return;
+    }
+    try {
+      res.json(storage.compareConversations(a, b));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("找不到") ? 404 : msg.includes("自身") ? 400 : 500).json({ detail: msg });
+    }
+  });
+
+  // Manual duplicate review: mark a pair as "not a duplicate" (persisted)
+  app.post("/api/maintenance/duplicates/ignore", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as { a?: number; b?: number; id_a?: number; id_b?: number };
+    const a = parseStrictId(body.a ?? body.id_a);
+    const b = parseStrictId(body.b ?? body.id_b);
+    if (a === null || b === null || a === b) {
+      res.status(400).json({ detail: "請提供有效的 a 與 b 對話 id" });
+      return;
+    }
+    try {
+      res.json({ status: "ignored", ...storage.ignoreDuplicatePair(a, b) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(msg.includes("找不到") ? 404 : msg.includes("自身") ? 400 : 500).json({ detail: msg });
+    }
+  });
+
+  // Rebuild-verify manual review details (missing folders, surrogate events)
+  app.get("/api/maintenance/rebuild-review", requireApiToken, (_req, res) => {
+    try {
+      res.json(storage.getRebuildReviewDetails());
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/maintenance/rebuild-review/repair-missing-folders", requireApiToken, (req, res) => {
+    const body = (req.body || {}) as { conversation_ids?: unknown; conversation_id?: unknown };
+    const rawIds = Array.isArray(body.conversation_ids)
+      ? body.conversation_ids
+      : body.conversation_id !== undefined
+        ? [body.conversation_id]
+        : [];
+    const parsed = rawIds.map((v) => parseStrictId(v));
+    if (parsed.length === 0 || parsed.some((v) => v === null)) {
+      res.status(400).json({ detail: "請提供有效的 conversation_ids（正整數）" });
+      return;
+    }
+    const ids = [...new Set(parsed as number[])];
+    try {
+      res.json({ status: "ok", ...storage.repairMissingConversationFolders(ids) });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post("/api/maintenance/rebuild-review/repair-audit-surrogates", requireApiToken, (_req, res) => {
+    try {
+      res.json({ status: "ok", ...storage.repairAuditSurrogates() });
+    } catch (err) {
+      res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // A1 + P1-2: Run worker-backed temp-DB rebuild verification comparing disk folders vs live archive.db
   const handleRebuildVerify: express.RequestHandler = async (_req, res) => {
     try {

@@ -29,12 +29,14 @@ import type {
 } from "./types.ts";
 import {
   inferChannelType,
+  normalizeLoneSurrogates,
   parseJsonSafe,
   PLATFORM_LABELS,
   sanitizeAccountId,
   sanitizeExternalUrl,
   shortHash,
   utcNowIso,
+  rollbackQuietly,
 } from "./utils.ts";
 
 export function indexAssetRecord(
@@ -177,7 +179,7 @@ ctx: StorageContext,conv: {
     ctx.db.exec("COMMIT;");
     return convId;
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 }
@@ -214,27 +216,27 @@ export function importRebuiltAuditEvents(ctx: StorageContext, events: PersistedA
         }
       }
       ins.run(
-        String(evt.event_type),
-        String(evt.occurred_at || ""),
-        String(evt.recorded_at || evt.occurred_at || utcNowIso()),
-        String(evt.last_seen_at || ""),
+        normalizeLoneSurrogates(String(evt.event_type)),
+        normalizeLoneSurrogates(String(evt.occurred_at || "")),
+        normalizeLoneSurrogates(String(evt.recorded_at || evt.occurred_at || utcNowIso())),
+        normalizeLoneSurrogates(String(evt.last_seen_at || "")),
         convId,
-        platform,
-        accountId,
-        String(evt.conversation_title || ""),
-        String(evt.role || ""),
-        String(evt.speaker || ""),
+        normalizeLoneSurrogates(platform),
+        normalizeLoneSurrogates(accountId),
+        normalizeLoneSurrogates(String(evt.conversation_title || "")),
+        normalizeLoneSurrogates(String(evt.role || "")),
+        normalizeLoneSurrogates(String(evt.speaker || "")),
         typeof evt.seq === "number" && Number.isFinite(evt.seq) ? evt.seq : -1,
-        String(evt.content_preview || ""),
-        String(evt.previous_content || ""),
-        String(evt.new_content || "")
+        normalizeLoneSurrogates(String(evt.content_preview || "")),
+        normalizeLoneSurrogates(String(evt.previous_content || "")),
+        normalizeLoneSurrogates(String(evt.new_content || ""))
       );
       inserted += 1;
     }
     ctx.db.exec("COMMIT;");
     return inserted;
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 }
@@ -292,7 +294,7 @@ ctx: StorageContext,input: {
     syncAutoincrementSequence(ctx, "person_aliases");
     ctx.db.exec("COMMIT;");
   } catch (err) {
-    ctx.db.exec("ROLLBACK;");
+    rollbackQuietly(ctx.db);
     throw err;
   }
 
@@ -513,20 +515,20 @@ export function getRebuildComparisonSnapshot(ctx: StorageContext): {
     .all() as Array<Record<string, unknown>>;
   const eventSignatures = eventRows.map((e) =>
     JSON.stringify([
-      String(e.event_type || ""),
-      String(e.occurred_at || ""),
-      String(e.recorded_at || ""),
-      String(e.last_seen_at || ""),
-      String(e.platform || ""),
-      String(e.account_id || ""),
-      String(e.external_id || ""),
-      String(e.conversation_title || ""),
-      String(e.role || ""),
-      String(e.speaker || ""),
+      normalizeLoneSurrogates(String(e.event_type || "")),
+      normalizeLoneSurrogates(String(e.occurred_at || "")),
+      normalizeLoneSurrogates(String(e.recorded_at || "")),
+      normalizeLoneSurrogates(String(e.last_seen_at || "")),
+      normalizeLoneSurrogates(String(e.platform || "")),
+      normalizeLoneSurrogates(String(e.account_id || "")),
+      normalizeLoneSurrogates(String(e.external_id || "")),
+      normalizeLoneSurrogates(String(e.conversation_title || "")),
+      normalizeLoneSurrogates(String(e.role || "")),
+      normalizeLoneSurrogates(String(e.speaker || "")),
       Number(e.seq ?? -1),
-      String(e.content_preview || ""),
-      String(e.previous_content || ""),
-      String(e.new_content || ""),
+      normalizeLoneSurrogates(String(e.content_preview || "")),
+      normalizeLoneSurrogates(String(e.previous_content || "")),
+      normalizeLoneSurrogates(String(e.new_content || "")),
     ])
   );
   const eventsHash = shortHash(JSON.stringify(eventSignatures), 24);

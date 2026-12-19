@@ -38,6 +38,32 @@ export const PLATFORM_LABELS: Record<string, string> = {
 
 export const MAX_PREVIOUS_VERSIONS = 20;
 
+/**
+ * Rolls back without masking the original error. When SQLite has already
+ * auto-rolled-back (e.g. SQLITE_FULL / SQLITE_IOERR), a bare ROLLBACK throws
+ * "cannot rollback - no transaction is active" and hides the real cause.
+ */
+export function rollbackQuietly(db: { exec: (sql: string) => unknown }): void {
+  try {
+    db.exec("ROLLBACK;");
+  } catch {
+    // Transaction already gone; caller rethrows the original error.
+  }
+}
+
+/** Human-readable storage error; SQLITE_FULL gets an explicit disk hint. */
+export function describeStorageError(err: unknown, context?: string): string {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = String((err as { code?: unknown })?.code || "");
+  const errcode = Number((err as { errcode?: unknown })?.errcode);
+  const full =
+    errcode === 13 || // SQLITE_FULL
+    /SQLITE_FULL|database or disk is full|no space left on device/i.test(msg) ||
+    code === "ENOSPC";
+  const base = context ? `${context}：${msg}` : msg;
+  return full ? `${base}（磁碟空間不足 SQLITE_FULL，請清理暫存/目標磁碟後重試）` : base;
+}
+
 export const SOCIAL_PLATFORMS = new Set(["instagram", "facebook", "messenger", "discord", "line"]);
 export const ACTIVITY_PLATFORMS = new Set([
   "youtube",
@@ -430,3 +456,104 @@ export function writeFileAtomic(
     }
   }
 }
+
+/**
+ * Replace lone UTF-16 surrogates (a high surrogate not followed by a low
+ * surrogate, or a stray low surrogate) with U+FFFD. SQLite and UTF-8 file
+ * writes already turn lone surrogates into U+FFFD, while JSON.stringify
+ * preserves them as \uXXXX escapes — normalizing up front keeps the DB,
+ * _audit_events.jsonl and raw.json byte-consistent.
+ */
+export function normalizeLoneSurrogates(text: string): string {
+  const s = String(text ?? "");
+  let out = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += s[i] + s[i + 1];
+        i += 1;
+      } else {
+        out += "\uFFFD";
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += "\uFFFD";
+    } else {
+      out += s[i];
+    }
+  }
+  return out;
+}
+
+export function hasLoneSurrogate(text: string): boolean {
+  const s = String(text ?? "");
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+      else return true;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Truncate to at most maxLen UTF-16 code units without splitting a
+ * surrogate pair (emoji etc.): if the cut would leave a lone high
+ * surrogate at the end, drop it. Result is also lone-surrogate normalized.
+ */
+export function safePreview(text: string, maxLen = 140): string {
+  const s = normalizeLoneSurrogates(String(text ?? ""));
+  if (s.length <= maxLen) return s;
+  let end = maxLen;
+  const lastCode = s.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  return s.slice(0, end);
+}
+
+/**
+ * Shared SQL for backup consistency markers (live DB and snapshot DB must use
+ * the identical query). Covers every table's count/max-rowid plus timestamp
+ * and length sums so in-place updates (last_seen_at, related ids, OCR text,
+ * people/stages, ignored pairs...) also move the marker.
+ */
+export const CONSISTENCY_MARKER_SQL = `SELECT
+  (SELECT COUNT(*) FROM conversations) AS conversations,
+  (SELECT COALESCE(MAX(id), 0) FROM conversations) AS max_conversation_id,
+  (SELECT COALESCE(MAX(updated_at), '') FROM conversations) AS max_conv_updated_at,
+  (SELECT COALESCE(MAX(last_seen_at), '') FROM conversations) AS max_conv_last_seen_at,
+  (SELECT COALESCE(SUM(LENGTH(related_conversation_ids_json) + LENGTH(sensitive_types_json) + message_count + deleted_message_count + is_deleted), 0) FROM conversations) AS conv_shape,
+  (SELECT COUNT(*) FROM messages) AS messages,
+  (SELECT COALESCE(MAX(id), 0) FROM messages) AS max_message_id,
+  (SELECT COALESCE(MAX(last_seen_at), '') FROM messages) AS max_msg_last_seen_at,
+  (SELECT COALESCE(SUM(is_deleted + LENGTH(content_md)), 0) FROM messages) AS msg_shape,
+  (SELECT COUNT(*) FROM audit_events) AS events,
+  (SELECT COALESCE(MAX(id), 0) FROM audit_events) AS max_event_id,
+  (SELECT COUNT(*) FROM assets) AS assets,
+  (SELECT COALESCE(MAX(rowid), 0) FROM assets) AS max_asset_rowid,
+  (SELECT COALESCE(SUM(size_bytes + LENGTH(ocr_text)), 0) FROM assets) AS asset_shape,
+  (SELECT COUNT(*) FROM raw_imports) AS raw_imports,
+  (SELECT COALESCE(MAX(id), 0) FROM raw_imports) AS max_raw_import_id,
+  (SELECT COUNT(*) FROM maintenance_runs) AS maintenance_runs,
+  (SELECT COALESCE(MAX(id), 0) FROM maintenance_runs) AS max_maintenance_id,
+  (SELECT COUNT(*) FROM adapter_events) AS adapter_events,
+  (SELECT COALESCE(MAX(id), 0) FROM adapter_events) AS max_adapter_event_id,
+  (SELECT COUNT(*) FROM life_stages) AS life_stages,
+  (SELECT COALESCE(MAX(id), 0) FROM life_stages) AS max_life_stage_id,
+  (SELECT COALESCE(SUM(LENGTH(name) + LENGTH(note)), 0) FROM life_stages) AS life_stage_shape,
+  (SELECT COUNT(*) FROM people) AS people,
+  (SELECT COALESCE(MAX(id), 0) FROM people) AS max_person_id,
+  (SELECT COALESCE(MAX(updated_at), '') FROM people) AS max_person_updated_at,
+  (SELECT COUNT(*) FROM person_aliases) AS person_aliases,
+  (SELECT COALESCE(MAX(id), 0) FROM person_aliases) AS max_alias_id,
+  (SELECT COUNT(*) FROM fts_row_map) AS fts_row_map,
+  (SELECT COALESCE(SUM(fts_rowid + trigram_rowid), 0) FROM fts_row_map) AS fts_shape,
+  (SELECT COUNT(*) FROM conversation_embeddings) AS embeddings,
+  (SELECT COALESCE(MAX(updated_at), '') FROM conversation_embeddings) AS max_embedding_updated_at,
+  (SELECT COUNT(*) FROM duplicate_review_ignored) AS duplicate_ignored,
+  (SELECT COALESCE(MAX(created_at), '') FROM duplicate_review_ignored) AS max_duplicate_ignored_at,
+  (SELECT COUNT(*) FROM schema_meta) AS schema_meta`;
