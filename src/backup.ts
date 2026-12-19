@@ -358,6 +358,148 @@ function dosDateTime(date: Date): { dosTime: number; dosDate: number } {
 }
 
 /**
+ * ZIP64 support for the backup writer.
+ *
+ * Classic ZIP stores entry sizes, local-header offsets and the central
+ * directory location in 32-bit fields (entry count in 16-bit). Once a backup
+ * grows past 4 GiB those fields must saturate at 0xFFFFFFFF (count: 0xFFFF)
+ * and the real 64-bit values move into a ZIP64 extra field (header ID 0x0001)
+ * plus, when the central directory itself overflows, a ZIP64 end-of-central-
+ * directory record and locator. Truncating with `>>> 0` instead corrupts the
+ * directory: readers then compute bogus offsets (observed in the 2026-12-19
+ * 9.18 GB backup, where offsets wrapped every 4 GiB and Python/unzip failed).
+ *
+ * ZIP64 structures are only emitted when a value actually overflows, so
+ * small backups keep the exact classic layout they had before.
+ */
+const ZIP64_U32_SATURATED = 0xffffffff;
+const ZIP64_U16_SATURATED = 0xffff;
+
+function zip64ExtraField(values: bigint[]): Buffer {
+  const extra = Buffer.alloc(4 + values.length * 8);
+  extra.writeUInt16LE(0x0001, 0); // ZIP64 extended information extra field
+  extra.writeUInt16LE(values.length * 8, 2);
+  values.forEach((value, i) => extra.writeBigUInt64LE(value, 4 + i * 8));
+  return extra;
+}
+
+export interface ZipEntryHeaderInput {
+  nameBuf: Buffer;
+  crc32: number;
+  sizeBytes: number;
+  dosTime: number;
+  dosDate: number;
+}
+
+/** Local file header + filename (+ ZIP64 extra when the entry size overflows). */
+export function buildZipLocalHeader(input: ZipEntryHeaderInput): Buffer {
+  const { nameBuf, crc32, sizeBytes, dosTime, dosDate } = input;
+  const sizeNeedsZip64 = sizeBytes >= ZIP64_U32_SATURATED;
+  const extra = sizeNeedsZip64
+    ? zip64ExtraField([BigInt(sizeBytes), BigInt(sizeBytes)]) // uncompressed, compressed (STORE)
+    : Buffer.alloc(0);
+
+  const header = Buffer.alloc(30);
+  header.writeUInt32LE(0x04034b50, 0); // Local file header signature
+  header.writeUInt16LE(sizeNeedsZip64 ? 45 : 20, 4); // Version needed (4.5 for ZIP64)
+  header.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
+  header.writeUInt16LE(0, 8); // Compression method 0 (STORE)
+  header.writeUInt16LE(dosTime, 10);
+  header.writeUInt16LE(dosDate, 12);
+  header.writeUInt32LE(crc32 >>> 0, 14);
+  header.writeUInt32LE(sizeNeedsZip64 ? ZIP64_U32_SATURATED : sizeBytes, 18);
+  header.writeUInt32LE(sizeNeedsZip64 ? ZIP64_U32_SATURATED : sizeBytes, 22);
+  header.writeUInt16LE(nameBuf.length, 26);
+  header.writeUInt16LE(extra.length, 28);
+  return Buffer.concat([header, nameBuf, extra]);
+}
+
+/** Central directory record for one entry (+ ZIP64 extra for overflowing fields). */
+export function buildZipCentralRecord(
+  input: ZipEntryHeaderInput & { localHeaderOffset: number }
+): Buffer {
+  const { nameBuf, crc32, sizeBytes, dosTime, dosDate, localHeaderOffset } = input;
+  const sizeNeedsZip64 = sizeBytes >= ZIP64_U32_SATURATED;
+  const offsetNeedsZip64 = localHeaderOffset >= ZIP64_U32_SATURATED;
+  // ZIP64 extra values appear in fixed order (uncompressed size, compressed
+  // size, local header offset, disk start) and only for saturated fields.
+  const extraValues: bigint[] = [];
+  if (sizeNeedsZip64) extraValues.push(BigInt(sizeBytes), BigInt(sizeBytes));
+  if (offsetNeedsZip64) extraValues.push(BigInt(localHeaderOffset));
+  const extra = extraValues.length > 0 ? zip64ExtraField(extraValues) : Buffer.alloc(0);
+  const version = extraValues.length > 0 ? 45 : 20;
+
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0); // Central directory header signature
+  central.writeUInt16LE(version, 4); // Version made by
+  central.writeUInt16LE(version, 6); // Version needed
+  central.writeUInt16LE(0x0800, 8); // UTF-8 flag
+  central.writeUInt16LE(0, 10); // Method 0 (STORE)
+  central.writeUInt16LE(dosTime, 12);
+  central.writeUInt16LE(dosDate, 14);
+  central.writeUInt32LE(crc32 >>> 0, 16);
+  central.writeUInt32LE(sizeNeedsZip64 ? ZIP64_U32_SATURATED : sizeBytes, 20);
+  central.writeUInt32LE(sizeNeedsZip64 ? ZIP64_U32_SATURATED : sizeBytes, 24);
+  central.writeUInt16LE(nameBuf.length, 28);
+  central.writeUInt16LE(extra.length, 30);
+  central.writeUInt16LE(0, 32); // Comment length
+  central.writeUInt16LE(0, 34); // Disk start
+  central.writeUInt16LE(0, 36); // Internal attrs
+  central.writeUInt32LE(0, 38); // External attrs
+  central.writeUInt32LE(offsetNeedsZip64 ? ZIP64_U32_SATURATED : localHeaderOffset, 42);
+  return Buffer.concat([central, nameBuf, extra]);
+}
+
+/**
+ * End records: classic EOCD only, or ZIP64 EOCD + locator + saturated classic
+ * EOCD when the entry count, central directory size, or its offset overflow.
+ */
+export function buildZipEndRecords(input: {
+  entryCount: number;
+  centralSize: number;
+  centralOffset: number;
+}): Buffer {
+  const { entryCount, centralSize, centralOffset } = input;
+  const countNeedsZip64 = entryCount >= ZIP64_U16_SATURATED;
+  const sizeNeedsZip64 = centralSize >= ZIP64_U32_SATURATED;
+  const offsetNeedsZip64 = centralOffset >= ZIP64_U32_SATURATED;
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
+  eocd.writeUInt16LE(0, 4); // Disk number
+  eocd.writeUInt16LE(0, 6); // Start disk
+  eocd.writeUInt16LE(countNeedsZip64 ? ZIP64_U16_SATURATED : entryCount, 8);
+  eocd.writeUInt16LE(countNeedsZip64 ? ZIP64_U16_SATURATED : entryCount, 10);
+  eocd.writeUInt32LE(sizeNeedsZip64 ? ZIP64_U32_SATURATED : centralSize, 12);
+  eocd.writeUInt32LE(offsetNeedsZip64 ? ZIP64_U32_SATURATED : centralOffset, 16);
+  eocd.writeUInt16LE(0, 20); // Comment length
+
+  if (!countNeedsZip64 && !sizeNeedsZip64 && !offsetNeedsZip64) {
+    return eocd;
+  }
+
+  const zip64Eocd = Buffer.alloc(56);
+  zip64Eocd.writeUInt32LE(0x06064b50, 0); // ZIP64 end of central directory signature
+  zip64Eocd.writeBigUInt64LE(44n, 4); // Size of this record after this field
+  zip64Eocd.writeUInt16LE(45, 12); // Version made by
+  zip64Eocd.writeUInt16LE(45, 14); // Version needed
+  zip64Eocd.writeUInt32LE(0, 16); // Disk number
+  zip64Eocd.writeUInt32LE(0, 20); // Disk with central directory start
+  zip64Eocd.writeBigUInt64LE(BigInt(entryCount), 24); // Entries on this disk
+  zip64Eocd.writeBigUInt64LE(BigInt(entryCount), 32); // Total entries
+  zip64Eocd.writeBigUInt64LE(BigInt(centralSize), 40);
+  zip64Eocd.writeBigUInt64LE(BigInt(centralOffset), 48);
+
+  const locator = Buffer.alloc(20);
+  locator.writeUInt32LE(0x07064b50, 0); // ZIP64 end of central directory locator
+  locator.writeUInt32LE(0, 4); // Disk with ZIP64 EOCD
+  locator.writeBigUInt64LE(BigInt(centralOffset + centralSize), 8); // Offset of ZIP64 EOCD
+  locator.writeUInt32LE(1, 16); // Total disks
+
+  return Buffer.concat([zip64Eocd, locator, eocd]);
+}
+
+/**
  * F1 + F2: Streams a complete backup ZIP directly to any Writable stream (HTTP response or file)
  * using PKZIP Store mode (method 0) + async fs.createReadStream chunks so peak memory stays flat
  * even for multi-GB archives and the event loop remains responsive for /api/health.
@@ -473,23 +615,16 @@ export async function streamArchiveBackupZip(
 
     for (const entry of allZipEntries) {
       const nameBuf = Buffer.from(entry.relPath, "utf8");
-      const localHeader = Buffer.alloc(30);
-      localHeader.writeUInt32LE(0x04034b50, 0); // Local file header signature
-      localHeader.writeUInt16LE(20, 4); // Version needed (2.0)
-      localHeader.writeUInt16LE(0x0800, 6); // UTF-8 filename flag
-      localHeader.writeUInt16LE(0, 8); // Compression method 0 (STORE)
-      localHeader.writeUInt16LE(dosTime, 10);
-      localHeader.writeUInt16LE(dosDate, 12);
-      localHeader.writeUInt32LE(entry.crc32 >>> 0, 14);
-      localHeader.writeUInt32LE(entry.size_bytes >>> 0, 18);
-      localHeader.writeUInt32LE(entry.size_bytes >>> 0, 22);
-      localHeader.writeUInt16LE(nameBuf.length, 26);
-      localHeader.writeUInt16LE(0, 28); // Extra length
-
       const localHeaderOffset = offset;
+      const localHeader = buildZipLocalHeader({
+        nameBuf,
+        crc32: entry.crc32,
+        sizeBytes: entry.size_bytes,
+        dosTime,
+        dosDate,
+      });
       await writeStreamChunk(outputStream, localHeader);
-      await writeStreamChunk(outputStream, nameBuf);
-      offset += localHeader.length + nameBuf.length;
+      offset += localHeader.length;
 
       if (entry.buffer) {
         if (entry.buffer.length > 0) {
@@ -505,26 +640,16 @@ export async function streamArchiveBackupZip(
         }
       }
 
-      const central = Buffer.alloc(46 + nameBuf.length);
-      central.writeUInt32LE(0x02014b50, 0); // Central directory header signature
-      central.writeUInt16LE(20, 4); // Version made by
-      central.writeUInt16LE(20, 6); // Version needed
-      central.writeUInt16LE(0x0800, 8); // UTF-8 flag
-      central.writeUInt16LE(0, 10); // Method 0 (STORE)
-      central.writeUInt16LE(dosTime, 12);
-      central.writeUInt16LE(dosDate, 14);
-      central.writeUInt32LE(entry.crc32 >>> 0, 16);
-      central.writeUInt32LE(entry.size_bytes >>> 0, 20);
-      central.writeUInt32LE(entry.size_bytes >>> 0, 24);
-      central.writeUInt16LE(nameBuf.length, 28);
-      central.writeUInt16LE(0, 30); // Extra length
-      central.writeUInt16LE(0, 32); // Comment length
-      central.writeUInt16LE(0, 34); // Disk start
-      central.writeUInt16LE(0, 36); // Internal attrs
-      central.writeUInt32LE(0, 38); // External attrs
-      central.writeUInt32LE(localHeaderOffset >>> 0, 42);
-      nameBuf.copy(central, 46);
-      centralRecords.push(central);
+      centralRecords.push(
+        buildZipCentralRecord({
+          nameBuf,
+          crc32: entry.crc32,
+          sizeBytes: entry.size_bytes,
+          dosTime,
+          dosDate,
+          localHeaderOffset,
+        })
+      );
     }
 
     const centralOffset = offset;
@@ -534,16 +659,14 @@ export async function streamArchiveBackupZip(
       centralSize += rec.length;
     }
 
-    const eocd = Buffer.alloc(22);
-    eocd.writeUInt32LE(0x06054b50, 0); // End of central directory signature
-    eocd.writeUInt16LE(0, 4); // Disk number
-    eocd.writeUInt16LE(0, 6); // Start disk
-    eocd.writeUInt16LE(allZipEntries.length, 8);
-    eocd.writeUInt16LE(allZipEntries.length, 10);
-    eocd.writeUInt32LE(centralSize >>> 0, 12);
-    eocd.writeUInt32LE(centralOffset >>> 0, 16);
-    eocd.writeUInt16LE(0, 20); // Comment length
-    await writeStreamChunk(outputStream, eocd);
+    await writeStreamChunk(
+      outputStream,
+      buildZipEndRecords({
+        entryCount: allZipEntries.length,
+        centralSize,
+        centralOffset,
+      })
+    );
 
     return {
       filename,
