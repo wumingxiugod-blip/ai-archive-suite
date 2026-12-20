@@ -90,7 +90,7 @@ const contentCore = require("../chrome_extension/shared/content_core.js");
 
 const { makeTempDir } = useTempDirHelper();
 
-describe("AI Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A4, B1–B4, C1–C5)", () => {
+describe("Life Archive Suite v3.0.0 — Lifetime Archival Edition (F1–F4, A1–A4, B1–B4, C1–C5)", () => {
   it("F3 & F4: eliminates generic_secret false positives on code/env/types while catching real secrets, and strictly enforces model_params allowlist", () => {
     // F3: 6 realistic code / config / type-hint snippets MUST NOT trigger false positives
     const safeSamples = [

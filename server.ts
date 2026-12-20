@@ -56,7 +56,7 @@ function verifyNodeRuntime(): void {
   const chk = checkMinimumNodeVersion(process.versions.node);
   if (!chk.ok) {
     console.error(
-      `[AI Archive] 需要 Node.js >= ${chk.required}（目前為 ${chk.current}），否則內建 node:sqlite 無法啟用 FTS5 全文檢索。`
+      `[Life Archive] 需要 Node.js >= ${chk.required}（目前為 ${chk.current}），否則內建 node:sqlite 無法啟用 FTS5 全文檢索。`
     );
     process.exit(1);
   }
@@ -1904,11 +1904,11 @@ if (isDirectEntry) {
   const gracefulShutdown = (reason: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`[AI Archive] 收到關閉訊號 (${reason})，停止接受新連線並等待進行中寫入完成...`);
+    console.log(`[Life Archive] 收到關閉訊號 (${reason})，停止接受新連線並等待進行中寫入完成...`);
     // Hard deadline: never hang forever on a stuck connection; the tray
     // falls back to taskkill /F after its own wait, this is the last line.
     const forceTimer = setTimeout(() => {
-      console.error("[AI Archive] 優雅關閉逾時，強制結束。");
+      console.error("[Life Archive] 優雅關閉逾時，強制結束。");
       process.exit(1);
     }, 10_000);
     forceTimer.unref();
@@ -1918,7 +1918,7 @@ if (isDirectEntry) {
     const finish = () => {
       try { storage.close(); } catch { /* ignore */ }
       clearTimeout(forceTimer);
-      console.log("[AI Archive] 已優雅關閉。");
+      console.log("[Life Archive] 已優雅關閉。");
       process.exit(0);
     };
     if (httpServer) {
@@ -1951,7 +1951,7 @@ if (isDirectEntry) {
 
   httpServer = app.listen(port, host, () => {
     console.log("=".repeat(64));
-    console.log(`AI Archive Suite v${APP_VERSION}（終身封存版 · Node.js + SQLite）已啟動！`);
+    console.log(`Life Archive Suite v${APP_VERSION}（終身封存版 · Node.js + SQLite）已啟動！`);
     console.log(`儀表板網址：http://${host === "0.0.0.0" ? "127.0.0.1" : host}:${port}`);
     console.log(`資料夾位置：${storage.archive_dir}（${archiveDirSourceLabel(archiveDirSource)}）`);
     console.log(`資料庫完整性：${storage.lastIntegrityCheck.ok ? "正常 (ok)" : `異常 (${storage.lastIntegrityCheck.messages.join("; ")})`}`);

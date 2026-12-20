@@ -75,7 +75,7 @@ export function checkSqliteFts5Available(options?: {
   }
   const detail = probe.error ? `（原始錯誤：${probe.error}）` : "";
   const message =
-    `[AI Archive] 錯誤：目前的 Node.js 內建 SQLite 不支援 FTS5（trigram 全文檢索）模組${detail}。\n` +
+    `[Life Archive] 錯誤：目前的 Node.js 內建 SQLite 不支援 FTS5（trigram 全文檢索）模組${detail}。\n` +
     `  目前 Node.js 版本：v${nodeVersion.replace(/^v/i, "")}\n` +
     `  內建 SQLite 版本：${probe.sqliteVersion}\n` +
     `  需求版本：Node.js ${MIN_NODE_VERSION} 以上（22.13–22.15 內建 SQLite 未啟用 FTS5，請升級至 Node.js ${MIN_NODE_VERSION}+ 或 Node 24 LTS）。`;

@@ -23,7 +23,7 @@ function main(): void {
   const resolvedArchive = path.resolve(archiveDir || cfg.archive_dir);
   const resolvedDb = path.resolve(targetDb || path.join(resolvedArchive, "archive.db"));
 
-  console.log(`[AI Archive] 開始從封存資料夾重建資料庫...`);
+  console.log(`[Life Archive] 開始從封存資料夾重建資料庫...`);
   console.log(`  封存目錄：${resolvedArchive}`);
   console.log(`  目標 DB ：${resolvedDb}`);
 

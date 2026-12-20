@@ -1,4 +1,4 @@
-# AI Archive Suite v3.2.0 — 完整操作手冊與按鈕功能說明
+# Life Archive Suite（人生封存）v3.2.0 — 完整操作手冊與按鈕功能說明
 
 本指南說明專案內所有啟動腳本、Windows 系統匣選單、Chrome 擴充功能、網頁儀表板（Dashboard）每個按鈕與欄位的功能及操作方式。
 
@@ -17,7 +17,7 @@
 
 ## 二、Windows 系統匣圖示（`tray_daemon.ps1`）
 
-使用 `install_autostart.bat` 或 `start_tray.vbs` 啟動後，工作列右下角（或 `^` 隱藏圖示區）會出現應用程式圖示（提示文字：`AI Archive Suite v3.2.0 終身封存背景運行中`）。
+使用 `install_autostart.bat` 或 `start_tray.vbs` 啟動後，工作列右下角（或 `^` 隱藏圖示區）會出現應用程式圖示（提示文字：`Life Archive Suite v3.2.0 終身封存背景運行中`）。
 
 ### 滑鼠操作與右鍵選單
 
@@ -44,7 +44,7 @@
 
 ---
 
-## 三、Chrome 擴充功能（`AI Archive Suite Connector`）
+## 三、Chrome 擴充功能（`Life Archive Suite Connector`）
 
 安裝方式：開啟 Chrome → `chrome://extensions/` → 開啟右上角「開發人員模式」→ 點「載入未封裝項目」→ 選擇專案內的 `chrome_extension` 資料夾。
 
@@ -201,7 +201,7 @@
 
 #### A. 「匯入官方備份」視窗
 
-1. **平台格式**：建議選 `自動偵測（推薦）`，亦可手動指定 ChatGPT、Claude、DeepSeek、Grok、Qwen、Google Takeout、Meta (IG/FB/Messenger)、Discord、LINE 或 AI Archive `raw.json`。
+1. **平台格式**：建議選 `自動偵測（推薦）`，亦可手動指定 ChatGPT、Claude、DeepSeek、Grok、Qwen、Google Takeout、Meta (IG/FB/Messenger)、Discord、LINE 或 Life Archive `raw.json`。
 2. **帳號標籤**：替這次匯入指定帳號名稱（預設 `default`）。
 3. **本人名稱**：匯入 Meta / LINE / Discord 時可填入自己的顯示名稱（多個以逗號分隔），讓系統正確分辨本人與他人發言。
 4. **選擇檔案**：選取 `.json`、`.zip`、`.txt`、`.html` / `.htm`。

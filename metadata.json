@@ -1,5 +1,5 @@
 {
-  "name": "AI Archive Suite",
-  "description": "AI Archive Suite — 本機全平台對話資料庫，支援多平台 AI 與通訊軟體官方備份匯入、多帳號隔離與全文檢索。",
+  "name": "Life Archive Suite",
+  "description": "Life Archive Suite（人生封存）— 本機全平台對話與個人紀錄資料庫，支援多平台 AI 與通訊軟體官方備份匯入、多帳號隔離與全文檢索。",
   "requestFramePermissions": []
 }

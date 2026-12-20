@@ -90,7 +90,7 @@ const contentCore = require("../chrome_extension/shared/content_core.js");
 
 const { makeTempDir } = useTempDirHelper();
 
-describe("AI Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offline Viewer, OCR, MCP & Embeddings", () => {
+describe("Life Archive Suite v3.1 — P0/P1/P2/P3 Scale, Importers, Workers, Offline Viewer, OCR, MCP & Embeddings", () => {
   it("P0-1 & P0-2: migrates legacy desktop_poll_interval_sec, enforces loopback embedding URLs, and keeps start_background.vbs logging to logs/daemon.log", () => {
     const tmp = makeTempDir("ai-archive-v31-cfg-");
     const cfgPath = path.join(tmp, "config.json");

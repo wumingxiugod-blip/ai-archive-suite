@@ -73,7 +73,7 @@ export function generateFutureMeReadme(options?: {
     (m) => `- **Schema v${m.version}** (${m.date}): ${m.summary}`
   ).join("\n");
 
-  return `# 給未來的我 — AI Archive Suite 終身封存格式說明
+  return `# 給未來的我 — Life Archive Suite（人生封存）終身封存格式說明
 
 > **請先讀這句話**：這個資料夾裡的 \`conversation.md\`、\`raw.json\`、\`_assets/\` 與 \`_imports_raw/\` 才是真正的封存本體。  
 > \`archive.db\` 與當年的 Node.js 程式都只是可拋棄、可隨時重建的索引。即使幾十年後這個程式早已無法執行，你只需要任何純文字編輯器、瀏覽器或基本腳本，就能完整讀懂這裡保存的一切。

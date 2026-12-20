@@ -51,7 +51,7 @@ async function main(): Promise<void> {
   });
 
   try {
-    console.log(`[AI Archive] 正在匯入大檔：${resolvedFile}`);
+    console.log(`[Life Archive] 正在匯入大檔：${resolvedFile}`);
     const summary = await importArchiveFile(
       storage,
       resolvedFile,
@@ -67,6 +67,6 @@ async function main(): Promise<void> {
 }
 
 main().catch((err) => {
-  console.error("[AI Archive] CLI 匯入失敗：", err instanceof Error ? err.message : String(err));
+  console.error("[Life Archive] CLI 匯入失敗：", err instanceof Error ? err.message : String(err));
   process.exit(1);
 });

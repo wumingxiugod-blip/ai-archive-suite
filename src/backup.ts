@@ -2150,7 +2150,7 @@ export async function migrateArchiveDirectory(
     );
 
     const movedNotice = [
-      "AI Archive Suite — 封存資料夾已搬移（MOVED）",
+      "Life Archive Suite — 封存資料夾已搬移（MOVED）",
       "============================================================",
       `搬移時間：${migratedAt}`,
       `舊位置（本資料夾）：${sourceDir}`,

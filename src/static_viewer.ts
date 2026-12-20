@@ -296,7 +296,7 @@ export function generateOfflineViewerHtml(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AI Archive 離線封存瀏覽器（免伺服器）</title>
+<title>Life Archive 離線封存瀏覽器（免伺服器）</title>
 <style>
   :root {
     --bg: #f6f7f9;
@@ -465,7 +465,7 @@ export function generateOfflineViewerHtml(
 <body>
 <header>
   <div>
-    <h1>AI Archive 離線封存瀏覽器</h1>
+    <h1>Life Archive 離線封存瀏覽器</h1>
     <div class="sub" id="summaryLine">載入索引中…</div>
   </div>
   <div class="toolbar">

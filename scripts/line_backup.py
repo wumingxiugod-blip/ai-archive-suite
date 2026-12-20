@@ -14,7 +14,7 @@ LINE 自動增量備份（本機可取得的資料）
      拉 Pictures/LINE、Movies/LINE、DCIM/LINE、Download/LINE，
      並嘗試 Android/data/jp.naver.line.android/storage/mo（新版 Android 可能擋）。
   3. 聊天匯出 txt（手機「傳送聊天記錄」匯出的檔案放的資料夾）
-     複製歸檔；加 --inbox 可再丟一份到 ai-archive-suite 的 _inbox 自動匯入。
+     複製歸檔；加 --inbox 可再丟一份到 Life Archive Suite 的 _inbox 自動匯入。
 
 特性：
   - 只讀來源、永遠不刪來源、不改 LINE 資料夾
@@ -455,7 +455,7 @@ def run_once(args: argparse.Namespace) -> dict:
                     if not target.exists() or target.stat().st_size != p.stat().st_size:
                         shutil.copy2(p, target)
                         copied += 1
-            print(f"已丟 {copied} 個 txt 到 ai-archive-suite inbox：{inbox}")
+            print(f"已丟 {copied} 個 txt 到 Life Archive Suite inbox：{inbox}")
 
     bk.save_state()
     s = bk.stats
@@ -485,7 +485,7 @@ def main() -> int:
     ap.add_argument("--source", action="append",
                     help="額外來源資料夾，可重複指定")
     ap.add_argument("--txt-dir", help="聊天匯出 txt 所在資料夾")
-    ap.add_argument("--inbox", help="ai-archive-suite 的 _inbox 路徑，txt 會再丟一份過去")
+    ap.add_argument("--inbox", help="Life Archive Suite 的 _inbox 路徑，txt 會再丟一份過去")
     ap.add_argument("--include-encrypted", action="store_true",
                     help="把 .eimg 等加密快取原檔冷備份（現在打不開，保留給未來解密工具）")
     ap.add_argument("--db-snapshot", action="store_true",

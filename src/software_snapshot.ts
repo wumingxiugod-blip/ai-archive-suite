@@ -207,7 +207,7 @@ export function pruneSoftwareSnapshots(softwareDir: string, recentKeep = 3): str
 }
 
 /**
- * M5(b): Packages the running ai-archive-suite source code, package.json, lockfile,
+ * M5(b): Packages the running Life Archive Suite source code, package.json, lockfile,
  * Node version & build timestamp into `AI_Archive/_software/ai-archive-suite-<ver>-<commitOrDate>.zip`.
  * Retains the most recent 3 snapshots + latest snapshot per major version.
  */

@@ -1204,7 +1204,7 @@ export class DesktopWatcherManager {
     onProgress?.({ phase: "掃描完成", done: steps.length, total: steps.length });
     const total = Object.values(results).reduce((a, b) => a + b.created + b.updated, 0);
     if (total > 0) {
-      console.log("[AI Archive] 桌面／筆記監控同步完成：", results);
+      console.log("[Life Archive] 桌面／筆記監控同步完成：", results);
     }
     return results;
   }
@@ -1225,7 +1225,7 @@ export class DesktopWatcherManager {
       try {
         await this.scanAll();
       } catch (err) {
-        console.error("[AI Archive] 桌面監控掃描錯誤：", err);
+        console.error("[Life Archive] 桌面監控掃描錯誤：", err);
       } finally {
         if (this.started) {
           scheduleNext(intervalSec * 1000);

@@ -4,13 +4,13 @@ import path from "node:path";
 /**
  * M5(c): Zero-dependency Python 3 standard-library restore tool written to
  * `AI_Archive/_tools/standalone_restore.py`.
- * Decades later, even without Node.js, npm, or ai-archive-suite installed, any machine with
+ * Decades later, even without Node.js, npm, or Life Archive Suite installed, any machine with
  * Python 3 can rebuild `rebuilt.sqlite` (conversations + messages tables) and/or CSV exports
  * directly from `raw.json` (with fallback to `conversation.md`).
  */
 export const STANDALONE_RESTORE_PY = `#!/usr/bin/env python3
 """
-AI Archive Suite — Standalone Zero-Dependency Restore Tool (Python 3 stdlib only)
+Life Archive Suite — Standalone Zero-Dependency Restore Tool (Python 3 stdlib only)
 
 Reads every conversation folder under an AI_Archive directory (skipping all top-level
 underscore directories such as _assets, _imports_raw, _user_metadata, _versions, etc.),
@@ -538,7 +538,7 @@ def write_csv(csv_dir: Path, conversations: list):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Standalone AI Archive Suite restorer (Python 3 stdlib)")
+    parser = argparse.ArgumentParser(description="Standalone Life Archive Suite restorer (Python 3 stdlib)")
     parser.add_argument(
         "archive_dir",
         nargs="?",

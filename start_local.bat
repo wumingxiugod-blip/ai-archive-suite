@@ -3,7 +3,7 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo ==================================================
-echo   AI Archive Suite — Local Daemon (127.0.0.1:18765)
+echo   Life Archive Suite — Local Daemon (127.0.0.1:18765)
 echo ==================================================
 
 where node >nul 2>nul
@@ -18,7 +18,7 @@ if not exist "node_modules" (
   call npm install
 )
 
-echo Starting AI Archive Suite on http://127.0.0.1:18765 ...
+echo Starting Life Archive Suite on http://127.0.0.1:18765 ...
 echo Press Ctrl+C to stop.
 call npm start
 pause

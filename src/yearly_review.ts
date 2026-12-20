@@ -311,7 +311,7 @@ export function renderYearlyReviewHtml(data: YearlyReviewData): string {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${data.year} 年度回顧 — AI Archive Suite</title>
+  <title>${data.year} 年度回顧 — Life Archive Suite</title>
   <style>
     :root {
       --bg: #0f172a; --card: #1e293b; --border: #334155;
@@ -358,7 +358,7 @@ export function renderYearlyReviewHtml(data: YearlyReviewData): string {
   <div class="wrap">
     <header>
       <h1>${data.year} 年度回顧</h1>
-      <div class="muted">AI Archive Suite 本機離線統計（Asia/Taipei 時區，零外部連線、零 AI 呼叫）</div>
+      <div class="muted">Life Archive Suite 本機離線統計（Asia/Taipei 時區，零外部連線、零 AI 呼叫）</div>
     </header>
 
     <div class="kpi-grid">

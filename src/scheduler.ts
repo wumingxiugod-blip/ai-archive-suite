@@ -141,7 +141,7 @@ export function syncCriticalAlertFile(
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     const lines: string[] = [
       "============================================================",
-      "AI Archive Suite — 需要立即處理的重大封存警示",
+      "Life Archive Suite — 需要立即處理的重大封存警示",
       "============================================================",
       `更新時間：${utcNowIso()}`,
       `本機儀表板：${dashboardUrl}`,
@@ -193,7 +193,7 @@ export async function sendExternalHeartbeat(heartbeatUrl: string): Promise<boole
     }
   } catch (err) {
     console.warn(
-      "[AI Archive] 外部心跳請求失敗（不影響備份）：",
+      "[Life Archive] 外部心跳請求失敗（不影響備份）：",
       err instanceof Error ? err.message : String(err)
     );
     return false;
@@ -807,7 +807,7 @@ export class MaintenanceScheduler {
           });
         }
       } catch (err) {
-        console.warn("[AI Archive] 收件匣定期掃描異常：", err);
+        console.warn("[Life Archive] 收件匣定期掃描異常：", err);
       }
 
       // 1. Scheduled multi-location backup (or 24h liveness heartbeat if no backup destinations)
@@ -856,7 +856,7 @@ export class MaintenanceScheduler {
           try {
             await this.runLineBackupNow({ nowMs });
           } catch (err) {
-            console.warn("[AI Archive] LINE 備份異常：", err);
+            console.warn("[Life Archive] LINE 備份異常：", err);
           }
         }
       }
@@ -880,13 +880,13 @@ export class MaintenanceScheduler {
           }
         }
       } catch (err) {
-        console.warn("[AI Archive] 年度回顧自動產生失敗：", err);
+        console.warn("[Life Archive] 年度回顧自動產生失敗：", err);
       }
 
       // 5. Sync persistent critical alert file on every scheduled tick
       this.getMaintenanceStatus(nowMs);
     } catch (err) {
-      console.error("[AI Archive] 自動維護排程執行失敗：", err);
+      console.error("[Life Archive] 自動維護排程執行失敗：", err);
     } finally {
       this.busy = false;
     }

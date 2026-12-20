@@ -90,7 +90,7 @@ const contentCore = require("../chrome_extension/shared/content_core.js");
 
 const { makeTempDir } = useTempDirHelper();
 
-describe("AI Archive Suite v2.2 — Full Verification (Persistence + A–I + Review Fixes 1–4)", () => {
+describe("Life Archive Suite v2.2 — Full Verification (Persistence + A–I + Review Fixes 1–4)", () => {
   it("persists conversations to SQLite, conversation.md, and raw.json across restarts", async () => {
     const dir = makeTempDir("ai-archive-persist-");
     const s1 = new ArchiveStorage({ archive_dir: dir, save_raw_json: true });

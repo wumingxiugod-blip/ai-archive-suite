@@ -1,4 +1,4 @@
-﻿# AI Archive Suite — Windows System Tray 24/7 Background Daemon (v3.2.0)
+﻿# Life Archive Suite — Windows System Tray 24/7 Background Daemon (v3.2.0)
 # Runs the local Node.js server hidden, auto-restarts on crash, and monitors maintenance/backup alerts.
 
 param([string]$ProjectDir = "")
@@ -148,11 +148,11 @@ function Start-ArchiveServer {
     if ($script:ServerProc -and -not $script:ServerProc.HasExited) { return }
     if (Test-ArchiveHealth) {
         $script:AttachedExternal = $true
-        Write-Log "Detected running AI Archive Suite server on $BaseUrl; attached tray monitor."
+        Write-Log "Detected running Life Archive Suite server on $BaseUrl; attached tray monitor."
         return
     }
     $script:AttachedExternal = $false
-    Write-Log "Starting AI Archive Suite Node.js server on $BaseUrl ..."
+    Write-Log "Starting Life Archive Suite Node.js server on $BaseUrl ..."
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
     $psi.Arguments = "/c npm start >> `"$LogFile`" 2>&1"
@@ -187,7 +187,7 @@ function Stop-RunningServerProcess {
             Start-Sleep -Milliseconds 400
         }
         if ($stoppedGracefully) {
-            Write-Log "AI Archive Suite server shut down gracefully."
+            Write-Log "Life Archive Suite server shut down gracefully."
         }
     }
     if (-not $stoppedGracefully) {
@@ -213,7 +213,7 @@ function Stop-RunningServerProcess {
 function Stop-ArchiveServer {
     $script:Stopping = $true
     Stop-RunningServerProcess
-    Write-Log "AI Archive Suite server stopped by user."
+    Write-Log "Life Archive Suite server stopped by user."
 }
 
 function Check-MaintenanceAlerts {
@@ -263,12 +263,12 @@ function Check-MaintenanceAlerts {
         if ($hasCritical) {
             $critTitles = ($criticals | ForEach-Object { "• " + $_.title }) -join "`n"
             $warnSuffix = if ($warnings.Count -gt 0) { "`n（另有 $($warnings.Count) 項警告，請開儀表板處理）" } else { "" }
-            $tray.ShowBalloonTip(10000, "AI Archive 重大警示（共 $($criticals.Count) 項）", "$critTitles$warnSuffix", $iconType)
+            $tray.ShowBalloonTip(10000, "Life Archive 重大警示（共 $($criticals.Count) 項）", "$critTitles$warnSuffix", $iconType)
             Write-Log "Critical maintenance alerts surfaced ($($criticals.Count)): $(($criticals | ForEach-Object { $_.code }) -join ', ')"
         } else {
             $first = $warnings[0]
             $extra = if ($warnings.Count -gt 1) { "（另有 $($warnings.Count - 1) 項提醒，請開儀表板查看）" } else { "" }
-            $tray.ShowBalloonTip(8000, "AI Archive 維護警示：$($first.title)", "$($first.detail)$extra", $iconType)
+            $tray.ShowBalloonTip(8000, "Life Archive 維護警示：$($first.title)", "$($first.detail)$extra", $iconType)
             Write-Log "Warning maintenance alert surfaced: $($first.code) - $($first.title)"
         }
     } catch {
@@ -279,7 +279,7 @@ function Check-MaintenanceAlerts {
 # Build NotifyIcon
 $tray = New-Object System.Windows.Forms.NotifyIcon
 $tray.Icon = [System.Drawing.SystemIcons]::Application
-$tray.Text = "AI Archive Suite v3.2.0 終身封存背景運行中 ($BaseUrl)"
+$tray.Text = "Life Archive Suite v3.2.0 終身封存背景運行中 ($BaseUrl)"
 $tray.Visible = $true
 
 $menu = New-Object System.Windows.Forms.ContextMenuStrip
@@ -289,30 +289,30 @@ $itemOpen.Add_Click({ Start-Process $BaseUrl })
 
 $itemBackup = $menu.Items.Add("立即執行異地備份")
 $itemBackup.Add_Click({
-    $tray.ShowBalloonTip(3000, "AI Archive 異地備份執行中", "備份在背景執行，完成後會再通知（封存越大耗時越久）。", [System.Windows.Forms.ToolTipIcon]::Info)
+    $tray.ShowBalloonTip(3000, "Life Archive 異地備份執行中", "備份在背景執行，完成後會再通知（封存越大耗時越久）。", [System.Windows.Forms.ToolTipIcon]::Info)
     Start-ArchiveApiBackground "backup-run" @("/api/backup/run") $itemBackup {
         param($results, $errorMessage)
         if ($errorMessage) {
-            $tray.ShowBalloonTip(5000, "AI Archive 異地備份失敗", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
+            $tray.ShowBalloonTip(5000, "Life Archive 異地備份失敗", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
         } elseif ($results[0].ok) {
-            $tray.ShowBalloonTip(4000, "AI Archive 異地備份完成", "已成功同步所有異地備份目標與 SHA-256 清單。", [System.Windows.Forms.ToolTipIcon]::Info)
+            $tray.ShowBalloonTip(4000, "Life Archive 異地備份完成", "已成功同步所有異地備份目標與 SHA-256 清單。", [System.Windows.Forms.ToolTipIcon]::Info)
         } else {
-            $tray.ShowBalloonTip(6000, "AI Archive 異地備份失敗", "部分或全部備份目標失敗，請開啟儀表板「封存維護中心」檢視。", [System.Windows.Forms.ToolTipIcon]::Error)
+            $tray.ShowBalloonTip(6000, "Life Archive 異地備份失敗", "部分或全部備份目標失敗，請開啟儀表板「封存維護中心」檢視。", [System.Windows.Forms.ToolTipIcon]::Error)
         }
     }
 })
 
 $itemVerify = $menu.Items.Add("立即校驗所有副本與重建驗證")
 $itemVerify.Add_Click({
-    $tray.ShowBalloonTip(3000, "AI Archive 校驗執行中", "副本校驗與重建驗證在背景執行，完成後會再通知。", [System.Windows.Forms.ToolTipIcon]::Info)
+    $tray.ShowBalloonTip(3000, "Life Archive 校驗執行中", "副本校驗與重建驗證在背景執行，完成後會再通知。", [System.Windows.Forms.ToolTipIcon]::Info)
     Start-ArchiveApiBackground "verify" @("/api/backup/verify", "/api/maintenance/rebuild-verify") $itemVerify {
         param($results, $errorMessage)
         if ($errorMessage) {
-            $tray.ShowBalloonTip(5000, "AI Archive 校驗執行錯誤", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
+            $tray.ShowBalloonTip(5000, "Life Archive 校驗執行錯誤", "$errorMessage", [System.Windows.Forms.ToolTipIcon]::Error)
         } elseif ($results[0].ok -and $results[1].ok) {
-            $tray.ShowBalloonTip(4500, "AI Archive 校驗全部通過", "異地副本 SHA-256 與資料庫重建驗證均正常。", [System.Windows.Forms.ToolTipIcon]::Info)
+            $tray.ShowBalloonTip(4500, "Life Archive 校驗全部通過", "異地副本 SHA-256 與資料庫重建驗證均正常。", [System.Windows.Forms.ToolTipIcon]::Info)
         } else {
-            $tray.ShowBalloonTip(7000, "AI Archive 校驗發現異常", "請立即開啟儀表板「封存維護中心」檢視詳細異常清單！", [System.Windows.Forms.ToolTipIcon]::Error)
+            $tray.ShowBalloonTip(7000, "Life Archive 校驗發現異常", "請立即開啟儀表板「封存維護中心」檢視詳細異常清單！", [System.Windows.Forms.ToolTipIcon]::Error)
         }
     }
 })
@@ -326,7 +326,7 @@ $itemRestart.Add_Click({
     Stop-RunningServerProcess
     Start-Sleep -Milliseconds 600
     Start-ArchiveServer
-    $tray.ShowBalloonTip(2500, "AI Archive Suite", "背景封存服務已重新啟動。", [System.Windows.Forms.ToolTipIcon]::Info)
+    $tray.ShowBalloonTip(2500, "Life Archive Suite", "背景封存服務已重新啟動。", [System.Windows.Forms.ToolTipIcon]::Info)
 })
 
 $menu.Items.Add("-") | Out-Null
@@ -344,7 +344,7 @@ $tray.Add_DoubleClick({ Start-Process $BaseUrl })
 
 # Start server immediately
 Start-ArchiveServer
-$tray.ShowBalloonTip(3000, "AI Archive Suite v3.2.0 已於背景啟動", "24/7 終身封存與自動維護排程運行中，雙擊系統匣圖示開啟儀表板。", [System.Windows.Forms.ToolTipIcon]::Info)
+$tray.ShowBalloonTip(3000, "Life Archive Suite v3.2.0 已於背景啟動", "24/7 終身封存與自動維護排程運行中，雙擊系統匣圖示開啟儀表板。", [System.Windows.Forms.ToolTipIcon]::Info)
 
 # Health watchdog timer (auto-restart if Node crashes)
 $timer = New-Object System.Windows.Forms.Timer

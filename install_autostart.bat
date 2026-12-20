@@ -32,7 +32,7 @@ if defined DO_UNINSTALL goto :uninstall
 if not exist "%TARGET_VBS%" goto :missing_script
 
 echo ====================================================================
-echo   AI Archive Suite — 登錄 Windows 開機自啟 + 系統匣常駐 (Task Scheduler)
+echo   Life Archive Suite — 登錄 Windows 開機自啟 + 系統匣常駐 (Task Scheduler)
 echo ====================================================================
 
 set "AI_ARCHIVE_TASK_NAME=%TASK_NAME%"

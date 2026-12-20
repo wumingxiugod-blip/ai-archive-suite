@@ -3606,7 +3606,7 @@ export async function importArchiveFile(
       const used = await dispatchAiJson(storage, data, platformHint, acct, summary);
       if (!used) {
         throw new Error(
-          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Kimi、Muse 匯出（manifest.json）、Gemini Takeout、AI Archive raw.json、Meta (IG/FB/Messenger 對話與貼文/留言)、DiscordChatExporter、Chrome History。"
+          "無法辨識的 JSON 格式。支援 ChatGPT、Claude、DeepSeek (v2/v3)、Grok、Qwen、Kimi、Muse 匯出（manifest.json）、Gemini Takeout、Life Archive raw.json、Meta (IG/FB/Messenger 對話與貼文/留言)、DiscordChatExporter、Chrome History。"
         );
       }
       detectedSet.add(used);
