@@ -22,6 +22,8 @@ import type {
 import {
   escapeSqlLike,
   inferChannelType,
+  matchMessageIndices,
+  messageMatchKeys,
   parseIsoMs,
   parseJsonSafe,
   PLATFORM_LABELS,
@@ -439,11 +441,18 @@ ctx: StorageContext,
 
   const seenPlatformIds = new Set<string>();
   const seenHashes = new Set<string>();
+  // Normalized keys (punctuation/wrapper-insensitive) so a copy captured
+  // with full-width punctuation or different markdown packaging is not
+  // re-added as a duplicate. Short messages have no normalized key and
+  // only dedupe on exact hash / platform id.
+  const seenNormalized = new Set<string>();
   const combined: StoredMessage[] = [];
 
   for (const m of target.messages) {
     if (m.platform_msg_id) seenPlatformIds.add(m.platform_msg_id);
     seenHashes.add(m.msg_hash);
+    const keys = messageMatchKeys(m);
+    if (keys.normalized) seenNormalized.add(keys.normalized);
     combined.push({ ...m });
   }
 
@@ -451,8 +460,11 @@ ctx: StorageContext,
   for (const m of source.messages) {
     if (m.platform_msg_id && seenPlatformIds.has(m.platform_msg_id)) continue;
     if (seenHashes.has(m.msg_hash)) continue;
+    const keys = messageMatchKeys(m);
+    if (keys.normalized && seenNormalized.has(keys.normalized)) continue;
     if (m.platform_msg_id) seenPlatformIds.add(m.platform_msg_id);
     seenHashes.add(m.msg_hash);
+    if (keys.normalized) seenNormalized.add(keys.normalized);
     combined.push({ ...m });
     addedMessages += 1;
   }
@@ -674,7 +686,8 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
   first_prompt_similarity: number | null;
   /**
    * Set when one conversation's messages are entirely contained in the
-   * other (msg_hash multiset subset), e.g. a resumed Codex session whose
+   * other (exact/normalized message multiset subset), e.g. a resumed
+   * Codex session whose
    * new rollout file replayed the old history. Detection only — merging
    * stays a manual decision in the review UI.
    */
@@ -772,72 +785,81 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
   const seenPairs = new Set<string>();
   const ignoredPairs = listIgnoredDuplicatePairs(ctx);
 
-  // msg_hash multisets, loaded lazily only for candidate pairs and cached
-  // per conversation so repeated pairings (one long session vs many short
-  // ones) do not re-query.
-  const hashMultisets = new Map<
+  // Message match keys, loaded lazily only for candidate pairs and
+  // cached per conversation so repeated pairings (one long session vs
+  // many short ones) do not re-query. Matching is exact first, then
+  // normalized (punctuation/wrapper-insensitive), so a copy captured
+  // with full-width punctuation still counts as contained.
+  const keyCache = new Map<
     number,
-    { counts: Map<string, number>; total: number; unhashed: number }
+    { keys: ReturnType<typeof messageMatchKeys>[]; total: number; unmatchable: number }
   >();
-  const hashStmt = ctx.db.prepare(
-    `SELECT msg_hash, COUNT(*) AS n FROM messages
-     WHERE conversation_id = ? AND is_deleted = 0
-     GROUP BY msg_hash`
+  const msgStmt = ctx.db.prepare(
+    `SELECT role, content_md, attachments_json FROM messages
+     WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC`
   );
-  const loadHashMultiset = (convId: number) => {
-    let entry = hashMultisets.get(convId);
+  const loadKeys = (convId: number) => {
+    let entry = keyCache.get(convId);
     if (entry) return entry;
-    const counts = new Map<string, number>();
-    let total = 0;
-    let unhashed = 0;
-    const rows = hashStmt.all(convId) as Array<Record<string, unknown>>;
-    for (const r of rows) {
-      const n = Number(r.n || 0);
-      const hash = String(r.msg_hash || "");
-      if (!hash) {
-        unhashed += n;
-        continue;
+    const rows = msgStmt.all(convId) as Array<Record<string, unknown>>;
+    const keys = rows.map((r) => {
+      let attSig = "";
+      try {
+        const atts = JSON.parse(String(r.attachments_json || "[]")) as Array<
+          Record<string, unknown>
+        >;
+        attSig = (Array.isArray(atts) ? atts : [])
+          .map((a) => String(a?.sha256 || a?.relpath || ""))
+          .filter(Boolean)
+          .sort()
+          .join(",");
+      } catch {
+        attSig = "";
       }
-      counts.set(hash, n);
-      total += n;
-    }
-    entry = { counts, total, unhashed };
-    hashMultisets.set(convId, entry);
+      return messageMatchKeys({
+        role: String(r.role || ""),
+        content_md: String(r.content_md || ""),
+        attachment_signature: attSig,
+      });
+    });
+    entry = {
+      keys,
+      total: keys.length,
+      unmatchable: keys.filter((k) => !k.matchable).length,
+    };
+    keyCache.set(convId, entry);
     return entry;
   };
   const isSubsetOf = (
-    small: { counts: Map<string, number>; total: number; unhashed: number },
-    big: { counts: Map<string, number>; total: number; unhashed: number }
+    small: ReturnType<typeof loadKeys>,
+    big: ReturnType<typeof loadKeys>
   ): boolean => {
-    // Messages without a hash cannot be proven contained; never guess.
-    if (small.unhashed > 0) return false;
+    // Empty messages without attachments cannot be proven contained.
+    if (small.unmatchable > 0) return false;
     if (small.total === 0 || small.total > big.total) return false;
-    for (const [hash, n] of small.counts) {
-      if ((big.counts.get(hash) || 0) < n) return false;
-    }
-    return true;
+    return matchMessageIndices(small.keys, big.keys).size === small.total;
   };
   const detectSubset = (
     a: (typeof items)[number],
     b: (typeof items)[number]
   ): DuplicateSubsetInfo | null => {
-    const ha = loadHashMultiset(a.id);
-    const hb = loadHashMultiset(b.id);
-    if (ha.total === 0 || hb.total === 0) return null;
-    if (isSubsetOf(ha, hb) && (ha.total < hb.total || a.id < b.id)) {
+    const ka = loadKeys(a.id);
+    const kb = loadKeys(b.id);
+    if (ka.total === 0 || kb.total === 0) return null;
+    if (isSubsetOf(ka, kb) && (ka.total < kb.total || a.id < b.id)) {
       return {
         subset_id: a.id,
         superset_id: b.id,
-        subset_message_count: ha.total,
-        superset_message_count: hb.total,
+        subset_message_count: ka.total,
+        superset_message_count: kb.total,
       };
     }
-    if (isSubsetOf(hb, ha)) {
+    if (isSubsetOf(kb, ka)) {
       return {
         subset_id: b.id,
         superset_id: a.id,
-        subset_message_count: hb.total,
-        superset_message_count: ha.total,
+        subset_message_count: kb.total,
+        superset_message_count: ka.total,
       };
     }
     return null;

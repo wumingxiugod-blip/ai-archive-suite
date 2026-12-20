@@ -3,7 +3,9 @@ import path from "node:path";
 import type { StorageContext } from "./context.ts";
 import {
   hasLoneSurrogate,
-  normalizeForLooseMatch,
+  matchMessageIndices,
+  messageKeysMatch,
+  messageMatchKeys,
   normalizeLoneSurrogates,
   safePreview,
   shortHash,
@@ -96,9 +98,10 @@ function loadActiveMessages(ctx: StorageContext, convId: number): RawMsg[] {
   }));
 }
 
-function messageMatchKey(m: RawMsg): string {
-  // Normalized content + role; attachment signature included so two
-  // image-only messages with empty text do not falsely match.
+function rawMessageKeys(m: RawMsg) {
+  // Exact + normalized (punctuation/wrapper-insensitive) match keys;
+  // attachment signature included so two image-only messages with empty
+  // text do not falsely match.
   let attSig = "";
   try {
     const atts = JSON.parse(m.attachments_json) as Array<Record<string, unknown>>;
@@ -110,7 +113,11 @@ function messageMatchKey(m: RawMsg): string {
   } catch {
     attSig = "";
   }
-  return `${m.role}::${normalizeForLooseMatch(normalizeLoneSurrogates(m.content_md))}::${attSig}`;
+  return messageMatchKeys({
+    role: m.role,
+    content_md: m.content_md,
+    attachment_signature: attSig,
+  });
 }
 
 function normalizeTitleForCompare(title: string): string {
@@ -161,23 +168,20 @@ export function compareConversations(ctx: StorageContext, idA: number, idB: numb
   const msgsB = loadActiveMessages(ctx, idB);
 
   // Multiset matching: each B message can match at most one A message,
-  // so repeated identical messages are counted correctly.
-  const bQueues = new Map<string, number[]>();
-  msgsB.forEach((m, idx) => {
-    const key = messageMatchKey(m);
-    const q = bQueues.get(key) || [];
-    q.push(idx);
-    bQueues.set(key, q);
-  });
+  // so repeated identical messages are counted correctly. Exact matches
+  // pair first, then normalized matches (full/half-width punctuation,
+  // markdown wrappers, capture packaging) for the remainder.
+  const keysA = msgsA.map(rawMessageKeys);
+  const keysB = msgsB.map(rawMessageKeys);
+  const pairs = matchMessageIndices(keysA, keysB);
 
   const bStatus: Array<"same" | "only_b"> = msgsB.map(() => "only_b");
   const bMatchedSeq: Array<number | null> = msgsB.map(() => null);
   let sameCount = 0;
-  const outA: CompareMessage[] = msgsA.map((m) => {
-    const q = bQueues.get(messageMatchKey(m));
+  const outA: CompareMessage[] = msgsA.map((m, idx) => {
     let matchedSeq: number | null = null;
-    if (q && q.length > 0) {
-      const bIdx = q.shift()!;
+    const bIdx = pairs.get(idx);
+    if (bIdx !== undefined) {
       bStatus[bIdx] = "same";
       bMatchedSeq[bIdx] = m.seq;
       matchedSeq = msgsB[bIdx].seq;
@@ -222,7 +226,7 @@ export function compareConversations(ctx: StorageContext, idA: number, idB: numb
   for (let i = 0; i < maxLen; i += 1) {
     const a = msgsA[i];
     const b = msgsB[i];
-    if (!a || !b || messageMatchKey(a) !== messageMatchKey(b)) {
+    if (!a || !b || !messageKeysMatch(keysA[i], keysB[i])) {
       firstDiff = { a_seq: a ? a.seq : null, b_seq: b ? b.seq : null };
       break;
     }

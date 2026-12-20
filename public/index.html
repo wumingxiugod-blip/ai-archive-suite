@@ -1258,35 +1258,24 @@
     // Polls one job's progress, updating the shared bar and (optionally)
     // the busy button's label. Returns a stop function.
     const activeJobPolls = new Set();
-    function pollJobProgress(key, btn, fallbackPhase) {
+    function hasActiveJobPoll(key) {
+      for (const token of activeJobPolls) if (token.key === key) return true;
+      return false;
+    }
+    function pollJobProgress(key, btn, fallbackPhase, options = {}) {
       const token = { key };
       activeJobPolls.add(token);
       let stopped = false;
       let timer = null;
+      let seenRunning = Boolean(options.initialProgress && options.initialProgress.running);
+      let lastRunningProgress = seenRunning ? options.initialProgress : null;
+      const pollStartedAt = new Date().toISOString();
       const aborter = typeof AbortController !== "undefined" ? new AbortController() : null;
       const origBtnText = btn ? btn.textContent : null;
-      renderJobProgress(null, fallbackPhase);
-      const tick = async () => {
-        try {
-          const r = await fetch(`/api/jobs/progress?key=${encodeURIComponent(key)}`, {
-            headers: authHeaders(),
-            signal: aborter ? aborter.signal : undefined
-          });
-          if (!r.ok || stopped) return;
-          const p = await r.json().catch(() => null);
-          // Only render a running job: a finished state here is either the
-          // previous run (stale flash) or our own completion, which the
-          // caller's toast already reports.
-          if (stopped || !p || !p.running) return;
-          renderJobProgress(p, fallbackPhase);
-          if (btn) btn.textContent = formatJobProgress(p, fallbackPhase).text;
-        } catch (_) { /* progress is best-effort */ }
-        finally {
-          if (!stopped) timer = setTimeout(tick, 1000);
-        }
-      };
-      tick();
-      return () => {
+      if (seenRunning) renderJobProgress(options.initialProgress, fallbackPhase);
+      else renderJobProgress(null, fallbackPhase);
+      const stop = () => {
+        if (stopped) return;
         stopped = true;
         if (timer) clearTimeout(timer);
         if (aborter) aborter.abort();
@@ -1296,6 +1285,92 @@
         }
         if (activeJobPolls.size === 0) hideJobProgress();
       };
+      const tick = async () => {
+        try {
+          const r = await fetch(`/api/jobs/progress?key=${encodeURIComponent(key)}`, {
+            headers: authHeaders(),
+            signal: aborter ? aborter.signal : undefined
+          });
+          if (!r.ok || stopped) return;
+          const p = await r.json().catch(() => null);
+          if (stopped || !p) return;
+          if (p.running) {
+            seenRunning = true;
+            lastRunningProgress = p;
+            renderJobProgress(p, fallbackPhase);
+            if (btn) btn.textContent = formatJobProgress(p, fallbackPhase).text;
+            return;
+          }
+          // Resume mode: we attached to a job that was already running, so
+          // the first non-running state is its completion — stop and let
+          // the caller refresh. (Normal withJobProgress callers stop the
+          // poll themselves when their fetch returns.)
+          if (seenRunning && typeof options.onFinish === "function") {
+            const onFinish = options.onFinish;
+            stop();
+            onFinish(p);
+            return;
+          }
+          // Backend job finished but the caller's fetch is still wrapping
+          // up (e.g. downloading the result): keep the last real progress
+          // with elapsed time still counting, instead of regressing to an
+          // indeterminate bar or rendering the stale finished state.
+          if (lastRunningProgress) {
+            const continuing = { ...lastRunningProgress, running: true, finished_at: "" };
+            renderJobProgress(continuing, fallbackPhase);
+            if (btn) btn.textContent = formatJobProgress(continuing, fallbackPhase).text;
+            return;
+          }
+          // Job not registered yet (or no backend job for this key): keep
+          // showing the fallback phase with locally measured elapsed time
+          // instead of a frozen bar.
+          const fallbackState = {
+            phase: fallbackPhase, done: 0, total: 0,
+            started_at: pollStartedAt, running: true
+          };
+          renderJobProgress(fallbackState, fallbackPhase);
+          if (btn) btn.textContent = formatJobProgress(fallbackState, fallbackPhase).text;
+        } catch (_) { /* progress is best-effort */ }
+        finally {
+          if (!stopped) timer = setTimeout(tick, 1000);
+        }
+      };
+      tick();
+      return stop;
+    }
+    // Re-attach to a rebuild verification that is already running (page
+    // reload / F5 / another tab started it): show its progress bar and
+    // refresh the alert cards + review details when it finishes. Does
+    // nothing when no verification is running, so no stale progress
+    // flashes on load.
+    let rebuildVerifyAttachInFlight = false;
+    async function attachRunningRebuildVerifyProgress() {
+      if (rebuildVerifyAttachInFlight || hasActiveJobPoll("rebuild-verify")) return false;
+      rebuildVerifyAttachInFlight = true;
+      try {
+        const r = await fetch("/api/jobs/progress?key=rebuild-verify", { headers: authHeaders() });
+        if (!r.ok) return false;
+        const p = await r.json().catch(() => null);
+        if (!p || !p.running || hasActiveJobPoll("rebuild-verify")) return false;
+        const btn = document.getElementById("btnVerifyRebuild");
+        setBtnBusy(btn, true, "背景驗證中...");
+        pollJobProgress("rebuild-verify", btn, "重建驗證", {
+          initialProgress: p,
+          onFinish: async (finalState) => {
+            setBtnBusy(btn, false);
+            showToast(finalState && finalState.phase === "error"
+              ? "重建驗證失敗，請查看排程歷史"
+              : "重建驗證完成");
+            await loadRebuildReview();
+            loadMaintenanceCenter();
+          }
+        });
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        rebuildVerifyAttachInFlight = false;
+      }
     }
     async function withJobProgress(key, btn, fallbackPhase, fn) {
       const stop = pollJobProgress(key, btn, fallbackPhase);
@@ -2744,15 +2819,20 @@
     // ==================== Rebuild-verify manual review ====================
     async function rerunRebuildVerifyAndRefresh() {
       showToast("正在重跑重建驗證...");
-      const { res, data } = await withJobProgress("rebuild-verify", null, "重建驗證", async () => {
-        const res = await withJobProgress("rebuild-verify", btn, "重建驗證", () =>
+      const verifyBtn = document.getElementById("btnVerifyRebuild");
+      setBtnBusy(verifyBtn, true, "背景驗證中...");
+      try {
+        const res = await withJobProgress("rebuild-verify", verifyBtn, "重建驗證", () =>
           fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() })
         );
         const data = await res.json().catch(() => ({}));
-        return { res, data };
-      });
-      if (!res.ok) showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
-      else showToast(data.ok ? "重建驗證通過！" : `重建驗證仍有 ${(data.mismatches || []).length} 項不一致`);
+        if (!res.ok) showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
+        else showToast(data.ok ? "重建驗證通過！" : `重建驗證仍有 ${(data.mismatches || []).length} 項不一致`);
+      } catch (err) {
+        showToast(`重建驗證失敗：${err && err.message ? err.message : String(err)}`);
+      } finally {
+        setBtnBusy(verifyBtn, false);
+      }
       await loadRebuildReview();
       loadMaintenanceCenter();
     }
@@ -2877,6 +2957,9 @@
 
     // ==================== A1, A3, A4, B2, B3, P0-7: Maintenance Center ====================
     async function loadMaintenanceCenter() {
+      // If a rebuild verification is already running (started before a
+      // reload or from another tab), re-attach its progress bar.
+      void attachRunningRebuildVerifyProgress();
       const [mRes, rawRes] = await Promise.all([
         fetch("/api/maintenance/status", { headers: authHeaders() }),
         fetch("/api/imports/raw?limit=20", { headers: authHeaders() })
@@ -3214,10 +3297,18 @@
       setBtnBusy(btn, true, "背景驗證中...");
       try {
         showToast("正在背景執行緒重建暫存資料庫並比對一致性...");
-        const res = await fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() });
-        const data = await res.json();
-        showToast(data.ok ? `重建驗證通過（${data.rebuilt?.active_conversations || 0} 篇一致）！` : `發現 ${data.mismatches?.length || 1} 項不一致`);
+        const res = await withJobProgress("rebuild-verify", btn, "重建驗證", () =>
+          fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() })
+        );
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
+        } else {
+          showToast(data.ok ? `重建驗證通過（${data.rebuilt?.active_conversations || 0} 篇一致）！` : `發現 ${data.mismatches?.length || 1} 項不一致`);
+        }
         loadMaintenanceCenter();
+      } catch (err) {
+        showToast(`重建驗證失敗：${err && err.message ? err.message : String(err)}`);
       } finally { setBtnBusy(btn, false); }
     });
 
@@ -3465,13 +3556,23 @@
       document.getElementById("eventsModal").classList.add("open");
       loadEventsModal(false);
     });
-    document.getElementById("btnDownloadEvents").addEventListener("click", async () => {
+    document.getElementById("btnDownloadEvents").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       const params = new URLSearchParams();
       const eventType = document.getElementById("eventsTypeFilter").value;
       if (eventType) params.set("event_type", eventType);
       if (document.getElementById("eventsOnlyCurrentConv").checked && currentConv) params.set("conversation_id", String(currentConv.id));
-      await downloadWithAuth("/api/export/events" + (params.toString() ? "?" + params.toString() : ""), "audit_events.jsonl");
-      showToast("已下載異動紀錄 JSONL！");
+      setBtnBusy(btn, true, "匯出中...");
+      try {
+        // No backend job for this endpoint; withJobProgress still shows
+        // the phase + elapsed-time bar while the download is prepared.
+        const res = await withJobProgress("export-events", btn, "匯出異動紀錄", () =>
+          downloadWithAuth("/api/export/events" + (params.toString() ? "?" + params.toString() : ""), "audit_events.jsonl")
+        );
+        if (res) showToast("已下載異動紀錄 JSONL！");
+      } catch (err) {
+        showToast(`匯出異動紀錄失敗：${err && err.message ? err.message : String(err)}`);
+      } finally { setBtnBusy(btn, false); }
     });
 
     document.getElementById("btnDeleteConv").addEventListener("click", async () => {
@@ -3703,6 +3804,9 @@
     });
 
     renderChips();
+    // F5 / reopened tab: if a rebuild verification is still running in
+    // the background, show its progress bar right away.
+    void attachRunningRebuildVerifyProgress();
     loadStats();
     loadStages();
     loadConversations(false);

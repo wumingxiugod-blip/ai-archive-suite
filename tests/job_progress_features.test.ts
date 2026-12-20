@@ -295,5 +295,37 @@ describe("shared job progress", () => {
     assert.match(html, /function pollJobProgress\(/);
     assert.match(html, /\/api\/jobs\/progress\?key=/);
     assert.match(html, /id="jobProgressWrap"/);
+
+    // Rebuild-verify button must go through withJobProgress (regression:
+    // it used to fetch directly, so no progress bar ever appeared).
+    const verifyHandler = html.slice(
+      html.indexOf('getElementById("btnVerifyRebuild").addEventListener'),
+      html.indexOf('getElementById("btnBuildOfflineViewer").addEventListener')
+    );
+    assert.match(verifyHandler, /withJobProgress\("rebuild-verify", btn, "重建驗證"/);
+    assert.match(verifyHandler, /data\.detail/);
+
+    // rerunRebuildVerifyAndRefresh: single withJobProgress layer and no
+    // reference to an undefined `btn` variable (regression: it threw).
+    const rerun = html.slice(
+      html.indexOf("async function rerunRebuildVerifyAndRefresh()"),
+      html.indexOf("async function loadRebuildReview()")
+    );
+    assert.equal((rerun.match(/withJobProgress\(/g) || []).length, 1);
+    assert.doesNotMatch(rerun, /withJobProgress\("rebuild-verify", btn,/);
+    assert.match(rerun, /const verifyBtn = document\.getElementById\("btnVerifyRebuild"\)/);
+
+    // Page load / maintenance view re-attaches to a running verification.
+    assert.match(html, /async function attachRunningRebuildVerifyProgress\(/);
+    assert.match(html, /void attachRunningRebuildVerifyProgress\(\);/);
+    assert.match(html, /initialProgress: p/);
+    assert.match(html, /onFinish:/);
+
+    // Events JSONL export shows phase + elapsed progress too.
+    const eventsHandler = html.slice(
+      html.indexOf('getElementById("btnDownloadEvents").addEventListener'),
+      html.indexOf('getElementById("btnDeleteConv").addEventListener')
+    );
+    assert.match(eventsHandler, /withJobProgress\("export-events", btn,/);
   });
 });

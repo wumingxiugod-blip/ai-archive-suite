@@ -57,7 +57,9 @@ import {
   inferChannelType,
   isPrefixContinuation,
   looseMatchKey,
+  matchMessageIndices,
   MAX_PREVIOUS_VERSIONS,
+  messageMatchKeys,
   normalizeForLooseMatch,
   normalizeLoneSurrogates,
   parseIsoMs,
@@ -628,8 +630,9 @@ export class ArchiveStorage {
     //  - explicit external_id (never the synthesized title hash);
     //  - identity strength: one side has a weak account (default/unknown)
     //    OR the external_id is a long unique token (UUID-like, >=32 chars);
-    //  - content evidence: >=80% of the smaller side's messages (loose
-    //    role+text multiset) are contained in the other side, or a shared
+    //  - content evidence: >=80% of the smaller side's messages (exact /
+    //    normalized role+text multiset) are contained in the other side,
+    //    or a shared
     //    platform_msg_id. Insufficient evidence keeps creating a new row.
     // Soft-deleted candidates are excluded: fallback never resurrects.
     if (!existingRow && explicitExtId) {
@@ -642,13 +645,19 @@ export class ArchiveStorage {
            ORDER BY message_count DESC, id ASC`
         )
         .all(platformKey, extId, acctKey) as Array<Record<string, unknown>>;
-      const incomingKeys: string[] = [];
+      // Exact + normalized match keys: a re-capture with full/half-width
+      // punctuation or different markdown packaging still counts as
+      // content evidence (short messages only match exactly).
+      const incomingKeys: ReturnType<typeof messageMatchKeys>[] = [];
       const incomingPlatformMsgIds = new Set<string>();
       for (const m of params.messages || []) {
         const text = String(m.content || "").trim() || String(m.content_md || "").trim();
         if (text) {
           incomingKeys.push(
-            `${String(m.role || "assistant").trim().toLowerCase()}::${normalizeForLooseMatch(text)}`
+            messageMatchKeys({
+              role: String(m.role || "assistant"),
+              content_md: text,
+            })
           );
         }
         const pmidIn = String(m.platform_msg_id || "").trim();
@@ -663,25 +672,22 @@ export class ArchiveStorage {
             "SELECT role, content_md, platform_msg_id FROM messages WHERE conversation_id = ? AND is_deleted = 0"
           )
           .all(Number(cand.id)) as Array<Record<string, unknown>>;
-        const candKeyCounts = new Map<string, number>();
+        const candKeys: ReturnType<typeof messageMatchKeys>[] = [];
         let sharedPlatformMsgId = false;
         for (const cm of candMsgs) {
           const text = String(cm.content_md || "").trim();
           if (text) {
-            const k = `${String(cm.role || "assistant").trim().toLowerCase()}::${normalizeForLooseMatch(text)}`;
-            candKeyCounts.set(k, (candKeyCounts.get(k) || 0) + 1);
+            candKeys.push(
+              messageMatchKeys({
+                role: String(cm.role || "assistant"),
+                content_md: text,
+              })
+            );
           }
           const pmid = String(cm.platform_msg_id || "").trim();
           if (pmid && incomingPlatformMsgIds.has(pmid)) sharedPlatformMsgId = true;
         }
-        let overlap = 0;
-        for (const k of incomingKeys) {
-          const c = candKeyCounts.get(k) || 0;
-          if (c > 0) {
-            overlap += 1;
-            candKeyCounts.set(k, c - 1);
-          }
-        }
+        const overlap = matchMessageIndices(incomingKeys, candKeys).size;
         const candTextCount = candMsgs.filter((cm) => String(cm.content_md || "").trim()).length;
         const smaller = Math.min(incomingKeys.length, candTextCount);
         const contained = smaller > 0 && overlap >= Math.ceil(smaller * 0.8);
@@ -689,7 +695,7 @@ export class ArchiveStorage {
           smaller === 1 &&
           overlap === 1 &&
           String(cand.title || "") === cleanTitle &&
-          (longUniqueExtId || (incomingKeys[0] || "").length >= 10);
+          (longUniqueExtId || (incomingKeys[0]?.exact || "").length >= 10);
         if (!sharedPlatformMsgId && !contained) continue;
         if (smaller === 1 && !singleIdentical && !sharedPlatformMsgId) continue;
         const score = overlap + (contained ? 100000 : 0);

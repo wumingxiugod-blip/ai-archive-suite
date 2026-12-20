@@ -365,6 +365,144 @@ export function normalizeForLooseMatch(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+/**
+ * Minimum normalized length before a normalized-only match may count as
+ * "same message". Short greetings ("你好！") must match exactly; only
+ * longer messages may match through punctuation/wrapper normalization,
+ * so two different short messages can never collapse into one.
+ */
+export const NORMALIZED_MATCH_MIN_LENGTH = 12;
+
+// Capture-packaging lines some platforms append to a message (Google AI
+// Mode date/time stamps and share/manage buttons). Only stripped when
+// they are trailing standalone lines, never from the middle of content.
+const TRAILING_PACKAGING_LINE =
+  /^(?:\d{4}年\d{1,2}月\d{1,2}日|(?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2}(?::\d{2})?|管理收藏|已分享|\d+\s*個檔案|跳至上一個提示詞|轉錄中\.{0,3}|詢問相關資訊|已複製到剪貼簿.*|無法複製到剪貼簿.*)$/;
+
+const PUNCTUATION_MAP: Record<string, string> = {
+  "，": ",", "、": ",", "。": ".", "！": "!", "？": "?", "：": ":",
+  "；": ";", "（": "(", "）": ")", "【": "[", "】": "]", "《": "<",
+  "》": ">", "〈": "<", "〉": ">", "「": '"', "」": '"', "『": '"',
+  "』": '"', "“": '"', "”": '"', "‘": "'", "’": "'", "…": "...",
+  "⋯": "...", "—": "-", "–": "-", "～": "~", "·": ".", "・": ".",
+};
+
+/**
+ * Normalizes a message for duplicate COMPARISON only (never stored):
+ * NFKC (full-width -> half-width, incl. digits), CJK punctuation mapped
+ * to half-width equivalents, markdown wrapper markers (headings, quotes,
+ * bold/italic/strike, link syntax keeping text + URL), trailing capture
+ * packaging lines, whitespace collapse, lower-case. Digits and decimal
+ * points are preserved, so different numbers stay different.
+ */
+export function normalizeMessageForCompare(text: string): string {
+  let out = normalizeLoneSurrogates(String(text || "")).normalize("NFKC");
+  // Drop trailing packaging lines (date/time stamps, UI buttons).
+  const lines = out.split(/\r?\n/);
+  while (lines.length > 1) {
+    const last = lines[lines.length - 1].trim().replace(/^#+\s*/, "");
+    if (!last) { lines.pop(); continue; }
+    if (TRAILING_PACKAGING_LINE.test(last)) { lines.pop(); continue; }
+    break;
+  }
+  out = lines.join("\n");
+  // Markdown wrappers: heading/quote markers at line start, emphasis and
+  // strike markers, code fences (keep the language tag), links/images
+  // reduced to "text <url>" so different targets stay different.
+  out = out
+    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+    .replace(/^\s{0,3}>\s?/gm, "")
+    .replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, "$1 <$2>")
+    .replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, "$1 <$2>")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1");
+  // Collapse ellipsis runs (⋯⋯ vs ... vs …) to a single "...".
+  out = out.replace(/(?:\.{3,}|…+|⋯+)/g, "...");
+  out = Array.from(out, (ch) => PUNCTUATION_MAP[ch] ?? ch).join("");
+  return out.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export interface MessageMatchKeys {
+  /** Exact loose key (role + whitespace-collapsed text + attachments). */
+  exact: string;
+  /**
+   * Normalized key, or null when the normalized text is too short to
+   * trust a normalized-only match (see NORMALIZED_MATCH_MIN_LENGTH).
+   */
+  normalized: string | null;
+  /** False for empty text with no attachments: cannot prove sameness. */
+  matchable: boolean;
+}
+
+export function messageMatchKeys(msg: {
+  role: string;
+  content_md: string;
+  attachments?: StoredAttachmentMeta[];
+  attachment_signature?: string;
+}): MessageMatchKeys {
+  const role = String(msg.role || "").trim().toLowerCase();
+  const attSig =
+    msg.attachment_signature ?? attachmentSignature(msg.attachments || []);
+  const exact = `${role}::${normalizeForLooseMatch(normalizeLoneSurrogates(msg.content_md || ""))}::${attSig}`;
+  const normalizedText = normalizeMessageForCompare(msg.content_md || "");
+  const compactLength = normalizedText.replace(/\s+/g, "").length;
+  return {
+    exact,
+    normalized:
+      compactLength >= NORMALIZED_MATCH_MIN_LENGTH
+        ? `${role}::${normalizedText}::${attSig}`
+        : null,
+    matchable: Boolean(normalizedText || attSig),
+  };
+}
+
+/** True when two messages match exactly or (long enough) normalized. */
+export function messageKeysMatch(a: MessageMatchKeys, b: MessageMatchKeys): boolean {
+  if (!a.matchable || !b.matchable) return false;
+  if (a.exact === b.exact) return true;
+  return Boolean(a.normalized && b.normalized && a.normalized === b.normalized);
+}
+
+/**
+ * Multiset pairing between two message lists: exact matches first, then
+ * normalized matches for the remainder, so a punctuation-variant copy
+ * pairs with its original without stealing an exact match. Returns
+ * aIndex -> bIndex.
+ */
+export function matchMessageIndices(
+  aKeys: MessageMatchKeys[],
+  bKeys: MessageMatchKeys[]
+): Map<number, number> {
+  const pairs = new Map<number, number>();
+  const usedB = new Set<number>();
+  const pairBy = (keyOf: (k: MessageMatchKeys) => string | null) => {
+    const queues = new Map<string, number[]>();
+    bKeys.forEach((k, idx) => {
+      if (usedB.has(idx) || !k.matchable) return;
+      const key = keyOf(k);
+      if (!key) return;
+      const q = queues.get(key) || [];
+      q.push(idx);
+      queues.set(key, q);
+    });
+    aKeys.forEach((k, idx) => {
+      if (pairs.has(idx) || !k.matchable) return;
+      const key = keyOf(k);
+      if (!key) return;
+      const q = queues.get(key);
+      if (q && q.length > 0) {
+        const bIdx = q.shift()!;
+        pairs.set(idx, bIdx);
+        usedB.add(bIdx);
+      }
+    });
+  };
+  pairBy((k) => k.exact);
+  pairBy((k) => k.normalized);
+  return pairs;
+}
+
 export function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || !raw) return fallback;
   try {
