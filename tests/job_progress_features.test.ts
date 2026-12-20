@@ -302,18 +302,20 @@ describe("shared job progress", () => {
       html.indexOf('getElementById("btnVerifyRebuild").addEventListener'),
       html.indexOf('getElementById("btnBuildOfflineViewer").addEventListener')
     );
-    assert.match(verifyHandler, /withJobProgress\("rebuild-verify", btn, "重建驗證"/);
-    assert.match(verifyHandler, /data\.detail/);
+    assert.match(verifyHandler, /rerunRebuildVerifyAndRefresh\(e\.currentTarget\)/);
 
     // rerunRebuildVerifyAndRefresh: single withJobProgress layer and no
     // reference to an undefined `btn` variable (regression: it threw).
     const rerun = html.slice(
-      html.indexOf("async function rerunRebuildVerifyAndRefresh()"),
-      html.indexOf("async function loadRebuildReview()")
+      html.indexOf("async function rerunRebuildVerifyAndRefresh(sourceBtn)"),
+      html.indexOf("async function loadRebuildReviewInner()")
     );
     assert.equal((rerun.match(/withJobProgress\(/g) || []).length, 1);
     assert.doesNotMatch(rerun, /withJobProgress\("rebuild-verify", btn,/);
     assert.match(rerun, /const verifyBtn = document\.getElementById\("btnVerifyRebuild"\)/);
+    assert.match(rerun, /withJobProgress\("rebuild-verify", progressBtn, "重建驗證"/);
+    assert.match(rerun, /data\.detail/);
+    assert.match(rerun, /rebuildVerifyRunInFlight/);
 
     // Page load / maintenance view re-attaches to a running verification.
     assert.match(html, /async function attachRunningRebuildVerifyProgress\(/);

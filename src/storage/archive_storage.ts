@@ -94,6 +94,69 @@ export class ArchiveStorage {
   private db: DatabaseSync;
   private skip_audit_log_write: boolean;
   private skip_fts_index: boolean;
+  // Short-TTL read cache for expensive dashboard scans (analytics,
+  // duplicates, rebuild-review). Invalidated by any DB write on this
+  // connection (total_changes) or another connection (data_version),
+  // plus explicit clears after filesystem-only repairs.
+  private readCache = new Map<
+    string,
+    { at: number; totalChanges: number; dataVersion: number; value: unknown }
+  >();
+
+  private cachedRead<T>(key: string, ttlMs: number, fn: () => T): T {
+    let totalChanges = -1;
+    let dataVersion = -1;
+    try {
+      const row = this.db
+        .prepare("SELECT total_changes() AS c")
+        .get() as { c: number } | undefined;
+      totalChanges = Number(row?.c ?? -1);
+      const dv = this.db.prepare("PRAGMA data_version").get() as
+        | Record<string, unknown>
+        | undefined;
+      dataVersion = Number(Object.values(dv || {})[0] ?? -1);
+    } catch {
+      return fn();
+    }
+    const hit = this.readCache.get(key);
+    if (
+      hit &&
+      Date.now() - hit.at < ttlMs &&
+      hit.totalChanges === totalChanges &&
+      hit.dataVersion === dataVersion
+    ) {
+      return structuredClone(hit.value) as T;
+    }
+    const value = fn();
+    // Re-read counters after computing: writes during the scan must not
+    // be cached as if they were included.
+    try {
+      const row = this.db
+        .prepare("SELECT total_changes() AS c")
+        .get() as { c: number } | undefined;
+      const dv = this.db.prepare("PRAGMA data_version").get() as
+        | Record<string, unknown>
+        | undefined;
+      if (
+        Number(row?.c ?? -1) === totalChanges &&
+        Number(Object.values(dv || {})[0] ?? -1) === dataVersion
+      ) {
+        this.readCache.set(key, {
+          at: Date.now(),
+          totalChanges,
+          dataVersion,
+          value: structuredClone(value),
+        });
+      }
+    } catch {
+      /* cache is best-effort */
+    }
+    return value;
+  }
+
+  private clearReadCache(): void {
+    this.readCache.clear();
+  }
 
   constructor(options?: {
     archive_dir?: string;
@@ -2221,6 +2284,11 @@ export class ArchiveStorage {
     return maintenance.getRebuildComparisonSnapshot(this.getCtx(), onProgress);
   }
 
+  /** First differing audit event vs another storage, for verify details. */
+  firstAuditEventDifference(other: ArchiveStorage): string | null {
+    return maintenance.firstAuditEventDifference(this.getCtx(), other.getCtx());
+  }
+
   recordRawImport(rec: Omit<RawImportRecord, "id">): RawImportRecord {
     return maintenance.recordRawImport(this.getCtx(), rec);
   }
@@ -2398,7 +2466,9 @@ export class ArchiveStorage {
   }
 
   findDuplicateOrSimilarConversations(limit = 40) {
-    return corpusAnalytics.findDuplicateOrSimilarConversations(this.getCtx(), limit);
+    return this.cachedRead(`duplicates:${limit}`, 30_000, () =>
+      corpusAnalytics.findDuplicateOrSimilarConversations(this.getCtx(), limit)
+    );
   }
 
   compareConversations(idA: number, idB: number) {
@@ -2410,15 +2480,21 @@ export class ArchiveStorage {
   }
 
   getRebuildReviewDetails() {
-    return review.getRebuildReviewDetails(this.getCtx());
+    return this.cachedRead("rebuild-review", 30_000, () =>
+      review.getRebuildReviewDetails(this.getCtx())
+    );
   }
 
   repairMissingConversationFolders(conversationIds: number[]) {
-    return review.repairMissingConversationFolders(this.getCtx(), conversationIds);
+    const result = review.repairMissingConversationFolders(this.getCtx(), conversationIds);
+    this.clearReadCache();
+    return result;
   }
 
   repairAuditSurrogates() {
-    return review.repairAuditSurrogates(this.getCtx());
+    const result = review.repairAuditSurrogates(this.getCtx());
+    this.clearReadCache();
+    return result;
   }
 
   listPendingOcrAssets(limit = 50) {
@@ -2448,6 +2524,9 @@ export class ArchiveStorage {
   }
 
   getAnalytics(options?: { start_date?: string; end_date?: string }) {
-    return corpusAnalytics.getAnalytics(this.getCtx(), options);
+    const key = `analytics:${options?.start_date || ""}:${options?.end_date || ""}`;
+    return this.cachedRead(key, 30_000, () =>
+      corpusAnalytics.getAnalytics(this.getCtx(), options)
+    );
   }
 }

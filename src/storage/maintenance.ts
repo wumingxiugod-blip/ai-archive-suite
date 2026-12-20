@@ -478,6 +478,131 @@ export function syncUserMetadataOnStartup(ctx: StorageContext): void {
   }
 }
 
+/**
+ * Audit-event signature fields in hash order. The events hash is computed
+ * over a CANONICAL ordering of these fields, not DB id / JSONL append
+ * order: same-second batch writes can land in different relative order in
+ * the DB vs _audit_events.jsonl (verified on the 2026-12-19 backup: the
+ * event multiset was identical, 15 rows differed only by position), and
+ * that ordering noise must not read as content inconsistency. Chronology
+ * is still compared via recorded_at/occurred_at inside each signature.
+ */
+export const AUDIT_EVENT_SIGNATURE_FIELDS = [
+  "event_type",
+  "occurred_at",
+  "recorded_at",
+  "last_seen_at",
+  "platform",
+  "account_id",
+  "external_id",
+  "conversation_title",
+  "role",
+  "speaker",
+  "seq",
+  "content_preview",
+  "previous_content",
+  "new_content",
+] as const;
+
+const AUDIT_EVENT_CANONICAL_ORDER = `
+  ORDER BY e.recorded_at ASC, e.occurred_at ASC, e.event_type ASC,
+           e.platform ASC, e.account_id ASC, external_id ASC,
+           e.conversation_title ASC, e.role ASC, e.speaker ASC, e.seq ASC,
+           e.last_seen_at ASC, e.content_preview ASC,
+           e.previous_content ASC, e.new_content ASC`;
+
+function auditEventSignature(e: Record<string, unknown>): string {
+  return JSON.stringify([
+    normalizeLoneSurrogates(String(e.event_type || "")),
+    normalizeLoneSurrogates(String(e.occurred_at || "")),
+    normalizeLoneSurrogates(String(e.recorded_at || "")),
+    normalizeLoneSurrogates(String(e.last_seen_at || "")),
+    normalizeLoneSurrogates(String(e.platform || "")),
+    normalizeLoneSurrogates(String(e.account_id || "")),
+    normalizeLoneSurrogates(String(e.external_id || "")),
+    normalizeLoneSurrogates(String(e.conversation_title || "")),
+    normalizeLoneSurrogates(String(e.role || "")),
+    normalizeLoneSurrogates(String(e.speaker || "")),
+    Number(e.seq ?? -1),
+    normalizeLoneSurrogates(String(e.content_preview || "")),
+    normalizeLoneSurrogates(String(e.previous_content || "")),
+    normalizeLoneSurrogates(String(e.new_content || "")),
+  ]);
+}
+
+function auditEventSignatureRows(ctx: StorageContext): string[] {
+  const stmt = ctx.db.prepare(
+    `SELECT e.event_type, e.occurred_at, e.recorded_at, e.last_seen_at,
+            e.platform, e.account_id, COALESCE(c.external_id, '') AS external_id,
+            e.conversation_title, e.role, e.speaker, e.seq,
+            e.content_preview, e.previous_content, e.new_content
+     FROM audit_events e
+     LEFT JOIN conversations c ON c.id = e.conversation_id
+     ${AUDIT_EVENT_CANONICAL_ORDER}`
+  );
+  const sigs: string[] = [];
+  for (const e of stmt.iterate() as Iterable<Record<string, unknown>>) {
+    sigs.push(auditEventSignature(e));
+  }
+  // Sort the normalized signature strings themselves: SQL ordering of raw
+  // values can disagree with normalized values (NULL vs "", seq NULL vs
+  // -1, lone surrogate vs U+FFFD) and reintroduce order sensitivity.
+  sigs.sort();
+  return sigs;
+}
+
+/**
+ * First differing audit event between two DBs under canonical ordering,
+ * as a short human-readable diagnostic (field names + truncated values),
+ * or null when the event multisets are identical.
+ */
+export function firstAuditEventDifference(
+  liveCtx: StorageContext,
+  rebuiltCtx: StorageContext
+): string | null {
+  const live = auditEventSignatureRows(liveCtx);
+  const rebuilt = auditEventSignatureRows(rebuiltCtx);
+  const trunc = (v: unknown): string => {
+    const s = String(v ?? "");
+    return s.length > 60 ? `${s.slice(0, 60)}…（共 ${s.length} 字）` : s;
+  };
+  // Show the neighbourhood of the first differing character so two long
+  // values with a shared prefix do not look identical after truncation.
+  const diffSnippet = (a: unknown, b: unknown): [string, string] => {
+    const sa = String(a ?? "");
+    const sb = String(b ?? "");
+    if (sa.length <= 60 && sb.length <= 60) return [sa, sb];
+    let i = 0;
+    while (i < Math.min(sa.length, sb.length) && sa[i] === sb[i]) i += 1;
+    const from = Math.max(0, i - 20);
+    const cut = (s: string) =>
+      `${from > 0 ? "…" : ""}${s.slice(from, from + 60)}${from + 60 < s.length ? "…" : ""}（共 ${s.length} 字，第 ${i + 1} 字起不同）`;
+    return [cut(sa), cut(sb)];
+  };
+  const n = Math.min(live.length, rebuilt.length);
+  for (let i = 0; i < n; i += 1) {
+    if (live[i] === rebuilt[i]) continue;
+    const a = JSON.parse(live[i]) as unknown[];
+    const b = JSON.parse(rebuilt[i]) as unknown[];
+    const diffs: string[] = [];
+    for (let j = 0; j < AUDIT_EVENT_SIGNATURE_FIELDS.length; j += 1) {
+      if (a[j] !== b[j]) {
+        const [sa, sb] = diffSnippet(a[j], b[j]);
+        diffs.push(
+          `${AUDIT_EVENT_SIGNATURE_FIELDS[j]}: live=${JSON.stringify(sa)} rebuilt=${JSON.stringify(sb)}`
+        );
+      }
+    }
+    return `canonical 排序第 ${i + 1} 筆事件不同（live 共 ${live.length} 筆、rebuilt 共 ${rebuilt.length} 筆）：${diffs.join("；")}`;
+  }
+  if (live.length !== rebuilt.length) {
+    const longer = live.length > rebuilt.length ? live : rebuilt;
+    const extra = JSON.parse(longer[n]) as unknown[];
+    return `前 ${n} 筆相同，${live.length > rebuilt.length ? "live" : "rebuilt"} 多出事件（live 共 ${live.length} 筆、rebuilt 共 ${rebuilt.length} 筆），多出第一筆：${extra[0]} ${extra[2]} ${extra[4]}/${extra[5]}/${trunc(extra[6])} preview=${JSON.stringify(trunc(extra[11]))}`;
+  }
+  return null;
+}
+
 export interface RebuildComparisonSnapshot {
   active_conversations: number;
   deleted_conversations: number;
@@ -595,37 +720,15 @@ export function getRebuildComparisonSnapshot(
       finishConv(convs[convIdx]);
     }
 
-    const eventStmt = ctx.db.prepare(
-      `SELECT e.event_type, e.occurred_at, e.recorded_at, e.last_seen_at,
-              e.platform, e.account_id, COALESCE(c.external_id, '') AS external_id,
-              e.conversation_title, e.role, e.speaker, e.seq,
-              e.content_preview, e.previous_content, e.new_content
-       FROM audit_events e
-       LEFT JOIN conversations c ON c.id = e.conversation_id
-       ORDER BY e.id ASC`
-    );
-    // Stream JSON.stringify(eventSignatures): "[" sig0 "," sig1 ... "]"
-    // where each sig is itself a JSON string.
+    // Hash JSON.stringify(eventSignatures) over canonically sorted
+    // normalized signatures (see AUDIT_EVENT_SIGNATURE_FIELDS) so DB-id
+    // vs JSONL-append ordering noise within the same second cannot
+    // change the hash.
+    const eventSigs = auditEventSignatureRows(ctx);
     const eventsHashObj = crypto.createHash("sha256");
     eventsHashObj.update("[", "utf8");
     let totalEvents = 0;
-    for (const e of eventStmt.iterate() as Iterable<Record<string, unknown>>) {
-      const sig = JSON.stringify([
-        normalizeLoneSurrogates(String(e.event_type || "")),
-        normalizeLoneSurrogates(String(e.occurred_at || "")),
-        normalizeLoneSurrogates(String(e.recorded_at || "")),
-        normalizeLoneSurrogates(String(e.last_seen_at || "")),
-        normalizeLoneSurrogates(String(e.platform || "")),
-        normalizeLoneSurrogates(String(e.account_id || "")),
-        normalizeLoneSurrogates(String(e.external_id || "")),
-        normalizeLoneSurrogates(String(e.conversation_title || "")),
-        normalizeLoneSurrogates(String(e.role || "")),
-        normalizeLoneSurrogates(String(e.speaker || "")),
-        Number(e.seq ?? -1),
-        normalizeLoneSurrogates(String(e.content_preview || "")),
-        normalizeLoneSurrogates(String(e.previous_content || "")),
-        normalizeLoneSurrogates(String(e.new_content || "")),
-      ]);
+    for (const sig of eventSigs) {
       if (totalEvents > 0) eventsHashObj.update(",", "utf8");
       eventsHashObj.update(JSON.stringify(sig), "utf8");
       totalEvents += 1;

@@ -814,7 +814,8 @@ function compareRebuildSnapshots(
   rebuiltSnap: RebuildSnapshot,
   checkedAt: string,
   currentSnap?: RebuildSnapshot,
-  onProgress?: RebuildProgressCallback
+  onProgress?: RebuildProgressCallback,
+  eventDiffDiagnostic?: () => string | null
 ): RebuildVerifyResult {
   const mismatches: string[] = [];
   const periodChanges: string[] = [];
@@ -855,7 +856,18 @@ function compareRebuildSnapshots(
         ? `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
         : "事件日誌內容雜湊不一致";
     if (explained) periodChanges.push(`${text}（驗證期間變動，目前 live 已與重建一致）`);
-    else mismatches.push(text);
+    else {
+      let diagnostic = "";
+      try {
+        const d = eventDiffDiagnostic?.();
+        // Diagnostic re-queries live at compare time; a write landing
+        // after the frozen baseline can shift it, so label it as such.
+        if (d) diagnostic = `（第一處差異，以目前 live 診斷：${d}）`;
+      } catch {
+        // Diagnostic is best-effort; never mask the mismatch itself.
+      }
+      mismatches.push(`${text}${diagnostic}`);
+    }
   }
 
   const allKeys = new Set([
@@ -1026,7 +1038,8 @@ export function verifyArchiveRebuild(
         onProgress?.({ phase: "current-snapshot", done, total })
       );
       const result = compareRebuildSnapshots(
-        liveStorage, rebuildSummary, liveSnap, rebuiltSnap, checkedAt, currentSnap, onProgress
+        liveStorage, rebuildSummary, liveSnap, rebuiltSnap, checkedAt, currentSnap, onProgress,
+        () => liveStorage.firstAuditEventDifference(rebuiltStorage)
       );
       onProgress?.({ phase: "done", done: 1, total: 1 });
       return result;
@@ -1079,7 +1092,25 @@ export async function verifyArchiveRebuildAsync(
       workerOut.rebuiltSnap,
       checkedAt,
       workerOut.currentSnap,
-      onProgress
+      onProgress,
+      () => {
+        // Only invoked on a real event mismatch: open the temp rebuilt DB
+        // (still on disk here) to name the first differing event.
+        const rebuiltStorage = new ArchiveStorage({
+          archive_dir: liveStorage.archive_dir,
+          db_path: tmpDbPath,
+          skip_readme_write: true,
+          skip_audit_log_write: true,
+          skip_user_metadata_sync: true,
+          skip_fts_index: true,
+          skip_startup_integrity_check: true,
+        });
+        try {
+          return liveStorage.firstAuditEventDifference(rebuiltStorage);
+        } finally {
+          rebuiltStorage.close();
+        }
+      }
     );
     onProgress?.({ phase: "done", done: 1, total: 1 });
     return result;

@@ -689,7 +689,7 @@
           <div id="duplicateCompareBox"></div>
         </div>
 
-        <div class="card">
+        <div class="card" id="rebuildVerifyCard">
           <h3>
             <span>重建驗證不一致審查（rebuild_verify）</span>
             <button type="button" id="btnRefreshRebuildReview" style="padding:4px 9px;font-size:11.5px;">重新檢查</button>
@@ -1347,19 +1347,19 @@
     // flashes on load.
     let rebuildVerifyAttachInFlight = false;
     async function attachRunningRebuildVerifyProgress() {
-      if (rebuildVerifyAttachInFlight || hasActiveJobPoll("rebuild-verify")) return false;
+      if (rebuildVerifyAttachInFlight || rebuildVerifyRunInFlight || hasActiveJobPoll("rebuild-verify")) return false;
       rebuildVerifyAttachInFlight = true;
       try {
         const r = await fetch("/api/jobs/progress?key=rebuild-verify", { headers: authHeaders() });
         if (!r.ok) return false;
         const p = await r.json().catch(() => null);
-        if (!p || !p.running || hasActiveJobPoll("rebuild-verify")) return false;
+        if (!p || !p.running || rebuildVerifyRunInFlight || hasActiveJobPoll("rebuild-verify")) return false;
         const btn = document.getElementById("btnVerifyRebuild");
-        setBtnBusy(btn, true, "背景驗證中...");
+        setRebuildVerifyButtonsBusy(true);
         pollJobProgress("rebuild-verify", btn, "重建驗證", {
           initialProgress: p,
           onFinish: async (finalState) => {
-            setBtnBusy(btn, false);
+            setRebuildVerifyButtonsBusy(false);
             showToast(finalState && finalState.phase === "error"
               ? "重建驗證失敗，請查看排程歷史"
               : "重建驗證完成");
@@ -1369,6 +1369,9 @@
         });
         return true;
       } catch (_) {
+        if (!rebuildVerifyRunInFlight && !hasActiveJobPoll("rebuild-verify")) {
+          setRebuildVerifyButtonsBusy(false);
+        }
         return false;
       } finally {
         rebuildVerifyAttachInFlight = false;
@@ -1383,13 +1386,53 @@
       }
     }
     // Elapsed-time ticker for single-query loads with no backend job.
-    function startElapsedTicker(onText, label) {
+    // One ticker per box: starting a new one stops the old, and a stopped
+    // ticker never writes again, so concurrent loads cannot make the
+    // elapsed seconds jump back and forth.
+    const elapsedTickersByBox = new WeakMap();
+    function startElapsedTicker(onText, label, box) {
+      if (box && elapsedTickersByBox.has(box)) elapsedTickersByBox.get(box)();
       const started = Date.now();
+      let stopped = false;
       onText(`${label}...`);
       const timer = setInterval(() => {
+        if (stopped) return;
         onText(`${label}... 已耗時 ${Math.floor((Date.now() - started) / 1000)} 秒`);
       }, 1000);
-      return () => clearInterval(timer);
+      const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(timer);
+        if (box && elapsedTickersByBox.get(box) === stop) elapsedTickersByBox.delete(box);
+      };
+      if (box) elapsedTickersByBox.set(box, stop);
+      return stop;
+    }
+    // Single-flight loader: re-entering while a load is running does not
+    // start a second fetch/ticker; it marks the load dirty so it reruns
+    // once after finishing (fresh data for merge/repair refreshes).
+    const inflightLoads = new Map();
+    function singleFlightLoad(key, fn) {
+      const existing = inflightLoads.get(key);
+      if (existing) {
+        existing.dirty = true;
+        return existing.promise;
+      }
+      const entry = { dirty: false, promise: null };
+      entry.promise = (async () => {
+        try {
+          let result;
+          do {
+            entry.dirty = false;
+            result = await fn();
+          } while (entry.dirty);
+          return result;
+        } finally {
+          inflightLoads.delete(key);
+        }
+      })();
+      inflightLoads.set(key, entry);
+      return entry.promise;
     }
     function escapeHtml(s) {
       return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1620,6 +1663,8 @@
 
     // ==================== Navigation Tabs ====================
     function switchView(viewName) {
+      const current = document.querySelector(".view-container.active");
+      if (current && current.id === `view-${viewName}`) return;
       document.querySelectorAll(".nav-tab").forEach(btn => {
         btn.classList.toggle("active", btn.getAttribute("data-view") === viewName);
       });
@@ -1713,7 +1758,8 @@
       }
     }
 
-    async function loadStats() {
+    function loadStats() { return singleFlightLoad("stats", loadStatsInner); }
+    async function loadStatsInner() {
       const res = await fetch("/api/stats", { headers: authHeaders() });
       if (!res.ok) return;
       const data = await res.json();
@@ -2534,10 +2580,11 @@
     });
 
     // ==================== P3-6: Analytics & Heatmap ====================
-    async function loadAnalytics() {
+    function loadAnalytics() { return singleFlightLoad("analytics", loadAnalyticsInner); }
+    async function loadAnalyticsInner() {
       const box = document.getElementById("analyticsBox");
       if (!box) return;
-      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入統計中");
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入統計中", box);
       try {
         const res = await fetch("/api/stats/analytics", { headers: authHeaders() });
         if (!res.ok) return;
@@ -2630,10 +2677,11 @@
       return parts.join(" · ");
     }
 
-    async function loadDuplicates() {
+    function loadDuplicates() { return singleFlightLoad("duplicates", loadDuplicatesInner); }
+    async function loadDuplicatesInner() {
       const box = document.getElementById("duplicatesBox");
       if (!box) return;
-      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "偵測疑似重複中");
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "偵測疑似重複中", box);
       try {
         const res = await fetch("/api/maintenance/duplicates?limit=30", { headers: authHeaders() });
         if (!res.ok) return;
@@ -2819,12 +2867,29 @@
     document.getElementById("btnRefreshDuplicates").addEventListener("click", loadDuplicates);
 
     // ==================== Rebuild-verify manual review ====================
-    async function rerunRebuildVerifyAndRefresh() {
+    let rebuildVerifyRunInFlight = false;
+    function rebuildVerifyButtons() {
+      return [
+        document.getElementById("btnVerifyRebuild"),
+        document.getElementById("btnRerunRebuildVerify")
+      ].filter(Boolean);
+    }
+    function setRebuildVerifyButtonsBusy(busy) {
+      rebuildVerifyButtons().forEach(btn => setBtnBusy(btn, busy, "背景驗證中..."));
+    }
+    async function rerunRebuildVerifyAndRefresh(sourceBtn) {
+      if (rebuildVerifyRunInFlight || hasActiveJobPoll("rebuild-verify")) {
+        showToast("重建驗證已在背景執行中，請等進度條跑完。");
+        if (!rebuildVerifyRunInFlight) void attachRunningRebuildVerifyProgress();
+        return;
+      }
+      rebuildVerifyRunInFlight = true;
       showToast("正在重跑重建驗證...");
       const verifyBtn = document.getElementById("btnVerifyRebuild");
-      setBtnBusy(verifyBtn, true, "背景驗證中...");
+      const progressBtn = verifyBtn || sourceBtn;
+      setRebuildVerifyButtonsBusy(true);
       try {
-        const res = await withJobProgress("rebuild-verify", verifyBtn, "重建驗證", () =>
+        const res = await withJobProgress("rebuild-verify", progressBtn, "重建驗證", () =>
           fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() })
         );
         const data = await res.json().catch(() => ({}));
@@ -2833,16 +2898,18 @@
       } catch (err) {
         showToast(`重建驗證失敗：${err && err.message ? err.message : String(err)}`);
       } finally {
-        setBtnBusy(verifyBtn, false);
+        rebuildVerifyRunInFlight = false;
+        setRebuildVerifyButtonsBusy(false);
       }
       await loadRebuildReview();
       loadMaintenanceCenter();
     }
 
-    async function loadRebuildReview() {
+    function loadRebuildReview() { return singleFlightLoad("rebuild-review", loadRebuildReviewInner); }
+    async function loadRebuildReviewInner() {
       const box = document.getElementById("rebuildReviewBox");
       if (!box) return;
-      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入審查明細中");
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入審查明細中", box);
       try {
         const res = await fetch("/api/maintenance/rebuild-review", { headers: authHeaders() });
         if (!res.ok) { box.innerHTML = `<span style="color:var(--err);">無法載入審查明細（HTTP ${res.status}）</span>`; return; }
@@ -2964,7 +3031,13 @@
       const box = document.getElementById("rebuildVerifyDetailsBox");
       if (!box) return;
       if (!run) {
-        box.innerHTML = `<div style="color:var(--muted);">尚未執行過完整重建驗證。</div>`;
+        box.innerHTML = `<div style="color:var(--muted);">尚未執行過完整重建驗證。</div>
+          <div style="margin-top:8px;"><button type="button" class="primary" id="btnRerunRebuildVerify">重新驗證</button></div>`;
+        const rerunBtn = box.querySelector("#btnRerunRebuildVerify");
+        rerunBtn?.addEventListener("click", (e) => rerunRebuildVerifyAndRefresh(e.currentTarget));
+        if (rerunBtn && (rebuildVerifyRunInFlight || hasActiveJobPoll("rebuild-verify"))) {
+          setBtnBusy(rerunBtn, true, "背景驗證中...");
+        }
         return;
       }
       const d = run.details || {};
@@ -2989,6 +3062,38 @@
              </ol>
            </div>`
         : "";
+      const isLegacyRun = !Array.isArray(d.period_changes);
+      const mismatchText = mismatches.join("\n");
+      const hasCountOrHashMismatch = /數不一致|重建.*缺少|缺少對話|磁碟多出|雜湊不一致/.test(mismatchText);
+      const hasParseMismatch = /解析錯誤/.test(mismatchText);
+      const verifyRunning = rebuildVerifyRunInFlight || hasActiveJobPoll("rebuild-verify");
+      const guidanceItems = [];
+      if (!mismatches.length && run.status !== "ok") {
+        guidanceItems.push("本次驗證未正常完成（非一般不一致明細）；請查看上方摘要與排程歷史，必要時再按「重新驗證」。");
+      }
+      if (mismatches.length && isLegacyRun) {
+        guidanceItems.push("此紀錄為舊版驗證，驗證期間寫入可能造成假警報，建議先按「重新驗證」。");
+      }
+      if (hasCountOrHashMismatch) {
+        guidanceItems.push("計數差、重建缺少對話或內容／事件雜湊不一致，多為驗證期間寫入或資料夾尚未同步；新版已凍結驗證開始時的基準，並把期間變動另外列出。先按「重新驗證」，重跑後仍不一致才需要人工處理。");
+      }
+      if (hasParseMismatch) {
+        guidanceItems.push("解析錯誤代表有磁碟檔案無法讀取或格式異常；不要刪除原檔，保留下方明細並找 Muse 處理。");
+      }
+      if (mismatches.length) {
+        guidanceItems.push("若下方審查列出缺檔對話或代理字元事件，請用該區的「補寫」／「備份後對齊」按鈕處理；若下方顯示乾淨，就不需要補寫。");
+        guidanceItems.push("重新驗證後若真不一致持續存在，不要刪資料；保留這份明細，找 Muse 處理。");
+      }
+      const guidanceHtml = `
+        <div style="margin-top:10px;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--panel-2);color:var(--text);">
+          <div style="font-weight:700;">怎麼處理</div>
+          ${guidanceItems.length ? `<ol style="margin:6px 0 0;padding-left:20px;line-height:1.7;">${guidanceItems.map(item => `<li>${escapeHtml(item)}</li>`).join("")}</ol>`
+            : `<div style="margin-top:4px;color:var(--muted);">目前沒有需要處理的不一致；之後若警示再出現，先看明細再重新驗證。</div>`}
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:9px;">
+            <button type="button" class="primary" id="btnRerunRebuildVerify">重新驗證</button>
+            <button type="button" data-scroll-rebuild-review="1">查看下方缺檔修復</button>
+          </div>
+        </div>`;
       box.innerHTML = `
         <div style="font-weight:700;color:${run.status === "ok" ? "#86efac" : "var(--err)"};">
           ${run.status === "ok" ? "✅" : "🔴"} ${escapeHtml(run.summary || "")}
@@ -2999,7 +3104,7 @@
           ${periodChanges.length ? ` · 驗證期間變動 ${periodChanges.length} 項（不計不一致）` : ""}
         </div>
         ${rows.length ? `<table class="data-table" style="margin-top:8px;">
-          <thead><tr><th>項目</th><th>資料庫（驗證開始）</th><th>資料夾重建</th></tr></thead>
+          <thead><tr><th>項目</th><th>${isLegacyRun ? "資料庫" : "資料庫（驗證開始）"}</th><th>資料夾重建</th></tr></thead>
           <tbody>${rows.map(([label, a, b]) => `
             <tr${a !== b ? ' style="color:var(--err);"' : ""}>
               <td>${escapeHtml(label)}</td><td>${a ?? "-"}</td><td>${b ?? "-"}</td>
@@ -3010,11 +3115,19 @@
             <summary style="cursor:pointer;">驗證期間變動（${periodChanges.length} 項，期間擷取/合併造成，不計不一致）</summary>
             ${listHtml(periodChanges, "var(--muted)")}
           </details>` : ""}
+        ${guidanceHtml}
       `;
+      const rerunBtn = box.querySelector("#btnRerunRebuildVerify");
+      rerunBtn?.addEventListener("click", (e) => rerunRebuildVerifyAndRefresh(e.currentTarget));
+      if (rerunBtn && verifyRunning) setBtnBusy(rerunBtn, true, "背景驗證中...");
+      box.querySelector("[data-scroll-rebuild-review]")?.addEventListener("click", () => {
+        document.getElementById("rebuildReviewBox")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
     }
 
     // ==================== A1, A3, A4, B2, B3, P0-7: Maintenance Center ====================
-    async function loadMaintenanceCenter() {
+    function loadMaintenanceCenter() { return singleFlightLoad("maintenance-center", loadMaintenanceCenterInner); }
+    async function loadMaintenanceCenterInner() {
       // If a rebuild verification is already running (started before a
       // reload or from another tab), re-attach its progress bar.
       void attachRunningRebuildVerifyProgress();
@@ -3058,8 +3171,15 @@
           <div class="alert-card ${escapeHtml(a.severity)}">
             <strong>${a.severity === "critical" ? "🔴" : a.severity === "warning" ? "🟡" : "🔵"} ${escapeHtml(a.title)}</strong>
             <div style="color:var(--muted);margin-top:3px;font-size:12px;">${escapeHtml(a.detail)}</div>
+            ${a.code === "rebuild_mismatch" ? `<div style="margin-top:6px;font-size:12px;">處理方式：先看明細，再按「重新驗證」；期間寫入造成的假警報通常會在重跑後消失。
+              <button type="button" data-scroll-rebuild-verify="1" style="padding:3px 8px;font-size:11.5px;margin-left:6px;">查看明細與處理方式</button></div>` : ""}
           </div>
         `).join("");
+        alertsBox.querySelectorAll("[data-scroll-rebuild-verify]").forEach(btn => {
+          btn.addEventListener("click", () => {
+            document.getElementById("rebuildVerifyCard")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        });
       }
 
       const lastBackup = st.latest_runs?.backup;
@@ -3352,24 +3472,8 @@
       } finally { setBtnBusy(btn, false); }
     });
 
-    document.getElementById("btnVerifyRebuild").addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      setBtnBusy(btn, true, "背景驗證中...");
-      try {
-        showToast("正在背景執行緒重建暫存資料庫並比對一致性...");
-        const res = await withJobProgress("rebuild-verify", btn, "重建驗證", () =>
-          fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() })
-        );
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
-        } else {
-          showToast(data.ok ? `重建驗證通過（${data.rebuilt?.active_conversations || 0} 篇一致）！` : `發現 ${data.mismatches?.length || 1} 項不一致`);
-        }
-        loadMaintenanceCenter();
-      } catch (err) {
-        showToast(`重建驗證失敗：${err && err.message ? err.message : String(err)}`);
-      } finally { setBtnBusy(btn, false); }
+    document.getElementById("btnVerifyRebuild").addEventListener("click", (e) => {
+      void rerunRebuildVerifyAndRefresh(e.currentTarget);
     });
 
     document.getElementById("btnBuildOfflineViewer").addEventListener("click", async (e) => {

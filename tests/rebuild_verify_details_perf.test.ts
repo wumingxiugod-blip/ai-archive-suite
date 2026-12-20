@@ -294,6 +294,69 @@ describe("rebuild verify details, freeze, perf", () => {
     }
   });
 
+  it("event hash ignores DB-id vs JSONL append ordering noise", async () => {
+    const tmp = makeTempDir("ai-archive-event-order-");
+    const archiveDir = path.join(tmp, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir });
+    try {
+      // Same-second batch: DB id order and JSONL append order can differ
+      // in production; reversing the JSONL must not change the verdict.
+      for (let i = 0; i < 4; i += 1) {
+        await seedConv(storage, `order-${i}`, `Order ${i}`, [
+          { role: "user", content: `q${i}` },
+          { role: "assistant", content: `a${i}` },
+        ]);
+      }
+      const logPath = path.join(archiveDir, "_audit_events.jsonl");
+      const lines = fs.readFileSync(logPath, "utf8").trim().split("\n");
+      assert.ok(lines.length >= 8);
+      fs.writeFileSync(logPath, `${lines.reverse().join("\n")}\n`, "utf8");
+      const result = verifyArchiveRebuild(storage);
+      assert.equal(result.ok, true, JSON.stringify(result.mismatches));
+      assert.equal(result.live.total_events, result.rebuilt.total_events);
+    } finally {
+      storage.close();
+      removeTempDir(tmp);
+    }
+  });
+
+  it("event hash mismatch names the first differing field", async () => {
+    const tmp = makeTempDir("ai-archive-event-diag-");
+    const archiveDir = path.join(tmp, "AI_Archive");
+    const storage = new ArchiveStorage({ archive_dir: archiveDir });
+    try {
+      await seedConv(storage, "diag-1", "Diag", [
+        { role: "user", content: "hello diagnostic" },
+        { role: "assistant", content: "world" },
+      ]);
+      // Tamper one event's preview in the JSONL only (and the embedded
+      // raw.json copy, so it is a field difference, not an extra event).
+      const logPath = path.join(archiveDir, "_audit_events.jsonl");
+      const raw = fs.readFileSync(logPath, "utf8");
+      assert.ok(raw.includes("hello diagnostic"));
+      fs.writeFileSync(logPath, raw.replace("hello diagnostic", "hello tampered!!"), "utf8");
+      const walk = (dir: string): string[] =>
+        fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+          e.isDirectory() ? walk(path.join(dir, e.name)) : [path.join(dir, e.name)]
+        );
+      for (const f of walk(archiveDir).filter((f) => f.endsWith("raw.json"))) {
+        const text = fs.readFileSync(f, "utf8");
+        if (text.includes("hello diagnostic")) {
+          fs.writeFileSync(f, text.replaceAll("hello diagnostic", "hello tampered!!"), "utf8");
+        }
+      }
+      const result = verifyArchiveRebuild(storage);
+      assert.equal(result.ok, false);
+      const eventMismatch = result.mismatches.find((m) => m.includes("事件日誌"));
+      assert.ok(eventMismatch, JSON.stringify(result.mismatches));
+      assert.ok(eventMismatch!.includes("第一處差異"), eventMismatch);
+      assert.ok(eventMismatch!.includes("content_preview"), eventMismatch);
+    } finally {
+      storage.close();
+      removeTempDir(tmp);
+    }
+  });
+
   it("dashboard renders verify details and phase labels", () => {
     const html = fs.readFileSync(
       path.resolve(process.cwd(), "public/index.html"),
@@ -306,5 +369,17 @@ describe("rebuild verify details, freeze, perf", () => {
     assert.ok(html.includes('"live-snapshot": "凍結當下快照"'));
     assert.ok(html.includes('snapshot: "計算重建指紋"'));
     assert.ok(html.includes('"current-snapshot": "確認期間變動"'));
+    // Handling guidance: the alert must say what to do next, not just
+    // report a mismatch count.
+    assert.ok(html.includes("怎麼處理"));
+    assert.ok(html.includes("此紀錄為舊版驗證，驗證期間寫入可能造成假警報，建議先按「重新驗證」"));
+    assert.ok(html.includes("先按「重新驗證」，重跑後仍不一致才需要人工處理"));
+    assert.ok(html.includes("查看下方缺檔修復"));
+    assert.ok(html.includes("不要刪資料；保留這份明細，找 Muse 處理"));
+    assert.ok(html.includes('id="btnRerunRebuildVerify"'));
+    assert.ok(html.includes("rerunRebuildVerifyAndRefresh(e.currentTarget)"));
+    assert.ok(html.includes("查看明細與處理方式"));
+    assert.ok(html.includes("data-scroll-rebuild-verify"));
+    assert.ok(html.includes('id="rebuildVerifyCard"'));
   });
 });
