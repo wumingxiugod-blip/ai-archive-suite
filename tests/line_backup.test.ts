@@ -94,6 +94,32 @@ describe("LINE 本機媒體備份", () => {
     }
   });
 
+  it("設定頁有 LINE 開關、路徑欄位與立即備份按鈕，且會存進 settings payload", () => {
+    const html = fs.readFileSync(path.resolve(process.cwd(), "public/index.html"), "utf8");
+    for (const id of [
+      "setLineBackupEnabled",
+      "setLineBackupDest",
+      "setLineBackupTxtDir",
+      "setLineBackupIntervalHours",
+      "setLineBackupMinKb",
+      "setLineBackupIncludeEncrypted",
+      "setLineBackupDbSnapshot",
+      "btnLineBackupNow",
+      "btnLineBackupAdb",
+      "btnLineBackupDryRun",
+      "lineBackupStatus",
+    ]) {
+      assert.match(html, new RegExp(`id="${id}"`), `缺少 #${id}`);
+    }
+    // 載入設定時回填、儲存時送出、立即備份先存設定再觸發 scan
+    assert.match(html, /setLineBackupEnabled"\)\.checked = !!data\.settings\.line_backup_enabled/);
+    assert.match(html, /line_backup_enabled: document\.getElementById\("setLineBackupEnabled"\)\.checked/);
+    assert.match(html, /line_backup_txt_dir: document\.getElementById\("setLineBackupTxtDir"\)\.value\.trim\(\)/);
+    assert.match(html, /await saveSettingsPayload\(\);\s+const res = await fetch\("\/api\/line-backup\/scan"/);
+    assert.match(html, /runLineBackupFromSettings\(e\.currentTarget, \{ adb: true \}\)/);
+    assert.match(html, /runLineBackupFromSettings\(e\.currentTarget, \{ dry_run: true \}\)/);
+  });
+
   it("config line_backup_* 欄位可存讀且有預設值", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "line-backup-cfg-"));
     try {

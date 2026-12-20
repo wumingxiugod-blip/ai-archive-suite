@@ -933,6 +933,48 @@
         </div>
       </div>
       <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <label><strong>LINE 本機備份（半自動）</strong></label>
+        <div style="font-size:12px;color:var(--muted);line-height:1.6;">
+          媒體（圖片／影片／語音）自動增量備份；對話文字需在手機逐聊天室匯出 txt，放到下方 txt 資料夾後自動匯入。
+          貼圖與表情回應無法對照到訊息，加密縮圖（.eimg）與資料庫（.edb）僅冷保存、不能直接開啟。
+        </div>
+      </div>
+      <div class="field">
+        <label for="setLineBackupEnabled">啟用 LINE 自動備份（維護排程定期執行）</label>
+        <input type="checkbox" id="setLineBackupEnabled" />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <label for="setLineBackupDest">媒體備份目的地（留空預設封存目錄下的 _line_backup）</label>
+        <input type="text" id="setLineBackupDest" placeholder="例：D:\LINE_Backup" style="width:100%;font-family:monospace;font-size:12px;" />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:4px;">
+        <label for="setLineBackupTxtDir">LINE 匯出 txt 資料夾（填資料夾、不要填單一 txt 檔；留空不匯入對話）</label>
+        <input type="text" id="setLineBackupTxtDir" placeholder="例：D:\Tools\line聊天紀錄.txt" style="width:100%;font-family:monospace;font-size:12px;" />
+      </div>
+      <div class="field">
+        <label>備份間隔（小時） / 最小檔案（KB，0=全收含小縮圖）</label>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <input type="number" id="setLineBackupIntervalHours" min="1" max="720" value="24" style="width:70px;" title="LINE 備份間隔小時" />
+          <input type="number" id="setLineBackupMinKb" min="0" max="102400" value="10" style="width:80px;" title="小於此 KB 的檔案略過" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="setLineBackupIncludeEncrypted">冷保存加密縮圖 .eimg（現在打不開，保住原檔）</label>
+        <input type="checkbox" id="setLineBackupIncludeEncrypted" checked />
+      </div>
+      <div class="field">
+        <label for="setLineBackupDbSnapshot">冷保存加密資料庫 .edb 快照（現在打不開，保住原檔）</label>
+        <input type="checkbox" id="setLineBackupDbSnapshot" checked />
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" id="btnLineBackupNow" style="padding:6px 12px;">立即備份（電腦）</button>
+          <button type="button" id="btnLineBackupAdb" style="padding:6px 12px;">立即備份＋手機（需接線）</button>
+          <button type="button" id="btnLineBackupDryRun" style="padding:6px 12px;">只統計不複製</button>
+        </div>
+        <span id="lineBackupStatus" style="font-size:12px;color:var(--muted);">尚未查詢上次 LINE 備份狀態</span>
+      </div>
+      <div class="field" style="flex-direction:column;align-items:stretch;gap:6px;">
         <label>資料庫完整性</label>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--muted);">
           <span id="settingsIntegrityInfo">尚未檢查</span>
@@ -1704,6 +1746,7 @@
     document.getElementById("btnBannerOpenSettings").addEventListener("click", () => {
       document.getElementById("setApiTokenDisplay").value = API_TOKEN || "(未啟用)";
       document.getElementById("settingsModal").classList.add("open");
+      refreshLineBackupStatus();
     });
 
     // ==================== Conversations View ====================
@@ -1810,6 +1853,13 @@
         document.getElementById("setNotesWatchDirs").value = (data.settings.notes_watch_dirs || []).join("\n");
         const extInput = document.getElementById("setAllowedExtIds");
         if (extInput) extInput.value = (data.settings.allowed_extension_ids || []).join(", ");
+        document.getElementById("setLineBackupEnabled").checked = !!data.settings.line_backup_enabled;
+        document.getElementById("setLineBackupDest").value = data.settings.line_backup_dest || "";
+        document.getElementById("setLineBackupTxtDir").value = data.settings.line_backup_txt_dir || "";
+        document.getElementById("setLineBackupIntervalHours").value = Math.min(720, Math.max(1, parseInt(data.settings.line_backup_interval_hours, 10) || 24));
+        document.getElementById("setLineBackupMinKb").value = data.settings.line_backup_min_kb ?? 10;
+        document.getElementById("setLineBackupIncludeEncrypted").checked = data.settings.line_backup_include_encrypted !== false;
+        document.getElementById("setLineBackupDbSnapshot").checked = data.settings.line_backup_db_snapshot !== false;
       }
     }
 
@@ -3817,6 +3867,7 @@
     document.getElementById("btnOpenSettings").addEventListener("click", () => {
       document.getElementById("setApiTokenDisplay").value = API_TOKEN || "(未啟用)";
       document.getElementById("settingsModal").classList.add("open");
+      refreshLineBackupStatus();
     });
     document.getElementById("btnCopyApiToken").addEventListener("click", () => {
       if (API_TOKEN) navigator.clipboard.writeText(API_TOKEN).then(() => showToast("已複製本機 API Token"));
@@ -3891,11 +3942,13 @@
       xhr.send(fd);
     });
 
-    document.getElementById("btnSaveSettings").addEventListener("click", async () => {
+    function buildSettingsPayload() {
       const rawExtIds = (document.getElementById("setAllowedExtIds")?.value || "").split(/[\s,]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
       const backupDestinations = (document.getElementById("setBackupDestinations")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
       const notesWatchDirs = (document.getElementById("setNotesWatchDirs")?.value || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-      const payload = {
+      const rawLineInterval = parseInt(document.getElementById("setLineBackupIntervalHours").value, 10);
+      const rawLineMinKb = parseInt(document.getElementById("setLineBackupMinKb").value, 10);
+      return {
         keep_original_images: document.getElementById("setKeepOriginalImages").checked,
         convert_images_to_webp: document.getElementById("setWebp").checked,
         webp_quality: parseInt(document.getElementById("setWebpQuality").value, 10) || 88,
@@ -3920,17 +3973,85 @@
         embedding_model: document.getElementById("setEmbeddingModel").value.trim(),
         backup_destinations: backupDestinations,
         notes_watch_dirs: notesWatchDirs,
-        allowed_extension_ids: rawExtIds
+        allowed_extension_ids: rawExtIds,
+        line_backup_enabled: document.getElementById("setLineBackupEnabled").checked,
+        line_backup_dest: document.getElementById("setLineBackupDest").value.trim(),
+        line_backup_txt_dir: document.getElementById("setLineBackupTxtDir").value.trim(),
+        line_backup_interval_hours: Number.isNaN(rawLineInterval) ? 24 : Math.min(720, Math.max(1, rawLineInterval)),
+        line_backup_min_kb: Number.isNaN(rawLineMinKb) ? 10 : Math.min(102400, Math.max(0, rawLineMinKb)),
+        line_backup_include_encrypted: document.getElementById("setLineBackupIncludeEncrypted").checked,
+        line_backup_db_snapshot: document.getElementById("setLineBackupDbSnapshot").checked
       };
+    }
+
+    async function saveSettingsPayload() {
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(payload)
+        body: JSON.stringify(buildSettingsPayload())
       });
-      const data = await res.json();
-      if (!res.ok) { showToast(data.detail || "儲存設定失敗"); return; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "儲存設定失敗");
+      return data;
+    }
+
+    document.getElementById("btnSaveSettings").addEventListener("click", async () => {
+      try {
+        await saveSettingsPayload();
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "儲存設定失敗");
+        return;
+      }
       closeModals(); loadStats(); loadMaintenanceBadge(); showToast("終身封存設定已儲存！");
     });
+
+    async function refreshLineBackupStatus() {
+      const el = document.getElementById("lineBackupStatus");
+      if (!el) return;
+      try {
+        const res = await fetch("/api/maintenance/status", { headers: authHeaders() });
+        if (!res.ok) throw new Error("status " + res.status);
+        const st = await res.json();
+        const last = st.latest_runs?.line_backup;
+        el.textContent = last
+          ? `上次 LINE 備份：${fmtTs(last.ran_at)} · ${last.summary || last.status || ""}`
+          : "尚無 LINE 備份紀錄（啟用後由排程執行，或按立即備份）";
+      } catch {
+        el.textContent = "無法查詢上次 LINE 備份狀態";
+      }
+    }
+
+    async function runLineBackupFromSettings(btn, options) {
+      const el = document.getElementById("lineBackupStatus");
+      setBtnBusy(btn, true, "備份中…");
+      if (el) el.textContent = "LINE 備份執行中，檔案多時需要一點時間…";
+      try {
+        await saveSettingsPayload();
+        const res = await fetch("/api/line-backup/scan", {
+          method: "POST",
+          headers: authHeaders({ "Content-Type": "application/json" }),
+          body: JSON.stringify(options)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "LINE 備份失敗");
+        const st = data.stats || {};
+        const mb = ((st.copied_bytes || 0) / 1e6).toFixed(1);
+        const msg = `${options.dry_run ? "統計完成（未複製）" : "LINE 備份完成"}：新備份 ${st.copied || 0} 檔（${mb} MB），重複略過 ${st.duplicates || 0}，錯誤 ${st.errors || 0} → ${data.dest_dir || ""}`;
+        if (el) el.textContent = msg;
+        showToast(msg);
+        loadStats(); loadMaintenanceBadge();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "LINE 備份失敗";
+        if (el) el.textContent = msg;
+        showToast(msg);
+      } finally {
+        setBtnBusy(btn, false);
+      }
+    }
+
+    document.getElementById("btnLineBackupNow").addEventListener("click", (e) => runLineBackupFromSettings(e.currentTarget, {}));
+    document.getElementById("btnLineBackupAdb").addEventListener("click", (e) => runLineBackupFromSettings(e.currentTarget, { adb: true }));
+    document.getElementById("btnLineBackupDryRun").addEventListener("click", (e) => runLineBackupFromSettings(e.currentTarget, { dry_run: true }));
 
     // P2-3: Full Markdown export copy (includes metadata, system prompt, citations)
     document.getElementById("btnCopyMd").addEventListener("click", () => {
