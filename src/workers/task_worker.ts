@@ -11,6 +11,7 @@ export type WorkerTaskPayload =
       task: "rebuild_to_temp";
       archiveDir: string;
       targetDbPath: string;
+      liveDbPath: string;
     }
   | {
       task: "integrity_check";
@@ -19,7 +20,31 @@ export type WorkerTaskPayload =
 
 export interface RebuildWorkerResult {
   rebuildSummary: RebuildResult;
+  liveSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
   rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
+  currentSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
+}
+
+function snapshotLiveDb(
+  archiveDir: string,
+  liveDbPath: string,
+  phase: "live-snapshot" | "current-snapshot",
+  onProgress?: RebuildProgressCallback
+): RebuildWorkerResult["liveSnap"] {
+  // Read-only open of the live DB: WAL lets captures/merges keep writing
+  // while the snapshot read transaction pins a consistent as-of view.
+  const live = new ArchiveStorage({
+    archive_dir: archiveDir,
+    db_path: liveDbPath,
+    read_only: true,
+  });
+  try {
+    return live.getRebuildComparisonSnapshot((done, total) =>
+      onProgress?.({ phase, done, total })
+    );
+  } finally {
+    live.close();
+  }
 }
 
 function runIntegrityCheckReadOnly(dbPath: string): IntegrityCheckResult {
@@ -64,10 +89,14 @@ function executeTaskLocally(
   if (payload.task === "integrity_check") {
     return runIntegrityCheckReadOnly(payload.dbPath);
   }
+  // Freeze the as-of baseline first; anything captured/merged after this
+  // point is a period change, not a mismatch (see compareRebuildSnapshots).
+  const liveSnap = snapshotLiveDb(payload.archiveDir, payload.liveDbPath, "live-snapshot", onProgress);
   const rebuildSummary = rebuildDatabaseFromArchiveDir(payload.archiveDir, {
     targetDbPath: payload.targetDbPath,
     replaceExisting: true,
     onProgress,
+    skipFtsIndex: true,
   });
   const rebuiltStorage = new ArchiveStorage({
     archive_dir: payload.archiveDir,
@@ -75,10 +104,17 @@ function executeTaskLocally(
     skip_readme_write: true,
     skip_audit_log_write: true,
     skip_user_metadata_sync: true,
+    skip_fts_index: true,
+    skip_startup_integrity_check: true,
   });
   try {
-    const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot();
-    return { rebuildSummary, rebuiltSnap };
+    const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot((done, total) =>
+      onProgress?.({ phase: "snapshot", done, total })
+    );
+    const currentSnap = snapshotLiveDb(
+      payload.archiveDir, payload.liveDbPath, "current-snapshot", onProgress
+    );
+    return { rebuildSummary, liveSnap, rebuiltSnap, currentSnap };
   } finally {
     rebuiltStorage.close();
   }
@@ -109,6 +145,7 @@ export function runWorkerTask<T>(
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
+    let sawProgress = false;
     let worker: Worker;
     try {
       worker = new Worker(new URL("./task_worker.ts", import.meta.url), {
@@ -137,6 +174,7 @@ export function runWorkerTask<T>(
       }) => {
         if (settled) return;
         if (msg && msg.type === "progress" && msg.progress) {
+          sawProgress = true;
           try {
             onProgress?.(msg.progress);
           } catch {
@@ -153,31 +191,35 @@ export function runWorkerTask<T>(
       }
     );
 
-    worker.once("error", () => {
+    // Fallback to a local run ONLY when the worker never got started
+    // (loader cannot execute .ts). Once progress was reported the task
+    // genuinely ran; rerunning it on the main thread would freeze the
+    // server and mask the real error, so reject instead.
+    const fallbackOrReject = (err: Error) => {
       if (settled) return;
       settled = true;
-      // Fallback safely if the runtime loader inside worker_threads cannot execute .ts directly
+      void worker.terminate().catch(() => undefined);
+      if (sawProgress) {
+        reject(err);
+        return;
+      }
       setImmediate(() => {
         try {
           resolve(executeTaskLocally(payload, onProgress) as T);
-        } catch (err) {
-          reject(err);
+        } catch (localErr) {
+          reject(localErr);
         }
       });
-    });
-
+    };
+    worker.once("error", (err) => fallbackOrReject(err instanceof Error ? err : new Error(String(err))));
     worker.once("exit", (code) => {
       if (settled) return;
-      settled = true;
-      if (code !== 0) {
-        setImmediate(() => {
-          try {
-            resolve(executeTaskLocally(payload, onProgress) as T);
-          } catch (err) {
-            reject(err);
-          }
-        });
+      if (code === 0) {
+        settled = true;
+        reject(new Error("Worker exited without returning a result"));
+        return;
       }
+      fallbackOrReject(new Error(`Worker exited with code ${code}`));
     });
   });
 }

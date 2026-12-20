@@ -44,7 +44,16 @@ export interface RebuildResult {
 }
 
 export interface RebuildProgress {
-  phase: "assets" | "conversations" | "events" | "metadata" | "compare" | "done";
+  phase:
+    | "live-snapshot"
+    | "assets"
+    | "conversations"
+    | "events"
+    | "metadata"
+    | "snapshot"
+    | "current-snapshot"
+    | "compare"
+    | "done";
   done: number;
   total: number;
 }
@@ -77,6 +86,8 @@ export interface RebuildVerifyResult {
     from_markdown_fallback: number;
   };
   mismatches: string[];
+  /** Differences fully explained by live data changing during verification. */
+  period_changes?: string[];
   parse_warnings?: Array<{ folder_relpath: string; warnings: string[] }>;
 }
 
@@ -584,6 +595,8 @@ export function rebuildDatabaseFromArchiveDir(
     targetDbPath?: string;
     replaceExisting?: boolean;
     onProgress?: RebuildProgressCallback;
+    /** Temp verify DBs only: skip FTS index build/update (search never runs there). */
+    skipFtsIndex?: boolean;
   }
 ): RebuildResult {
   const onProgress = options?.onProgress;
@@ -607,6 +620,8 @@ export function rebuildDatabaseFromArchiveDir(
     skip_readme_write: true,
     skip_audit_log_write: true,
     skip_user_metadata_sync: true,
+    skip_fts_index: Boolean(options?.skipFtsIndex),
+    skip_startup_integrity_check: true,
   });
 
   let conversationsRebuilt = 0;
@@ -625,6 +640,8 @@ export function rebuildDatabaseFromArchiveDir(
     // 1. Re-index _assets
     const assets = scanAssetsForRebuild(path.join(resolvedArchive, "_assets"));
     onProgress?.({ phase: "assets", done: 0, total: assets.length });
+    rebuiltStorage.beginRebuildBatch();
+    try {
     for (const a of assets) {
       rebuiltStorage.indexAssetRecord({
         sha256: a.sha256,
@@ -638,6 +655,12 @@ export function rebuildDatabaseFromArchiveDir(
         created_at: a.created_at,
       });
       assetsIndexed += 1;
+      if (assetsIndexed % 500 === 0 || assetsIndexed === assets.length) {
+        onProgress?.({ phase: "assets", done: assetsIndexed, total: assets.length });
+      }
+    }
+    } finally {
+      rebuiltStorage.endRebuildBatch();
     }
 
     // 2. Discover & import all conversation folders
@@ -646,6 +669,13 @@ export function rebuildDatabaseFromArchiveDir(
     const parseWarnings: Array<{ folder_relpath: string; warnings: string[] }> = [];
     onProgress?.({ phase: "conversations", done: 0, total: convDirs.length });
     let processedDirs = 0;
+    // Batch transactions: one commit per 100 conversations instead of one
+    // fsync per conversation. A SAVEPOINT per conversation keeps a single
+    // bad folder from rolling back the whole batch (temp DB only anyway).
+    const BATCH_SIZE = 100;
+    let inBatch = 0;
+    rebuiltStorage.beginRebuildBatch();
+    try {
     for (const dir of convDirs) {
       processedDirs += 1;
       const rawPath = path.join(dir.absDir, "raw.json");
@@ -666,7 +696,7 @@ export function rebuildDatabaseFromArchiveDir(
         if (parsed.parse_warnings && parsed.parse_warnings.length > 0) {
           parseWarnings.push({ folder_relpath: dir.relPath, warnings: parsed.parse_warnings });
         }
-        rebuiltStorage.importRebuiltConversation(parsed);
+        rebuiltStorage.importRebuiltConversationInBatch(parsed);
         if (parsed.events.length > 0) {
           embeddedEvents.push(...parsed.events);
         }
@@ -681,6 +711,12 @@ export function rebuildDatabaseFromArchiveDir(
         }
         deletedMessagesRebuilt += parsed.deleted_messages.length;
       }
+      inBatch += 1;
+      if (inBatch >= BATCH_SIZE) {
+        rebuiltStorage.endRebuildBatch();
+        rebuiltStorage.beginRebuildBatch();
+        inBatch = 0;
+      }
       if (processedDirs % 25 === 0 || processedDirs === convDirs.length) {
         onProgress?.({
           phase: "conversations",
@@ -688,6 +724,9 @@ export function rebuildDatabaseFromArchiveDir(
           total: convDirs.length,
         });
       }
+    }
+    } finally {
+      rebuiltStorage.endRebuildBatch();
     }
 
     onProgress?.({ phase: "events", done: 0, total: 0 });
@@ -710,9 +749,12 @@ export function rebuildDatabaseFromArchiveDir(
       );
       mergedEvents.push(...extras);
     }
-    eventsRebuilt = rebuiltStorage.importRebuiltAuditEvents(mergedEvents);
+    onProgress?.({ phase: "events", done: 0, total: mergedEvents.length });
+    eventsRebuilt = rebuiltStorage.importRebuiltAuditEvents(mergedEvents, (done, total) =>
+      onProgress?.({ phase: "events", done, total })
+    );
 
-    onProgress?.({ phase: "metadata", done: 0, total: 0 });
+    onProgress?.({ phase: "metadata", done: 0, total: 2 });
     // 4. M1: Restore user manual metadata (_user_metadata/life_stages.json & people.json) preserving exact IDs
     const stagesMeta = readLifeStagesMetadataFile(resolvedArchive);
     if (stagesMeta.error) errors.push(stagesMeta.error);
@@ -727,6 +769,7 @@ export function rebuildDatabaseFromArchiveDir(
       peopleRebuilt = restoredMeta.people;
       personAliasesRebuilt = restoredMeta.person_aliases;
     }
+    onProgress?.({ phase: "metadata", done: 2, total: 2 });
 
     return {
       ok: errors.length === 0,
@@ -752,77 +795,143 @@ export function rebuildDatabaseFromArchiveDir(
   }
 }
 
+type RebuildSnapshot = ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
+
+/**
+ * Three-way comparison. `liveSnap` is the frozen as-of baseline taken when
+ * verification started; `currentSnap` (optional) is live state at the end.
+ * A difference between baseline and rebuilt that is fully explained by the
+ * current live state matching rebuilt (conversation captured/merged/edited
+ * while verification ran, so its raw.json on disk is newer than the frozen
+ * baseline) is reported as a period change, not a mismatch. Residual race:
+ * a change landing after currentSnap is taken can still surface as a
+ * mismatch; that window is seconds, not the whole verification.
+ */
 function compareRebuildSnapshots(
   liveStorage: ArchiveStorage,
   rebuildSummary: RebuildResult,
-  liveSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>,
-  rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>,
-  checkedAt: string
+  liveSnap: RebuildSnapshot,
+  rebuiltSnap: RebuildSnapshot,
+  checkedAt: string,
+  currentSnap?: RebuildSnapshot,
+  onProgress?: RebuildProgressCallback
 ): RebuildVerifyResult {
   const mismatches: string[] = [];
+  const periodChanges: string[] = [];
   if (rebuildSummary.errors.length > 0) {
     mismatches.push(...rebuildSummary.errors.map((e: string) => `解析錯誤: ${e}`));
   }
-  if (liveSnap.active_conversations !== rebuiltSnap.active_conversations) {
-    mismatches.push(
-      `有效對話數不一致：live=${liveSnap.active_conversations}, rebuilt=${rebuiltSnap.active_conversations}`
-    );
-  }
-  if (liveSnap.deleted_conversations !== rebuiltSnap.deleted_conversations) {
-    mismatches.push(
-      `已軟刪除對話數不一致：live=${liveSnap.deleted_conversations}, rebuilt=${rebuiltSnap.deleted_conversations}`
-    );
-  }
-  if (liveSnap.active_messages !== rebuiltSnap.active_messages) {
-    mismatches.push(
-      `有效訊息數不一致：live=${liveSnap.active_messages}, rebuilt=${rebuiltSnap.active_messages}`
-    );
-  }
-  if (liveSnap.deleted_messages !== rebuiltSnap.deleted_messages) {
-    mismatches.push(
-      `已刪除訊息數不一致：live=${liveSnap.deleted_messages}, rebuilt=${rebuiltSnap.deleted_messages}`
-    );
-  }
-  if (liveSnap.total_events !== rebuiltSnap.total_events) {
-    mismatches.push(
-      `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
-    );
-  } else if (liveSnap.events_hash !== rebuiltSnap.events_hash) {
-    mismatches.push("事件日誌內容雜湊不一致");
+
+  const countField = (
+    label: string,
+    live: number,
+    rebuilt: number,
+    current: number | undefined
+  ) => {
+    if (live === rebuilt) return;
+    const text = `${label}不一致：live=${live}, rebuilt=${rebuilt}`;
+    if (current !== undefined && current === rebuilt) {
+      periodChanges.push(`${text}（驗證期間變動，目前 live=${current}）`);
+    } else {
+      mismatches.push(text);
+    }
+  };
+  countField("有效對話數", liveSnap.active_conversations, rebuiltSnap.active_conversations, currentSnap?.active_conversations);
+  countField("已軟刪除對話數", liveSnap.deleted_conversations, rebuiltSnap.deleted_conversations, currentSnap?.deleted_conversations);
+  countField("有效訊息數", liveSnap.active_messages, rebuiltSnap.active_messages, currentSnap?.active_messages);
+  countField("已刪除訊息數", liveSnap.deleted_messages, rebuiltSnap.deleted_messages, currentSnap?.deleted_messages);
+  // Events: downgrade only when BOTH count and content hash now match
+  // rebuilt; a coincidentally equal count must not mask different content.
+  if (
+    liveSnap.total_events !== rebuiltSnap.total_events ||
+    liveSnap.events_hash !== rebuiltSnap.events_hash
+  ) {
+    const explained =
+      currentSnap !== undefined &&
+      currentSnap.total_events === rebuiltSnap.total_events &&
+      currentSnap.events_hash === rebuiltSnap.events_hash;
+    const text =
+      liveSnap.total_events !== rebuiltSnap.total_events
+        ? `事件日誌數不一致：live=${liveSnap.total_events}, rebuilt=${rebuiltSnap.total_events}`
+        : "事件日誌內容雜湊不一致";
+    if (explained) periodChanges.push(`${text}（驗證期間變動，目前 live 已與重建一致）`);
+    else mismatches.push(text);
   }
 
-  for (const [key, liveHash] of Object.entries(liveSnap.conversation_hashes)) {
+  const allKeys = new Set([
+    ...Object.keys(liveSnap.conversation_hashes),
+    ...Object.keys(rebuiltSnap.conversation_hashes),
+  ]);
+  onProgress?.({ phase: "compare", done: 0, total: allKeys.size });
+  let compared = 0;
+  for (const key of allKeys) {
+    compared += 1;
+    const liveHash = liveSnap.conversation_hashes[key];
     const rebuiltHash = rebuiltSnap.conversation_hashes[key];
-    if (!rebuiltHash) {
-      mismatches.push(`重建資料庫缺少對話：${key}`);
-    } else if (rebuiltHash !== liveHash) {
-      mismatches.push(`對話內容雜湊不一致：${key}`);
+    if (liveHash !== rebuiltHash) {
+      const currentHash = currentSnap?.conversation_hashes[key];
+      const explainedByPeriodChange =
+        currentSnap !== undefined && currentHash === rebuiltHash;
+      let text: string;
+      if (!rebuiltHash) text = `重建資料庫缺少對話：${key}`;
+      else if (!liveHash) text = `磁碟多出未索引對話：${key}`;
+      else text = `對話內容雜湊不一致：${key}`;
+      if (explainedByPeriodChange) periodChanges.push(`${text}（驗證期間變動）`);
+      else mismatches.push(text);
     }
-  }
-  for (const key of Object.keys(rebuiltSnap.conversation_hashes)) {
-    if (!(key in liveSnap.conversation_hashes)) {
-      mismatches.push(`磁碟多出未索引對話：${key}`);
+    if (compared % 500 === 0 || compared === allKeys.size) {
+      onProgress?.({ phase: "compare", done: compared, total: allKeys.size });
     }
   }
 
-  // M1: Compare life_stages, people, and person_aliases (including exact IDs, notes, is_self, aliases)
-  if (liveSnap.life_stages_count !== rebuiltSnap.life_stages_count) {
-    mismatches.push(
-      `人生階段數量不一致：live=${liveSnap.life_stages_count}, rebuilt=${rebuiltSnap.life_stages_count}`
-    );
-  } else if (liveSnap.life_stages_hash !== rebuiltSnap.life_stages_hash) {
-    mismatches.push("人生階段（_user_metadata/life_stages.json）內容或 ID 與資料庫不一致");
-  }
-  if (liveSnap.people_count !== rebuiltSnap.people_count) {
-    mismatches.push(
-      `人物對照數量不一致：live=${liveSnap.people_count}, rebuilt=${rebuiltSnap.people_count}`
-    );
-  } else if (liveSnap.person_aliases_count !== rebuiltSnap.person_aliases_count) {
-    mismatches.push(
-      `人物別名數量不一致：live=${liveSnap.person_aliases_count}, rebuilt=${rebuiltSnap.person_aliases_count}`
-    );
-  } else if (liveSnap.people_hash !== rebuiltSnap.people_hash) {
-    mismatches.push("人物對照（_user_metadata/people.json）內容、ID、is_self 或別名與資料庫不一致");
+  const metaField = (
+    label: string,
+    liveCount: number,
+    rebuiltCount: number,
+    currentCount: number | undefined,
+    liveHash: string,
+    rebuiltHash: string,
+    currentHash: string | undefined,
+    hashText: string
+  ) => {
+    if (liveCount !== rebuiltCount || liveHash !== rebuiltHash) {
+      const explained =
+        currentCount !== undefined &&
+        currentCount === rebuiltCount &&
+        currentHash !== undefined &&
+        currentHash === rebuiltHash;
+      const text =
+        liveCount !== rebuiltCount
+          ? `${label}不一致：live=${liveCount}, rebuilt=${rebuiltCount}`
+          : hashText;
+      if (explained) periodChanges.push(`${text}（驗證期間變動）`);
+      else mismatches.push(text);
+    }
+  };
+  metaField(
+    "人生階段數量",
+    liveSnap.life_stages_count, rebuiltSnap.life_stages_count, currentSnap?.life_stages_count,
+    liveSnap.life_stages_hash, rebuiltSnap.life_stages_hash, currentSnap?.life_stages_hash,
+    "人生階段（_user_metadata/life_stages.json）內容或 ID 與資料庫不一致"
+  );
+  if (
+    liveSnap.people_count !== rebuiltSnap.people_count ||
+    liveSnap.person_aliases_count !== rebuiltSnap.person_aliases_count ||
+    liveSnap.people_hash !== rebuiltSnap.people_hash
+  ) {
+    const explained =
+      currentSnap !== undefined &&
+      currentSnap.people_count === rebuiltSnap.people_count &&
+      currentSnap.person_aliases_count === rebuiltSnap.person_aliases_count &&
+      currentSnap.people_hash === rebuiltSnap.people_hash;
+    const text =
+      liveSnap.people_count !== rebuiltSnap.people_count
+        ? `人物對照數量不一致：live=${liveSnap.people_count}, rebuilt=${rebuiltSnap.people_count}`
+        : liveSnap.person_aliases_count !== rebuiltSnap.person_aliases_count
+          ? `人物別名數量不一致：live=${liveSnap.person_aliases_count}, rebuilt=${rebuiltSnap.person_aliases_count}`
+          : "人物對照（_user_metadata/people.json）內容、ID、is_self 或別名與資料庫不一致";
+    if (explained) periodChanges.push(`${text}（驗證期間變動）`);
+    else mismatches.push(text);
   }
 
   const result: RebuildVerifyResult = {
@@ -851,6 +960,7 @@ function compareRebuildSnapshots(
       from_markdown_fallback: rebuildSummary.from_markdown_fallback,
     },
     mismatches,
+    period_changes: periodChanges,
     parse_warnings: rebuildSummary.parse_warnings || [],
   };
 
@@ -858,13 +968,15 @@ function compareRebuildSnapshots(
     result.parse_warnings && result.parse_warnings.length > 0
       ? `（含 ${result.parse_warnings.length} 項 Markdown 降級解析警告）`
       : "";
+  const periodSuffix =
+    periodChanges.length > 0 ? `（另有 ${periodChanges.length} 項驗證期間變動，不計不一致）` : "";
 
   liveStorage.recordMaintenanceRun({
     task_type: "rebuild_verify",
     status: result.ok ? "ok" : "error",
     summary: result.ok
-      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件 / ${result.rebuilt.life_stages} 階段 / ${result.rebuilt.people} 人物一致）${warnSuffix}`
-      : `重建驗證發現 ${mismatches.length} 項不一致${warnSuffix}`,
+      ? `重建驗證通過（${result.rebuilt.active_conversations} 篇對話 / ${result.rebuilt.active_messages} 則訊息 / ${result.rebuilt.total_events} 筆事件 / ${result.rebuilt.life_stages} 階段 / ${result.rebuilt.people} 人物一致）${periodSuffix}${warnSuffix}`
+      : `重建驗證發現 ${mismatches.length} 項不一致${periodSuffix}${warnSuffix}`,
     details: result,
     ran_at: checkedAt,
   });
@@ -885,24 +997,39 @@ export function verifyArchiveRebuild(
   const tmpDbPath = path.join(tmpDir, "rebuilt.db");
 
   try {
+    // Freeze the as-of baseline BEFORE rebuilding so captures/merges that
+    // land during verification are not counted as mismatches.
+    const liveSnap = liveStorage.getRebuildComparisonSnapshot((done, total) =>
+      onProgress?.({ phase: "live-snapshot", done, total })
+    );
     const rebuildSummary = rebuildDatabaseFromArchiveDir(liveStorage.archive_dir, {
       targetDbPath: tmpDbPath,
       replaceExisting: true,
       onProgress,
+      skipFtsIndex: true,
     });
-    onProgress?.({ phase: "compare", done: 0, total: 0 });
-    const liveSnap = liveStorage.getRebuildComparisonSnapshot();
     const rebuiltStorage = new ArchiveStorage({
       archive_dir: liveStorage.archive_dir,
       db_path: tmpDbPath,
       skip_readme_write: true,
       skip_audit_log_write: true,
       skip_user_metadata_sync: true,
+      skip_fts_index: true,
+      skip_startup_integrity_check: true,
     });
 
     try {
-      const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot();
-      return compareRebuildSnapshots(liveStorage, rebuildSummary, liveSnap, rebuiltSnap, checkedAt);
+      const rebuiltSnap = rebuiltStorage.getRebuildComparisonSnapshot((done, total) =>
+        onProgress?.({ phase: "snapshot", done, total })
+      );
+      const currentSnap = liveStorage.getRebuildComparisonSnapshot((done, total) =>
+        onProgress?.({ phase: "current-snapshot", done, total })
+      );
+      const result = compareRebuildSnapshots(
+        liveStorage, rebuildSummary, liveSnap, rebuiltSnap, checkedAt, currentSnap, onProgress
+      );
+      onProgress?.({ phase: "done", done: 1, total: 1 });
+      return result;
     } finally {
       rebuiltStorage.close();
     }
@@ -933,23 +1060,26 @@ export async function verifyArchiveRebuildAsync(
     const { runWorkerTask } = await import("./workers/task_worker.ts");
     const workerOut = await runWorkerTask<{
       rebuildSummary: RebuildResult;
-      rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
+      liveSnap: RebuildSnapshot;
+      rebuiltSnap: RebuildSnapshot;
+      currentSnap: RebuildSnapshot;
     }>(
       {
         task: "rebuild_to_temp",
         archiveDir: liveStorage.archive_dir,
         targetDbPath: tmpDbPath,
+        liveDbPath: liveStorage.db_path,
       },
       onProgress
     );
-    onProgress?.({ phase: "compare", done: 0, total: 0 });
-    const liveSnap = liveStorage.getRebuildComparisonSnapshot();
     const result = compareRebuildSnapshots(
       liveStorage,
       workerOut.rebuildSummary,
-      liveSnap,
+      workerOut.liveSnap,
       workerOut.rebuiltSnap,
-      checkedAt
+      checkedAt,
+      workerOut.currentSnap,
+      onProgress
     );
     onProgress?.({ phase: "done", done: 1, total: 1 });
     return result;
@@ -1068,6 +1198,7 @@ export function verifyReplicaRebuild(replicaDir: string): ReplicaRebuildVerifyRe
     const summary = rebuildDatabaseFromArchiveDir(resolvedReplica, {
       targetDbPath: tmpDbPath,
       replaceExisting: true,
+      skipFtsIndex: true,
     });
     if (summary.errors.length > 0) {
       errors.push(...summary.errors);

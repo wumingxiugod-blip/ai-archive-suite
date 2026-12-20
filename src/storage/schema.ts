@@ -5,7 +5,7 @@ import { toTaipeiDate } from "../time.ts";
 import type { ConversationBranch } from "./types.ts";
 import { inferChannelType, parseJsonSafe, rollbackQuietly, stripSnippetSentinels, utcNowIso } from "./utils.ts";
 
-export function initArchiveDb(db: DatabaseSync): void {
+export function initArchiveDb(db: DatabaseSync, options?: { skipFtsIndex?: boolean }): void {
   db.exec("PRAGMA busy_timeout=5000;");
   db.exec("PRAGMA journal_mode=WAL;");
   db.exec("PRAGMA synchronous=NORMAL;");
@@ -230,7 +230,11 @@ export function initArchiveDb(db: DatabaseSync): void {
 
   migrateColumnsIfNeeded(db);
   ensureSchemaVersion(db);
-  ensureFtsTable(db);
+  // Temp rebuild/verify DBs skip FTS entirely: search never runs on them,
+  // and building unicode61+trigram indexes over the whole archive is the
+  // single most expensive part of a rebuild. A later normal open of such a
+  // DB creates and backfills the FTS tables via ensureFtsTable.
+  if (!options?.skipFtsIndex) ensureFtsTable(db);
 }
 
 export function ensureSchemaVersion(db: DatabaseSync): void {

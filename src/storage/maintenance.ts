@@ -92,7 +92,7 @@ ctx: StorageContext,conv: {
   deleted_at: string;
   messages: StoredMessage[];
   deleted_messages: DeletedMessageRecord[];
-}): number {
+}, options?: { manageTransaction?: boolean }): number {
   const cleanModelParams = sanitizeModelParams(conv.model_params);
   const cleanBranches = sanitizeBranches(conv.branches);
   const sensitiveSet = new Set<string>();
@@ -130,7 +130,11 @@ ctx: StorageContext,conv: {
     24
   );
 
-  ctx.db.exec("BEGIN IMMEDIATE;");
+  // Batch rebuild wraps many conversations in one outer transaction (with a
+  // SAVEPOINT per conversation); manageTransaction=false joins that batch
+  // instead of fsync-ing a commit per conversation.
+  const manageTransaction = options?.manageTransaction !== false;
+  if (manageTransaction) ctx.db.exec("BEGIN IMMEDIATE;");
   try {
     const res = ctx.db
       .prepare(
@@ -176,15 +180,19 @@ ctx: StorageContext,conv: {
       conv.system_prompt,
       { isNew: true }
     );
-    ctx.db.exec("COMMIT;");
+    if (manageTransaction) ctx.db.exec("COMMIT;");
     return convId;
   } catch (err) {
-    rollbackQuietly(ctx.db);
+    if (manageTransaction) rollbackQuietly(ctx.db);
     throw err;
   }
 }
 
-export function importRebuiltAuditEvents(ctx: StorageContext, events: PersistedAuditEvent[]): number {
+export function importRebuiltAuditEvents(
+  ctx: StorageContext,
+  events: PersistedAuditEvent[],
+  onProgress?: (done: number, total: number) => void
+): number {
   if (!Array.isArray(events) || events.length === 0) return 0;
   const findConv = ctx.db.prepare(
     "SELECT id FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?"
@@ -204,9 +212,15 @@ export function importRebuiltAuditEvents(ctx: StorageContext, events: PersistedA
   const idCache = new Map<string, number>();
   let inserted = 0;
 
+  onProgress?.(0, events.length);
   ctx.db.exec("BEGIN IMMEDIATE;");
   try {
+    let processed = 0;
     for (const evt of events) {
+      processed += 1;
+      if (processed % 5000 === 0 || processed === events.length) {
+        onProgress?.(processed, events.length);
+      }
       if (!evt || !evt.event_type) continue;
       const platform = String(evt.platform || "");
       const accountId = sanitizeAccountId(String(evt.account_id || "default"));
@@ -464,7 +478,7 @@ export function syncUserMetadataOnStartup(ctx: StorageContext): void {
   }
 }
 
-export function getRebuildComparisonSnapshot(ctx: StorageContext): {
+export interface RebuildComparisonSnapshot {
   active_conversations: number;
   deleted_conversations: number;
   active_messages: number;
@@ -477,49 +491,111 @@ export function getRebuildComparisonSnapshot(ctx: StorageContext): {
   people_count: number;
   person_aliases_count: number;
   people_hash: string;
-} {
-  const convs = ctx.db
-    .prepare(
-      "SELECT id, platform, account_id, external_id, is_deleted FROM conversations ORDER BY platform, account_id, external_id"
-    )
-    .all() as Array<Record<string, unknown>>;
-  const getMsgs = ctx.db.prepare(
-    "SELECT role, speaker, content_md, is_deleted FROM messages WHERE conversation_id = ? ORDER BY is_deleted ASC, seq ASC"
-  );
+}
 
-  let activeConversations = 0;
-  let deletedConversations = 0;
-  let activeMessages = 0;
-  let deletedMessages = 0;
-  const conversationHashes: Record<string, string> = {};
+/**
+ * Content-fingerprint snapshot used by rebuild verification.
+ *
+ * Hashes are computed streaming: the exact same bytes the old
+ * JSON.stringify(...) implementation hashed are fed to SHA-256 in chunks,
+ * so hash values are unchanged while memory stays flat regardless of
+ * conversation size. Rows are consumed via statement iterators instead of
+ * .all() materialisation.
+ *
+ * The whole read runs inside one SQLite read transaction (when the caller
+ * is not already in one) so the snapshot is a consistent as-of view even
+ * while the live DB keeps receiving captures/merges.
+ */
+export function getRebuildComparisonSnapshot(
+  ctx: StorageContext,
+  onProgress?: (done: number, total: number) => void
+): RebuildComparisonSnapshot {
+  const ownTransaction = !ctx.db.isTransaction;
+  if (ownTransaction) ctx.db.exec("BEGIN;");
+  try {
+    const convs = ctx.db
+      .prepare(
+        "SELECT id, platform, account_id, external_id, is_deleted FROM conversations ORDER BY id ASC"
+      )
+      .all() as Array<Record<string, unknown>>;
 
-  for (const c of convs) {
-    const isDel = Number(c.is_deleted || 0) === 1;
-    if (isDel) deletedConversations += 1;
-    else activeConversations += 1;
+    let activeConversations = 0;
+    let deletedConversations = 0;
+    let activeMessages = 0;
+    let deletedMessages = 0;
+    const conversationHashes: Record<string, string> = Object.create(null);
 
-    const msgs = getMsgs.all(Number(c.id)) as Array<Record<string, unknown>>;
-    const activeList: string[] = [];
-    const deletedList: string[] = [];
-    for (const m of msgs) {
-      const sig = `${String(m.role)}:${String(m.speaker)}:${String(m.content_md).trim()}`;
-      if (Number(m.is_deleted || 0) === 1) {
-        deletedMessages += 1;
-        deletedList.push(sig);
-      } else {
-        if (!isDel) activeMessages += 1;
-        activeList.push(sig);
+    // Single pass over messages in (conversation_id, is_deleted, seq)
+    // index order, finalising each conversation's streaming hash as its
+    // group ends. The bytes fed to SHA-256 are exactly the old
+    // JSON.stringify({is_deleted, active:[sig...], deleted:[sig...]}),
+    // so hash values are unchanged.
+    const jsonQuote = (value: string): string =>
+      /["\\\u0000-\u001f\uD800-\uDFFF]/.test(value)
+        ? JSON.stringify(value)
+        : `"${value}"`;
+    onProgress?.(0, convs.length);
+    let convIdx = 0;
+    let hash: ReturnType<typeof crypto.createHash> | null = null;
+    let inDeleted = false;
+    let firstInSection = true;
+    const beginConv = (c: Record<string, unknown>) => {
+      const isDel = Number(c.is_deleted || 0) === 1;
+      if (isDel) deletedConversations += 1;
+      else activeConversations += 1;
+      hash = crypto.createHash("sha256");
+      hash.update(`{"is_deleted":${isDel},"active":[`, "utf8");
+      inDeleted = false;
+      firstInSection = true;
+    };
+    const finishConv = (c: Record<string, unknown>) => {
+      if (!hash) beginConv(c);
+      if (!inDeleted) hash!.update('],"deleted":[', "utf8");
+      hash!.update("]}", "utf8");
+      const key = `${String(c.platform)}/${String(c.account_id)}/${String(c.external_id)}`;
+      conversationHashes[key] = hash!.digest("hex").slice(0, 24);
+      hash = null;
+      convIdx += 1;
+      if (convIdx % 100 === 0 || convIdx === convs.length) {
+        onProgress?.(convIdx, convs.length);
       }
-    }
-    const key = `${String(c.platform)}/${String(c.account_id)}/${String(c.external_id)}`;
-    conversationHashes[key] = shortHash(
-      JSON.stringify({ is_deleted: isDel, active: activeList, deleted: deletedList }),
-      24
-    );
-  }
+    };
 
-  const eventRows = ctx.db
-    .prepare(
+    const msgStmt = ctx.db.prepare(
+      `SELECT conversation_id, role, speaker, content_md, is_deleted
+       FROM messages ORDER BY conversation_id ASC, is_deleted ASC, seq ASC`
+    );
+    for (const m of msgStmt.iterate() as Iterable<Record<string, unknown>>) {
+      const msgConvId = Number(m.conversation_id);
+      // Finalise conversations with no (more) messages before this group.
+      while (convIdx < convs.length && Number(convs[convIdx].id) < msgConvId) {
+        finishConv(convs[convIdx]);
+      }
+      if (convIdx >= convs.length) break;
+      const conv = convs[convIdx];
+      // Orphan message whose conversation row is gone: never attribute it
+      // to the next conversation.
+      if (Number(conv.id) !== msgConvId) continue;
+      if (!hash) beginConv(conv);
+      const convIsDel = Number(conv.is_deleted || 0) === 1;
+      const msgDeleted = Number(m.is_deleted || 0) === 1;
+      if (msgDeleted && !inDeleted) {
+        hash!.update('],"deleted":[', "utf8");
+        inDeleted = true;
+        firstInSection = true;
+      }
+      if (msgDeleted) deletedMessages += 1;
+      else if (!convIsDel) activeMessages += 1;
+      if (!firstInSection) hash!.update(",", "utf8");
+      firstInSection = false;
+      const sig = `${String(m.role)}:${String(m.speaker)}:${String(m.content_md).trim()}`;
+      hash!.update(jsonQuote(sig), "utf8");
+    }
+    while (convIdx < convs.length) {
+      finishConv(convs[convIdx]);
+    }
+
+    const eventStmt = ctx.db.prepare(
       `SELECT e.event_type, e.occurred_at, e.recorded_at, e.last_seen_at,
               e.platform, e.account_id, COALESCE(c.external_id, '') AS external_id,
               e.conversation_title, e.role, e.speaker, e.seq,
@@ -527,46 +603,60 @@ export function getRebuildComparisonSnapshot(ctx: StorageContext): {
        FROM audit_events e
        LEFT JOIN conversations c ON c.id = e.conversation_id
        ORDER BY e.id ASC`
-    )
-    .all() as Array<Record<string, unknown>>;
-  const eventSignatures = eventRows.map((e) =>
-    JSON.stringify([
-      normalizeLoneSurrogates(String(e.event_type || "")),
-      normalizeLoneSurrogates(String(e.occurred_at || "")),
-      normalizeLoneSurrogates(String(e.recorded_at || "")),
-      normalizeLoneSurrogates(String(e.last_seen_at || "")),
-      normalizeLoneSurrogates(String(e.platform || "")),
-      normalizeLoneSurrogates(String(e.account_id || "")),
-      normalizeLoneSurrogates(String(e.external_id || "")),
-      normalizeLoneSurrogates(String(e.conversation_title || "")),
-      normalizeLoneSurrogates(String(e.role || "")),
-      normalizeLoneSurrogates(String(e.speaker || "")),
-      Number(e.seq ?? -1),
-      normalizeLoneSurrogates(String(e.content_preview || "")),
-      normalizeLoneSurrogates(String(e.previous_content || "")),
-      normalizeLoneSurrogates(String(e.new_content || "")),
-    ])
-  );
-  const eventsHash = shortHash(JSON.stringify(eventSignatures), 24);
+    );
+    // Stream JSON.stringify(eventSignatures): "[" sig0 "," sig1 ... "]"
+    // where each sig is itself a JSON string.
+    const eventsHashObj = crypto.createHash("sha256");
+    eventsHashObj.update("[", "utf8");
+    let totalEvents = 0;
+    for (const e of eventStmt.iterate() as Iterable<Record<string, unknown>>) {
+      const sig = JSON.stringify([
+        normalizeLoneSurrogates(String(e.event_type || "")),
+        normalizeLoneSurrogates(String(e.occurred_at || "")),
+        normalizeLoneSurrogates(String(e.recorded_at || "")),
+        normalizeLoneSurrogates(String(e.last_seen_at || "")),
+        normalizeLoneSurrogates(String(e.platform || "")),
+        normalizeLoneSurrogates(String(e.account_id || "")),
+        normalizeLoneSurrogates(String(e.external_id || "")),
+        normalizeLoneSurrogates(String(e.conversation_title || "")),
+        normalizeLoneSurrogates(String(e.role || "")),
+        normalizeLoneSurrogates(String(e.speaker || "")),
+        Number(e.seq ?? -1),
+        normalizeLoneSurrogates(String(e.content_preview || "")),
+        normalizeLoneSurrogates(String(e.previous_content || "")),
+        normalizeLoneSurrogates(String(e.new_content || "")),
+      ]);
+      if (totalEvents > 0) eventsHashObj.update(",", "utf8");
+      eventsHashObj.update(JSON.stringify(sig), "utf8");
+      totalEvents += 1;
+    }
+    eventsHashObj.update("]", "utf8");
+    const eventsHash = eventsHashObj.digest("hex").slice(0, 24);
 
-  const lifeStages = exportLifeStagesForMetadata(ctx);
-  const people = exportPeopleForMetadata(ctx);
-  const personAliasesCount = people.reduce((acc, p) => acc + p.aliases.length, 0);
+    const lifeStages = exportLifeStagesForMetadata(ctx);
+    const people = exportPeopleForMetadata(ctx);
+    const personAliasesCount = people.reduce((acc, p) => acc + p.aliases.length, 0);
 
-  return {
-    active_conversations: activeConversations,
-    deleted_conversations: deletedConversations,
-    active_messages: activeMessages,
-    deleted_messages: deletedMessages,
-    total_events: eventRows.length,
-    events_hash: eventsHash,
-    conversation_hashes: conversationHashes,
-    life_stages_count: lifeStages.length,
-    life_stages_hash: hashLifeStagesCanonical(lifeStages),
-    people_count: people.length,
-    person_aliases_count: personAliasesCount,
-    people_hash: hashPeopleCanonical(people),
-  };
+    const snapshot: RebuildComparisonSnapshot = {
+      active_conversations: activeConversations,
+      deleted_conversations: deletedConversations,
+      active_messages: activeMessages,
+      deleted_messages: deletedMessages,
+      total_events: totalEvents,
+      events_hash: eventsHash,
+      conversation_hashes: conversationHashes,
+      life_stages_count: lifeStages.length,
+      life_stages_hash: hashLifeStagesCanonical(lifeStages),
+      people_count: people.length,
+      person_aliases_count: personAliasesCount,
+      people_hash: hashPeopleCanonical(people),
+    };
+    if (ownTransaction) ctx.db.exec("COMMIT;");
+    return snapshot;
+  } catch (err) {
+    if (ownTransaction) rollbackQuietly(ctx.db);
+    throw err;
+  }
 }
 
 export function recordRawImport(ctx: StorageContext, rec: Omit<RawImportRecord, "id">): RawImportRecord {

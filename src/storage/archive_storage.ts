@@ -93,6 +93,7 @@ export class ArchiveStorage {
 
   private db: DatabaseSync;
   private skip_audit_log_write: boolean;
+  private skip_fts_index: boolean;
 
   constructor(options?: {
     archive_dir?: string;
@@ -105,6 +106,7 @@ export class ArchiveStorage {
     skip_audit_log_write?: boolean;
     skip_startup_integrity_check?: boolean;
     skip_user_metadata_sync?: boolean;
+    skip_fts_index?: boolean;
     read_only?: boolean;
   }) {
     this.archive_dir = path.resolve(options?.archive_dir || getDefaultArchiveDir());
@@ -115,6 +117,7 @@ export class ArchiveStorage {
     this.schema_version = ARCHIVE_SCHEMA_VERSION;
     this.is_read_only = Boolean(options?.read_only);
     this.skip_audit_log_write = this.is_read_only || Boolean(options?.skip_audit_log_write);
+    this.skip_fts_index = Boolean(options?.skip_fts_index);
 
     this.convert_images_to_webp = options?.convert_images_to_webp ?? true;
     this.keep_original_images = options?.keep_original_images ?? true;
@@ -149,7 +152,7 @@ export class ArchiveStorage {
     fs.mkdirSync(path.dirname(this.db_path), { recursive: true });
 
     this.db = new DatabaseSync(this.db_path);
-    initArchiveDb(this.db);
+    initArchiveDb(this.db, { skipFtsIndex: this.skip_fts_index });
     this.lastIntegrityCheck = options?.skip_startup_integrity_check
       ? {
           ok: true,
@@ -278,6 +281,7 @@ export class ArchiveStorage {
       db_path: this.db_path,
       save_raw_json: this.save_raw_json,
       is_read_only: this.is_read_only,
+      skip_fts_index: this.skip_fts_index,
       lastIntegrityCheck: this.lastIntegrityCheck,
       recordEvent: (e) => this.recordEvent(e),
       replaceConversationMessages: (id, a, d) => this.replaceConversationMessages(id, a, d),
@@ -1815,6 +1819,7 @@ export class ArchiveStorage {
     systemPrompt = "",
     options?: { isNew?: boolean; oldPlatform?: string; oldTitle?: string }
   ): void {
+    if (this.skip_fts_index) return;
     const safeTitle = stripSnippetSentinels(title);
     const branchTexts = branches.flatMap((b) => b.messages.map((bm) => bm.content_md));
     const assetHashes = new Set<string>();
@@ -2151,12 +2156,48 @@ export class ArchiveStorage {
     return maintenance.indexAssetRecord(this.getCtx(), rec);
   }
 
-  importRebuiltConversation(conv: Parameters<typeof maintenance.importRebuiltConversation>[1]) {
-    return maintenance.importRebuiltConversation(this.getCtx(), conv);
+  importRebuiltConversation(
+    conv: Parameters<typeof maintenance.importRebuiltConversation>[1],
+    options?: Parameters<typeof maintenance.importRebuiltConversation>[2]
+  ) {
+    return maintenance.importRebuiltConversation(this.getCtx(), conv, options);
   }
 
-  importRebuiltAuditEvents(events: PersistedAuditEvent[]) {
-    return maintenance.importRebuiltAuditEvents(this.getCtx(), events);
+  /** Batch-transaction helpers for temp rebuild DBs (see rebuild.ts). */
+  beginRebuildBatch(): void {
+    if (!this.db.isTransaction) this.db.exec("BEGIN IMMEDIATE;");
+  }
+
+  endRebuildBatch(): void {
+    if (this.db.isTransaction) this.db.exec("COMMIT;");
+  }
+
+  importRebuiltConversationInBatch(
+    conv: Parameters<typeof maintenance.importRebuiltConversation>[1]
+  ): number {
+    this.db.exec("SAVEPOINT rebuild_conv;");
+    try {
+      const id = maintenance.importRebuiltConversation(this.getCtx(), conv, {
+        manageTransaction: false,
+      });
+      this.db.exec("RELEASE rebuild_conv;");
+      return id;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK TO rebuild_conv;");
+        this.db.exec("RELEASE rebuild_conv;");
+      } catch {
+        // Outer batch rollback in caller handles catastrophic failure.
+      }
+      throw err;
+    }
+  }
+
+  importRebuiltAuditEvents(
+    events: PersistedAuditEvent[],
+    onProgress?: Parameters<typeof maintenance.importRebuiltAuditEvents>[2]
+  ) {
+    return maintenance.importRebuiltAuditEvents(this.getCtx(), events, onProgress);
   }
 
   importRebuiltUserMetadata(input: {
@@ -2174,8 +2215,10 @@ export class ArchiveStorage {
     return maintenance.exportPeopleForMetadata(this.getCtx());
   }
 
-  getRebuildComparisonSnapshot() {
-    return maintenance.getRebuildComparisonSnapshot(this.getCtx());
+  getRebuildComparisonSnapshot(
+    onProgress?: Parameters<typeof maintenance.getRebuildComparisonSnapshot>[1]
+  ) {
+    return maintenance.getRebuildComparisonSnapshot(this.getCtx(), onProgress);
   }
 
   recordRawImport(rec: Omit<RawImportRecord, "id">): RawImportRecord {

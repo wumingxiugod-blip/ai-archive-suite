@@ -694,6 +694,7 @@
             <span>重建驗證不一致審查（rebuild_verify）</span>
             <button type="button" id="btnRefreshRebuildReview" style="padding:4px 9px;font-size:11.5px;">重新檢查</button>
           </h3>
+          <div id="rebuildVerifyDetailsBox" style="font-size:12.5px;color:var(--muted);margin-bottom:10px;"></div>
           <div id="rebuildReviewBox" style="font-size:12.5px;color:var(--muted);">載入中...</div>
         </div>
 
@@ -1214,8 +1215,9 @@
     }
     // ===== Shared long-job progress (polls /api/jobs/progress?key=...) =====
     const JOB_PHASE_LABELS = {
-      assets: "索引資產", conversations: "重建對話", events: "還原事件日誌",
-      metadata: "還原使用者資料", compare: "比對一致性", done: "完成", error: "失敗"
+      "live-snapshot": "凍結當下快照", assets: "索引資產", conversations: "重建對話",
+      events: "還原事件日誌", metadata: "還原使用者資料", snapshot: "計算重建指紋",
+      "current-snapshot": "確認期間變動", compare: "比對一致性", done: "完成", error: "失敗"
     };
     function formatJobProgress(p, fallbackPhase) {
       const phase = JOB_PHASE_LABELS[p?.phase] || p?.phase || fallbackPhase || "處理中";
@@ -2955,6 +2957,62 @@
     }
     document.getElementById("btnRefreshRebuildReview").addEventListener("click", loadRebuildReview);
 
+    // Latest rebuild_verify detail: mismatches itemised, live vs rebuilt
+    // counts, period changes. Data comes from maintenance_runs.details,
+    // already carried by /api/maintenance/status latest_runs.
+    function renderRebuildVerifyDetails(run) {
+      const box = document.getElementById("rebuildVerifyDetailsBox");
+      if (!box) return;
+      if (!run) {
+        box.innerHTML = `<div style="color:var(--muted);">尚未執行過完整重建驗證。</div>`;
+        return;
+      }
+      const d = run.details || {};
+      const mismatches = Array.isArray(d.mismatches) ? d.mismatches : [];
+      const periodChanges = Array.isArray(d.period_changes) ? d.period_changes : [];
+      const live = d.live || {};
+      const rebuilt = d.rebuilt || {};
+      const rows = [
+        ["有效對話", live.active_conversations, rebuilt.active_conversations],
+        ["已刪除對話", live.deleted_conversations, rebuilt.deleted_conversations],
+        ["有效訊息", live.active_messages, rebuilt.active_messages],
+        ["已刪除訊息", live.deleted_messages, rebuilt.deleted_messages],
+        ["事件日誌", live.total_events, rebuilt.total_events],
+        ["人生階段", live.life_stages, rebuilt.life_stages],
+        ["人物", live.people, rebuilt.people],
+        ["人物別名", live.person_aliases, rebuilt.person_aliases],
+      ].filter(([, a, b]) => a !== undefined || b !== undefined);
+      const listHtml = (items, color) => items.length
+        ? `<div style="max-height:220px;overflow:auto;margin-top:6px;border:1px solid var(--border);border-radius:8px;padding:8px 10px;">
+             <ol style="margin:0;padding-left:20px;color:${color};font-size:12px;line-height:1.7;">
+               ${items.map(m => `<li>${escapeHtml(String(m))}</li>`).join("")}
+             </ol>
+           </div>`
+        : "";
+      box.innerHTML = `
+        <div style="font-weight:700;color:${run.status === "ok" ? "#86efac" : "var(--err)"};">
+          ${run.status === "ok" ? "✅" : "🔴"} ${escapeHtml(run.summary || "")}
+        </div>
+        <div style="font-size:11.5px;margin-top:3px;">
+          驗證時間：${escapeHtml(fmtTs(d.checked_at || run.ran_at))}
+          ${mismatches.length ? ` · 不一致 ${mismatches.length} 項` : ""}
+          ${periodChanges.length ? ` · 驗證期間變動 ${periodChanges.length} 項（不計不一致）` : ""}
+        </div>
+        ${rows.length ? `<table class="data-table" style="margin-top:8px;">
+          <thead><tr><th>項目</th><th>資料庫（驗證開始）</th><th>資料夾重建</th></tr></thead>
+          <tbody>${rows.map(([label, a, b]) => `
+            <tr${a !== b ? ' style="color:var(--err);"' : ""}>
+              <td>${escapeHtml(label)}</td><td>${a ?? "-"}</td><td>${b ?? "-"}</td>
+            </tr>`).join("")}
+          </tbody></table>` : ""}
+        ${mismatches.length ? `<div style="margin-top:8px;font-weight:700;">不一致明細（${mismatches.length} 項）</div>${listHtml(mismatches, "var(--err)")}` : ""}
+        ${periodChanges.length ? `<details style="margin-top:8px;">
+            <summary style="cursor:pointer;">驗證期間變動（${periodChanges.length} 項，期間擷取/合併造成，不計不一致）</summary>
+            ${listHtml(periodChanges, "var(--muted)")}
+          </details>` : ""}
+      `;
+    }
+
     // ==================== A1, A3, A4, B2, B3, P0-7: Maintenance Center ====================
     async function loadMaintenanceCenter() {
       // If a rebuild verification is already running (started before a
@@ -3026,6 +3084,8 @@
           <div style="font-size:11px;color:var(--muted);margin-top:4px;">媒體基準日：${escapeHtml(mig.baseline_date || "-")}（已過 ${mig.years_elapsed ?? 0} / ${mig.reminder_years ?? 5} 年）</div>
         </div>
       `;
+
+      renderRebuildVerifyDetails(lastRebuild);
 
       const pBox = document.getElementById("platformHealthTable");
       const plats = st.collection_health?.platforms || [];

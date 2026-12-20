@@ -23,6 +23,7 @@ export interface StorageContext {
   db_path: string;
   save_raw_json: boolean;
   is_read_only: boolean;
+  skip_fts_index?: boolean;
   lastIntegrityCheck: IntegrityCheckResult;
   recordEvent: (event: Omit<AuditEvent, "id" | "recorded_at">) => void;
   replaceConversationMessages: (
