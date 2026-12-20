@@ -1,3 +1,4 @@
+import type { JobProgressReport } from "./job_progress.ts";
 import fs from "node:fs";
 import path from "node:path";
 import { ARCHIVE_SCHEMA_VERSION } from "./schema_doc.ts";
@@ -95,10 +96,10 @@ function splitEntriesToMaxBytes(
  * (default 5 MB), automatically splits by month (`YYYY-MM.json`, and further into `-pN.json` if needed).
  * Never embeds full message text into `offline_viewer.html`.
  */
-export function writeViewerSearchShards(
+function* buildViewerSearchShards(
   storage: ArchiveStorage,
   options?: { maxShardBytes?: number }
-): ViewerShardMeta[] {
+): Generator<{ done: number; total: number }, ViewerShardMeta[], void> {
   const maxBytes = Math.max(4096, options?.maxShardBytes ?? DEFAULT_MAX_VIEWER_SHARD_BYTES);
   const indexDir = path.join(storage.archive_dir, "_viewer_index");
   fs.mkdirSync(indexDir, { recursive: true });
@@ -107,7 +108,12 @@ export function writeViewerSearchShards(
 
   const byYear = new Map<string, ViewerShardEntry[]>();
 
+  let processedConvs = 0;
   for (const c of convRows) {
+    processedConvs += 1;
+    if (processedConvs % 100 === 0 || processedConvs === convRows.length) {
+      yield { done: processedConvs, total: convRows.length };
+    }
     const folder = String(c.folder_relpath || "").replace(/\\/g, "/").replace(/^\/+/, "");
     const top = folder.split("/")[0] || "";
     if (!folder || top.startsWith("_")) continue;
@@ -215,6 +221,38 @@ export function writeViewerSearchShards(
   }
 
   return shardsMeta;
+}
+
+export function writeViewerSearchShards(
+  storage: ArchiveStorage,
+  options?: { maxShardBytes?: number }
+): ViewerShardMeta[] {
+  const gen = buildViewerSearchShards(storage, options);
+  let step = gen.next();
+  while (!step.done) step = gen.next();
+  return step.value;
+}
+
+/**
+ * Async variant that yields to the event loop between batches so the
+ * progress endpoint stays responsive during generation.
+ */
+export async function writeViewerSearchShardsAsync(
+  storage: ArchiveStorage,
+  options?: { maxShardBytes?: number; onProgress?: JobProgressReport }
+): Promise<ViewerShardMeta[]> {
+  const gen = buildViewerSearchShards(storage, options);
+  let step = gen.next();
+  while (!step.done) {
+    options?.onProgress?.({
+      phase: "建立搜尋索引",
+      done: step.value.done,
+      total: step.value.total,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    step = gen.next();
+  }
+  return step.value;
 }
 
 /**
@@ -987,6 +1025,32 @@ export function generateOfflineViewerHtml(
 `;
 
   return { html, entries_count: entries.length, generated_at: generatedAt };
+}
+
+export async function writeOfflineViewerAsync(
+  storage: ArchiveStorage,
+  options?: { maxShardBytes?: number; onProgress?: JobProgressReport }
+): Promise<OfflineViewerWriteResult> {
+  options?.onProgress?.({ phase: "建立搜尋索引", done: 0, total: 0 });
+  const shards = await writeViewerSearchShardsAsync(storage, options);
+  options?.onProgress?.({ phase: "產生離線瀏覽器頁面", done: 0, total: 0 });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const { html, entries_count, generated_at } = generateOfflineViewerHtml(storage, shards);
+  const outPath = path.join(storage.archive_dir, "offline_viewer.html");
+  const tmpPath = `${outPath}.tmp_${process.pid}`;
+  fs.mkdirSync(storage.archive_dir, { recursive: true });
+  fs.writeFileSync(tmpPath, html, "utf8");
+  fs.renameSync(tmpPath, outPath);
+  const bytes = Buffer.byteLength(html, "utf8");
+  return {
+    ok: true,
+    path: outPath,
+    entries_count,
+    bytes,
+    shards_count: shards.length,
+    shards,
+    generated_at,
+  };
 }
 
 export function writeOfflineViewer(

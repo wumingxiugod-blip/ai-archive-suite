@@ -33,7 +33,7 @@ import {
 } from "./src/runtime_check.ts";
 import { MaintenanceScheduler, MIN_COMPATIBLE_EXTENSION_VERSION } from "./src/scheduler.ts";
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
-import { writeOfflineViewer } from "./src/static_viewer.ts";
+import { writeOfflineViewerAsync } from "./src/static_viewer.ts";
 import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
 import { probeSharpAtStartup } from "./src/storage/sharp_loader.ts";
 import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
@@ -215,6 +215,17 @@ export function createApp(options?: {
     projectRoot: options?.projectRoot,
     isWriteLocked: isWriteBlocked,
   });
+  // Jobs carrying parameters must not silently join an in-flight run
+  // with different parameters; reject with 409 instead.
+  const rejectIfJobRunning = (
+    res: express.Response,
+    key: string,
+    label: string
+  ): boolean => {
+    if (!scheduler.jobs.isRunning(key)) return false;
+    res.status(409).json({ detail: `${label}正在進行中，請等它完成再試。` });
+    return true;
+  };
   const inboxWatcher = new InboxWatcher(
     storage,
     () => resolveInboxDir(storage.archive_dir, cfg.inbox_dir),
@@ -456,7 +467,9 @@ export function createApp(options?: {
   // ==================== Integrity, Backup & Maintenance (F1, F2, A1, A4, B2, B3) ====================
 
   app.get("/api/integrity", requireApiToken, async (_req, res) => {
-    const result = await checkIntegrityAsync(storage);
+    const result = await scheduler.jobs.run("integrity", "完整性校檢中", () =>
+      checkIntegrityAsync(storage)
+    );
     res.status(result.ok ? 200 : 500).json(result);
   });
 
@@ -472,11 +485,18 @@ export function createApp(options?: {
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       res.setHeader("X-Integrity-Ok", storage.lastIntegrityCheck.ok ? "true" : "false");
 
-      await streamArchiveBackupZip(storage, res, {
-        configPath,
-        encryptSensitive: Boolean(encryptSensitive && passphrase),
-        passphrase,
-      });
+      if (scheduler.jobs.isRunning("backup-zip")) {
+        res.status(409).json({ detail: "ZIP 備份正在產生中，請等它完成再試。" });
+        return;
+      }
+      await scheduler.jobs.run("backup-zip", "收集檔案清單", (report) =>
+        streamArchiveBackupZip(storage, res, {
+          configPath,
+          encryptSensitive: Boolean(encryptSensitive && passphrase),
+          passphrase,
+          onProgress: report,
+        })
+      );
       res.end();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -490,6 +510,7 @@ export function createApp(options?: {
 
   // A4: Trigger async streaming multi-location directory mirror backup
   app.post("/api/backup/run", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "backup-run", "異地備份")) return;
     try {
       const body = (req.body || {}) as {
         destinations?: string[];
@@ -518,6 +539,7 @@ export function createApp(options?: {
 
   // A4 + M6 + S2: Verify SHA-256 manifests (+ auto-repair + replica rebuild check) across all backup replicas
   app.post("/api/backup/verify", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "backup-verify", "副本校驗")) return;
     try {
       const body = (req.body || {}) as { destinations?: string[]; auto_repair?: boolean };
       const dests = Array.isArray(body.destinations)
@@ -534,6 +556,7 @@ export function createApp(options?: {
 
   // M6: Manual trigger to repair a specific backup replica from active source or sibling replicas
   app.post("/api/backup/repair", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "backup-repair", "副本修復")) return;
     try {
       const body = (req.body || {}) as { destination?: string; other_destinations?: string[] };
       const dest = String(body.destination || "").trim();
@@ -544,11 +567,14 @@ export function createApp(options?: {
       const others = Array.isArray(body.other_destinations)
         ? parsePathList(body.other_destinations)
         : cfg.backup_destinations.filter((d) => path.resolve(d) !== path.resolve(dest));
-      const result = await repairReplica(storage, dest, {
-        otherDestinations: others,
-        configPath,
-        recordRun: true,
-      });
+      const result = await scheduler.jobs.run("backup-repair", "修復損壞檔案", (report) =>
+        repairReplica(storage, dest, {
+          otherDestinations: others,
+          configPath,
+          recordRun: true,
+          onProgress: report,
+        })
+      );
       res.status(result.ok ? 200 : 207).json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
@@ -558,7 +584,9 @@ export function createApp(options?: {
   // U3: Manual trigger to scan official export _inbox/ immediately
   app.post("/api/inbox/scan", requireApiToken, async (_req, res) => {
     try {
-      const result = await inboxWatcher.scanNow();
+      const result = await scheduler.jobs.run("inbox-scan", "掃描收件匣檔案", (report) =>
+        inboxWatcher.scanNow(undefined, report)
+      );
       res.json({ status: "ok", ...result });
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
@@ -593,7 +621,8 @@ export function createApp(options?: {
     });
   });
 
-  app.post("/api/reviews/generate", requireApiToken, (req, res) => {
+  app.post("/api/reviews/generate", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "yearly-review", "年度回顧產生")) return;
     try {
       const body = (req.body || {}) as { year?: number };
       const fallbackYear = Number(todayTaipei().slice(0, 4)) - 1;
@@ -602,7 +631,10 @@ export function createApp(options?: {
         res.status(400).json({ detail: "年份格式無效" });
         return;
       }
-      const generated = writeYearlyReviewHtml(storage, yr);
+      const generated = await scheduler.jobs.run("yearly-review", "彙整年度資料", async () => {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return writeYearlyReviewHtml(storage, yr);
+      });
       storage.recordMaintenanceRun({
         task_type: "yearly_review",
         status: "ok",
@@ -631,6 +663,7 @@ export function createApp(options?: {
 
   // P3-6: Encrypted sensitive backup decrypt drill (never logs or echoes passphrase)
   app.post("/api/backup/verify-decrypt", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "decrypt-drill", "解密演練")) return;
     try {
       const body = (req.body || {}) as { destination?: string; passphrase?: string };
       const dest = String(body.destination || "").trim();
@@ -643,7 +676,9 @@ export function createApp(options?: {
         res.status(400).json({ detail: "請輸入解密密碼。" });
         return;
       }
-      const result = await verifyEncryptedBackupDecrypt(dest, pass);
+      const result = await scheduler.jobs.run("decrypt-drill", "讀取加密備份", (report) =>
+        verifyEncryptedBackupDecrypt(dest, pass, report)
+      );
       res.status(result.ok ? 200 : 400).json(result);
     } catch {
       res.status(500).json({ detail: "解密演練執行失敗。" });
@@ -651,9 +686,11 @@ export function createApp(options?: {
   });
 
   // P3-1: Generate zero-server AI_Archive/offline_viewer.html
-  app.post("/api/backup/offline-viewer", requireApiToken, (_req, res) => {
+  app.post("/api/backup/offline-viewer", requireApiToken, async (_req, res) => {
     try {
-      const result = writeOfflineViewer(storage);
+      const result = await scheduler.jobs.run("offline-viewer", "建立搜尋索引", (report) =>
+        writeOfflineViewerAsync(storage, { onProgress: report })
+      );
       res.json(result);
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
@@ -767,6 +804,18 @@ export function createApp(options?: {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
     }
   };
+  app.get("/api/maintenance/rebuild-verify/progress", requireApiToken, (_req, res) => {
+    res.json(scheduler.getRebuildVerifyProgress());
+  });
+  // Shared job progress: ?key=<job> for one job, no key for all jobs.
+  app.get("/api/jobs/progress", requireApiToken, (req, res) => {
+    const key = String(req.query.key || "").trim();
+    if (key) {
+      res.json(scheduler.jobs.get(key));
+      return;
+    }
+    res.json({ jobs: scheduler.jobs.all() });
+  });
   app.post("/api/maintenance/rebuild-verify", requireApiToken, handleRebuildVerify);
   app.post("/api/maintenance/verify-rebuild", requireApiToken, handleRebuildVerify);
 
@@ -779,6 +828,7 @@ export function createApp(options?: {
 
   // M4 + R6: Safe two-phase SHA-256 verified archive folder migration with write-lock & post-move 503 mode
   app.post("/api/archive/move", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "archive-move", "封存搬移")) return;
     const body = (req.body || {}) as { target_dir?: string };
     const targetDir = String(body.target_dir || "").trim();
     if (!targetDir) {
@@ -786,7 +836,9 @@ export function createApp(options?: {
       return;
     }
     try {
-      const result = await migrateArchiveDirectory(storage, targetDir, {
+      const result = await scheduler.jobs.run("archive-move", "列出封存檔案", (report) =>
+        migrateArchiveDirectory(storage, targetDir, {
+          onProgress: report,
         onAfterPhase1: options?.onAfterMigrationPhase1,
         onEnterWriteLock: async () => {
           migrationWriteLocked = true;
@@ -803,11 +855,12 @@ export function createApp(options?: {
         onLeaveWriteLock: () => {
           migrationWriteLocked = false;
         },
-        updateConfig: (nextArchiveDir) => {
-          cfg.archive_dir = nextArchiveDir;
-          saveConfig(cfg, configPath);
-        },
-      });
+          updateConfig: (nextArchiveDir) => {
+            cfg.archive_dir = nextArchiveDir;
+            saveConfig(cfg, configPath);
+          },
+        })
+      );
       res.json(result);
     } catch (err) {
       res.status(400).json({ detail: err instanceof Error ? err.message : String(err) });
@@ -847,6 +900,7 @@ export function createApp(options?: {
 
   // P0-7: One-click reparse from _imports_raw/ vault using latest parser
   app.post("/api/imports/raw/:id/reparse", requireApiToken, async (req, res) => {
+    if (rejectIfJobRunning(res, "import", "匯入／重解析")) return;
     const id = Number(req.params.id);
     if (!Number.isInteger(id) || id <= 0) {
       res.status(400).json({ detail: "Invalid raw import id" });
@@ -879,14 +933,16 @@ export function createApp(options?: {
       if (affectedFolders.length > 0) {
         createPreChangeSnapshot(storage.archive_dir, "reparse_vault", affectedFolders);
       }
-      const summary = await importArchiveFile(
-        storage,
-        absPath,
-        rec.original_filename,
-        platformArg,
-        rec.account_id || "default",
-        selfNames,
-        { vaultRaw: false }
+      const summary = await scheduler.jobs.run("import", "解析並匯入檔案", (report) =>
+        importArchiveFile(
+          storage,
+          absPath,
+          rec.original_filename,
+          platformArg,
+          rec.account_id || "default",
+          selfNames,
+          { vaultRaw: false, onProgress: report }
+        )
       );
       storage.updateRawImportReparsed(id, {
         platform: summary.platform,
@@ -970,10 +1026,13 @@ export function createApp(options?: {
         typeof body.enable_image_ocr === "boolean"
           ? body.enable_image_ocr
           : Boolean(cfg.enable_asset_ocr);
-      const result = await scanPendingAssetsForOcr(storage, {
-        enableImageOcr,
-        limit: typeof body.limit === "number" ? body.limit : 100,
-      });
+      const result = await scheduler.jobs.run("ocr-scan", "擷取附件文字", (report) =>
+        scanPendingAssetsForOcr(storage, {
+          enableImageOcr,
+          limit: typeof body.limit === "number" ? body.limit : 100,
+          onProgress: report,
+        })
+      );
       res.json({ status: "ok", ...result });
     } catch (err) {
       res.status(500).json({ detail: err instanceof Error ? err.message : String(err) });
@@ -984,14 +1043,16 @@ export function createApp(options?: {
   app.post("/api/embeddings/reindex", requireApiToken, async (req, res) => {
     try {
       const body = (req.body || {}) as { limit?: number };
-      const result = await reindexConversationEmbeddings(
-        storage,
-        {
-          enabled: Boolean(cfg.semantic_search_enabled),
-          endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
-          model: cfg.embedding_model || "",
-        },
-        { limit: typeof body.limit === "number" ? body.limit : 100 }
+      const result = await scheduler.jobs.run("embeddings-reindex", "建立語意索引", (report) =>
+        reindexConversationEmbeddings(
+          storage,
+          {
+            enabled: Boolean(cfg.semantic_search_enabled),
+            endpoint: cfg.embedding_endpoint || "http://127.0.0.1:11434/api/embeddings",
+            model: cfg.embedding_model || "",
+          },
+          { limit: typeof body.limit === "number" ? body.limit : 100, onProgress: report }
+        )
       );
       res.status(result.ok ? 200 : 400).json(result);
     } catch (err) {
@@ -1693,6 +1754,7 @@ export function createApp(options?: {
   });
 
   app.post("/api/import", requireApiToken, upload.single("file"), async (req, res) => {
+    if (rejectIfJobRunning(res, "import", "匯入")) return;
     const filePath = req.file?.path;
     try {
       if (!req.file || !filePath) {
@@ -1702,13 +1764,16 @@ export function createApp(options?: {
       const platform = String(req.body?.platform || "auto");
       const accountId = String(req.body?.account_id || "default");
       const selfNames = String(req.body?.self_names || "");
-      const summary = await importArchiveFile(
-        storage,
-        filePath,
-        req.file.originalname || "upload.json",
-        platform,
-        accountId,
-        selfNames
+      const summary = await scheduler.jobs.run("import", "解析並匯入檔案", (report) =>
+        importArchiveFile(
+          storage,
+          filePath,
+          req.file!.originalname || "upload.json",
+          platform,
+          accountId,
+          selfNames,
+          { onProgress: report }
+        )
       );
       res.json({ status: "ok", summary });
     } catch (err) {
@@ -1721,7 +1786,9 @@ export function createApp(options?: {
   });
 
   app.post("/api/desktop/scan", requireApiToken, async (_req, res) => {
-    const results = await watcher.scanAll();
+    const results = await scheduler.jobs.run("desktop-scan", "掃描桌面與筆記", (report) =>
+      watcher.scanAll(report)
+    );
     res.json({ status: "ok", synced: results });
   });
 
@@ -1749,16 +1816,23 @@ export function createApp(options?: {
       res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
 
-      await storage.streamCorpusJsonl(res, {
-        mode,
-        platform,
-        account_id: accountId,
-        start_date: startDate,
-        end_date: endDate,
-        life_stage_id: lifeStageId,
-        exclude_sensitive: excludeSensitive,
-        redact_privacy: redactPrivacy,
-      });
+      if (scheduler.jobs.isRunning("export-corpus")) {
+        res.status(409).json({ detail: "語料匯出正在進行中，請等它完成再試。" });
+        return;
+      }
+      await scheduler.jobs.run("export-corpus", "匯出語料", (report) =>
+        storage.streamCorpusJsonl(res, {
+          mode,
+          platform,
+          account_id: accountId,
+          start_date: startDate,
+          end_date: endDate,
+          life_stage_id: lifeStageId,
+          exclude_sensitive: excludeSensitive,
+          redact_privacy: redactPrivacy,
+          onProgress: report,
+        })
+      );
       res.end();
     } catch (err) {
       if (!res.headersSent) {

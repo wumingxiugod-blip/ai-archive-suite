@@ -17,6 +17,7 @@ import { writeOfflineViewer } from "./static_viewer.ts";
 import { ArchiveStorage, CONSISTENCY_MARKER_SQL, describeStorageError, utcNowIso } from "./storage.ts";
 import type { IntegrityCheckResult } from "./storage.ts";
 import { toTaipeiDate, todayTaipei } from "./time.ts";
+import type { JobProgressReport } from "./job_progress.ts";
 import { preserveExistingReplicaFile, pruneBackupVersions } from "./versioning.ts";
 
 export interface ManifestFileEntry {
@@ -720,6 +721,7 @@ export async function streamArchiveBackupZip(
     maxFreezeAttempts?: number;
     /** Test/extension hook: runs after files are frozen, before DB snapshot. */
     onBeforeDbSnapshot?: (attempt: number) => void | Promise<void>;
+    onProgress?: JobProgressReport;
   }
 ): Promise<StreamZipResult> {
   const tmpDir = await makeTempDirNear(storage.archive_dir, ".ai-archive-backup-");
@@ -763,6 +765,7 @@ export async function streamArchiveBackupZip(
 
     for (let attempt = 1; attempt <= maxAttempts && !frozen; attempt += 1) {
       try {
+        options?.onProgress?.({ phase: "收集檔案清單", done: 0, total: 0 });
         const markerStart = storage.getConsistencyMarker();
         const fileSources = await collectArchiveFilesAsync(storage.archive_dir);
         const sanitizedCfg = buildSanitizedConfigBuffer(options?.configPath);
@@ -872,7 +875,12 @@ export async function streamArchiveBackupZip(
     const centralRecords: Buffer[] = [];
     let offset = 0;
 
+    let zippedEntries = 0;
     for (const entry of allZipEntries) {
+      if (zippedEntries % 25 === 0) {
+        options?.onProgress?.({ phase: "打包 ZIP", done: zippedEntries, total: allZipEntries.length });
+      }
+      zippedEntries += 1;
       const nameBuf = Buffer.from(entry.relPath, "utf8");
       const localHeaderOffset = offset;
       const localHeader = buildZipLocalHeader({
@@ -979,6 +987,7 @@ export async function runDirectoryMirrorBackup(
     includeSoftwareSnapshot?: boolean;
     /** Test/extension hook: runs after copying, before the consistency gate. */
     onBeforeConsistencyGate?: () => void | Promise<void>;
+    onProgress?: JobProgressReport;
   }
 ): Promise<DirectoryBackupResult> {
   const effectiveNowMs =
@@ -1123,7 +1132,12 @@ export async function runDirectoryMirrorBackup(
     let versionedFiles = 0;
     let totalBytes = 0;
 
+    let processedSources = 0;
     for (const src of sources) {
+      if (processedSources % 25 === 0) {
+        options?.onProgress?.({ phase: "複製檔案", done: processedSources, total: sources.length });
+      }
+      processedSources += 1;
       const destPath = path.join(resolvedDest, ...src.relPath.split("/"));
       await fsp.mkdir(path.dirname(destPath), { recursive: true });
 
@@ -1273,6 +1287,7 @@ export async function runDirectoryMirrorBackup(
       }
     }
 
+    options?.onProgress?.({ phase: "一致性檢查", done: sources.length, total: sources.length });
     if (preservedDbEntry) {
       manifestFiles.unshift(preservedDbEntry);
       skippedUnchanged += 1;
@@ -1497,7 +1512,7 @@ export async function runDirectoryMirrorBackup(
  */
 export async function verifyBackupReplica(
   destinationDir: string,
-  options?: { expectedHashes?: Map<string, string> }
+  options?: { expectedHashes?: Map<string, string>; onProgress?: JobProgressReport }
 ): Promise<ReplicaVerifyResult> {
   const checkedAt = utcNowIso();
   const resolvedDest = path.resolve(String(destinationDir || "").trim());
@@ -1523,7 +1538,12 @@ export async function verifyBackupReplica(
     const corruptedFiles: Array<{ path: string; expected_sha256: string; actual_sha256: string }> = [];
     let verifiedFiles = 0;
 
+    let processedFiles = 0;
     for (const entry of files) {
+      if (processedFiles % 25 === 0) {
+        options?.onProgress?.({ phase: "校驗 SHA-256", done: processedFiles, total: files.length });
+      }
+      processedFiles += 1;
       const rel = String(entry.path || "").replace(/\\/g, "/");
       if (!rel || rel.includes("..")) continue;
       const target = path.resolve(resolvedDest, ...rel.split("/"));
@@ -1549,6 +1569,7 @@ export async function verifyBackupReplica(
       }
     }
 
+    options?.onProgress?.({ phase: "校驗 SHA-256", done: files.length, total: files.length });
     const ok = missingFiles.length === 0 && corruptedFiles.length === 0;
     return {
       ok,
@@ -1620,6 +1641,7 @@ export async function repairReplica(
     expectedHashes?: Map<string, string>;
     configPath?: string;
     recordRun?: boolean;
+    onProgress?: JobProgressReport;
   }
 ): Promise<ReplicaRepairResult> {
   const repairedAt = utcNowIso();
@@ -1684,7 +1706,10 @@ export async function repairReplica(
   const unrepairableFiles: Array<{ path: string; expected_sha256: string; reason: string }> = [];
   let manifestUpdated = false;
 
+  let processedBroken = 0;
   for (const [relPath, expectedSha] of broken.entries()) {
+    options?.onProgress?.({ phase: "修復損壞檔案", done: processedBroken, total: broken.size });
+    processedBroken += 1;
     const destPath = path.resolve(resolvedDest, ...relPath.split("/"));
     if (!destPath.startsWith(resolvedDest + path.sep)) {
       unrepairableFiles.push({ path: relPath, expected_sha256: expectedSha, reason: "路徑越界" });
@@ -1763,7 +1788,11 @@ export async function repairReplica(
     await fsp.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
   }
 
-  const postVerify = await verifyBackupReplica(resolvedDest, { expectedHashes });
+  options?.onProgress?.({ phase: "修復後重新校驗", done: broken.size, total: broken.size });
+  const postVerify = await verifyBackupReplica(resolvedDest, {
+    expectedHashes,
+    onProgress: options?.onProgress,
+  });
   const ok = postVerify.ok && unrepairableFiles.length === 0;
 
   if (options?.recordRun !== false && !storage.is_read_only) {
@@ -1801,8 +1830,10 @@ export async function repairReplica(
  */
 export async function verifyEncryptedBackupDecrypt(
   targetPathOrDir: string,
-  passphrase: string
+  passphrase: string,
+  onProgress?: JobProgressReport
 ): Promise<DecryptDrillResult> {
+  onProgress?.({ phase: "讀取加密備份", done: 0, total: 0 });
   const checkedAt = utcNowIso();
   const raw = String(targetPathOrDir || "").trim();
   if (!raw || raw.includes("\0")) {
@@ -1856,6 +1887,7 @@ export async function verifyEncryptedBackupDecrypt(
 
   try {
     const buf = await fsp.readFile(targetFile);
+    onProgress?.({ phase: "解密中", done: 0, total: 0 });
     const parsed = decryptSensitiveBundle<{
       count?: number;
       conversations?: Array<{ title?: string }>;
@@ -1956,6 +1988,7 @@ export async function migrateArchiveDirectory(
     onEnterWriteLock?: () => void | Promise<void>;
     onLeaveWriteLock?: () => void;
     onSuccessUnderLock?: (result: ArchiveMigrationResult) => void;
+    onProgress?: JobProgressReport;
   }
 ): Promise<ArchiveMigrationResult> {
   const migratedAt = utcNowIso();
@@ -2022,14 +2055,21 @@ export async function migrateArchiveDirectory(
   };
 
   // Phase 1: Bulk copy while unlocked
+  options?.onProgress?.({ phase: "列出封存檔案", done: 0, total: 0 });
   const phase1Files = await enumerateSourceFiles();
   const copiedIndex = new Map<string, { sha256: string; size_bytes: number }>();
 
+  let phase1Done = 0;
   for (const file of phase1Files) {
+    if (phase1Done % 25 === 0) {
+      options?.onProgress?.({ phase: "複製檔案（第一階段）", done: phase1Done, total: phase1Files.length });
+    }
+    phase1Done += 1;
     const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
     const res = await copyFilePreservingMetadata(file.absPath, destAbs);
     copiedIndex.set(file.relPath, res);
   }
+  options?.onProgress?.({ phase: "複製檔案（第一階段）", done: phase1Files.length, total: phase1Files.length });
 
   if (options?.onAfterPhase1) {
     await options.onAfterPhase1();
@@ -2046,7 +2086,12 @@ export async function migrateArchiveDirectory(
     const phase2Files = await enumerateSourceFiles();
     let phase2SyncedFiles = 0;
 
+    let phase2Done = 0;
     for (const file of phase2Files) {
+      if (phase2Done % 25 === 0) {
+        options?.onProgress?.({ phase: "同步差異檔案（第二階段）", done: phase2Done, total: phase2Files.length });
+      }
+      phase2Done += 1;
       const destAbs = path.join(resolvedTarget, ...file.relPath.split("/"));
       const prev = copiedIndex.get(file.relPath);
       const srcStat = await fsp.stat(file.absPath);
@@ -2064,6 +2109,7 @@ export async function migrateArchiveDirectory(
       }
     }
 
+    options?.onProgress?.({ phase: "建立資料庫快照並校檢", done: phase2Files.length, total: phase2Files.length });
     // Create a clean online snapshot of archive.db and verify its SQLite integrity
     const destDbPath = path.join(resolvedTarget, "archive.db");
     storage.createVacuumSnapshot(destDbPath);

@@ -1,3 +1,4 @@
+import type { JobProgressReport } from "./job_progress.ts";
 import { isLoopbackHttpUrl } from "./config.ts";
 import type { ArchiveStorage, ConversationSummary } from "./storage.ts";
 
@@ -131,7 +132,7 @@ export async function fetchLocalEmbedding(
 export async function reindexConversationEmbeddings(
   storage: ArchiveStorage,
   cfg: EmbeddingConfig,
-  options?: { limit?: number }
+  options?: { limit?: number; onProgress?: JobProgressReport }
 ): Promise<EmbeddingReindexResult> {
   const model = String(cfg.model || "").trim();
   if (!cfg.enabled) {
@@ -157,7 +158,11 @@ export async function reindexConversationEmbeddings(
   let skipped = 0;
   let failed = 0;
 
+  let processedTargets = 0;
+  options?.onProgress?.({ phase: "建立語意索引", done: 0, total: targets.length });
   for (const t of targets) {
+    options?.onProgress?.({ phase: "建立語意索引", done: processedTargets, total: targets.length });
+    processedTargets += 1;
     if (!t.text.trim()) {
       skipped += 1;
       continue;

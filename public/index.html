@@ -374,6 +374,12 @@
     .progress-wrap.show { display: block; }
     .progress-track { height: 8px; background: #1e293b; border-radius: 999px; overflow: hidden; margin-top: 6px; }
     .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.15s; }
+    .progress-bar.indeterminate { width: 40%; animation: job-progress-slide 1.2s ease-in-out infinite alternate; }
+    @keyframes job-progress-slide { from { margin-left: 0; } to { margin-left: 60%; } }
+    #jobProgressWrap {
+      position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 70;
+      width: min(560px, 92vw); box-shadow: 0 8px 30px rgba(0,0,0,0.45);
+    }
     .heatmap-grid {
       display: flex; flex-wrap: wrap; gap: 3px; margin-top: 8px;
     }
@@ -1033,6 +1039,23 @@
     </div>
   </div>
 
+  <!-- In-page confirm dialog (native confirm() can be silently suppressed
+       by Chrome per-tab, leaving buttons looking dead) -->
+  <div class="modal-backdrop" id="confirmDialogModal" style="z-index:80;">
+    <div class="modal" style="width:440px;" role="alertdialog" aria-modal="true" aria-labelledby="confirmDialogMessage">
+      <div id="confirmDialogMessage" style="font-size:14px;line-height:1.7;white-space:pre-wrap;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
+        <button type="button" id="confirmDialogCancel">取消</button>
+        <button type="button" class="primary" id="confirmDialogOk">確定</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="progress-wrap" id="jobProgressWrap" role="status" aria-live="polite">
+    <div style="display:flex;justify-content:space-between;gap:10px;"><span id="jobProgressText">處理中...</span><span id="jobProgressPct"></span></div>
+    <div class="progress-track"><div class="progress-bar" id="jobProgressBar"></div></div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
   <script>
@@ -1132,6 +1155,164 @@
       el.style.display = "block";
       clearTimeout(el._t);
       el._t = setTimeout(() => { el.style.display = "none"; }, 3400);
+    }
+    // In-page replacement for native confirm(): Chrome can silently
+    // suppress native dialogs for a tab ("prevent additional dialogs"),
+    // making confirm() return false with no UI and no error. This dialog
+    // is plain DOM, so it always shows. Esc / backdrop click = cancel,
+    // and focus starts on Cancel so Enter cannot confirm by accident.
+    let confirmDialogQueue = Promise.resolve();
+    function confirmDialog(message) {
+      const run = () => new Promise((resolve) => {
+        const backdrop = document.getElementById("confirmDialogModal");
+        const msgEl = document.getElementById("confirmDialogMessage");
+        const okBtn = document.getElementById("confirmDialogOk");
+        const cancelBtn = document.getElementById("confirmDialogCancel");
+        const prevFocus = document.activeElement;
+        msgEl.textContent = String(message || "");
+        backdrop.classList.add("open");
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          backdrop.classList.remove("open");
+          okBtn.removeEventListener("click", onOk);
+          cancelBtn.removeEventListener("click", onCancel);
+          backdrop.removeEventListener("mousedown", onBackdropMouseDown);
+          backdrop.removeEventListener("click", onBackdrop);
+          document.removeEventListener("keydown", onKeydown, true);
+          if (prevFocus && typeof prevFocus.focus === "function") prevFocus.focus();
+          resolve(value);
+        };
+        const onOk = () => finish(true);
+        const onCancel = () => finish(false);
+        let backdropMouseDown = false;
+        const onBackdropMouseDown = (e) => { backdropMouseDown = e.target === backdrop; };
+        const onBackdrop = (e) => {
+          if (backdropMouseDown && e.target === backdrop) finish(false);
+          backdropMouseDown = false;
+        };
+        const onKeydown = (e) => {
+          if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(false); }
+          else if (e.key === "Tab") {
+            // Keep focus inside the dialog (cancel <-> ok cycle).
+            e.preventDefault();
+            const next = document.activeElement === okBtn ? cancelBtn : okBtn;
+            next.focus();
+          }
+        };
+        okBtn.addEventListener("click", onOk);
+        cancelBtn.addEventListener("click", onCancel);
+        backdrop.addEventListener("mousedown", onBackdropMouseDown);
+        backdrop.addEventListener("click", onBackdrop);
+        document.addEventListener("keydown", onKeydown, true);
+        cancelBtn.focus();
+      });
+      const result = confirmDialogQueue.then(run, run);
+      confirmDialogQueue = result.then(() => undefined, () => undefined);
+      return result;
+    }
+    // ===== Shared long-job progress (polls /api/jobs/progress?key=...) =====
+    const JOB_PHASE_LABELS = {
+      assets: "索引資產", conversations: "重建對話", events: "還原事件日誌",
+      metadata: "還原使用者資料", compare: "比對一致性", done: "完成", error: "失敗"
+    };
+    function formatJobProgress(p, fallbackPhase) {
+      const phase = JOB_PHASE_LABELS[p?.phase] || p?.phase || fallbackPhase || "處理中";
+      const startedMs = p?.started_at ? Date.parse(p.started_at) : NaN;
+      const finishedMs = p && !p.running && p.finished_at ? Date.parse(p.finished_at) : NaN;
+      const endMs = Number.isFinite(finishedMs) ? finishedMs : Date.now();
+      const elapsed = Number.isFinite(startedMs)
+        ? Math.max(0, Math.floor((endMs - startedMs) / 1000))
+        : null;
+      const elapsedText = elapsed === null ? "" : ` · 已耗時 ${elapsed} 秒`;
+      if (p && p.total > 0) {
+        const pct = Math.min(100, Math.floor((p.done / p.total) * 100));
+        return { text: `${phase} ${p.done.toLocaleString()}/${p.total.toLocaleString()}（${pct}%）${elapsedText}`, pct };
+      }
+      return { text: `${phase}...${elapsedText}`, pct: null };
+    }
+    function renderJobProgress(p, fallbackPhase) {
+      const wrap = document.getElementById("jobProgressWrap");
+      const bar = document.getElementById("jobProgressBar");
+      const textEl = document.getElementById("jobProgressText");
+      const pctEl = document.getElementById("jobProgressPct");
+      if (!wrap || !bar || !textEl) return;
+      const { text, pct } = formatJobProgress(p, fallbackPhase);
+      wrap.classList.add("show");
+      textEl.textContent = text;
+      if (pct === null) {
+        bar.classList.add("indeterminate");
+        bar.style.width = "";
+        if (pctEl) pctEl.textContent = "";
+      } else {
+        bar.classList.remove("indeterminate");
+        bar.style.width = pct + "%";
+        if (pctEl) pctEl.textContent = pct + "%";
+      }
+    }
+    function hideJobProgress() {
+      const wrap = document.getElementById("jobProgressWrap");
+      if (wrap) wrap.classList.remove("show");
+    }
+    // Polls one job's progress, updating the shared bar and (optionally)
+    // the busy button's label. Returns a stop function.
+    const activeJobPolls = new Set();
+    function pollJobProgress(key, btn, fallbackPhase) {
+      const token = { key };
+      activeJobPolls.add(token);
+      let stopped = false;
+      let timer = null;
+      const aborter = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const origBtnText = btn ? btn.textContent : null;
+      renderJobProgress(null, fallbackPhase);
+      const tick = async () => {
+        try {
+          const r = await fetch(`/api/jobs/progress?key=${encodeURIComponent(key)}`, {
+            headers: authHeaders(),
+            signal: aborter ? aborter.signal : undefined
+          });
+          if (!r.ok || stopped) return;
+          const p = await r.json().catch(() => null);
+          // Only render a running job: a finished state here is either the
+          // previous run (stale flash) or our own completion, which the
+          // caller's toast already reports.
+          if (stopped || !p || !p.running) return;
+          renderJobProgress(p, fallbackPhase);
+          if (btn) btn.textContent = formatJobProgress(p, fallbackPhase).text;
+        } catch (_) { /* progress is best-effort */ }
+        finally {
+          if (!stopped) timer = setTimeout(tick, 1000);
+        }
+      };
+      tick();
+      return () => {
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        if (aborter) aborter.abort();
+        activeJobPolls.delete(token);
+        if (btn && origBtnText !== null && !(btn.dataset && btn.dataset.origText)) {
+          btn.textContent = origBtnText;
+        }
+        if (activeJobPolls.size === 0) hideJobProgress();
+      };
+    }
+    async function withJobProgress(key, btn, fallbackPhase, fn) {
+      const stop = pollJobProgress(key, btn, fallbackPhase);
+      try {
+        return await fn();
+      } finally {
+        stop();
+      }
+    }
+    // Elapsed-time ticker for single-query loads with no backend job.
+    function startElapsedTicker(onText, label) {
+      const started = Date.now();
+      onText(`${label}...`);
+      const timer = setInterval(() => {
+        onText(`${label}... 已耗時 ${Math.floor((Date.now() - started) / 1000)} 秒`);
+      }, 1000);
+      return () => clearInterval(timer);
     }
     function escapeHtml(s) {
       return String(s || "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -2279,6 +2460,7 @@
     async function loadAnalytics() {
       const box = document.getElementById("analyticsBox");
       if (!box) return;
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入統計中");
       try {
         const res = await fetch("/api/stats/analytics", { headers: authHeaders() });
         if (!res.ok) return;
@@ -2317,6 +2499,8 @@
         `;
       } catch (_) {
         box.textContent = "無法載入統計資料";
+      } finally {
+        stopTicker();
       }
     }
     document.getElementById("btnRefreshAnalytics").addEventListener("click", loadAnalytics);
@@ -2326,6 +2510,9 @@
 
     function dupReasonText(pair) {
       const parts = [pair.reason || "疑似重複"];
+      if (pair.subset) {
+        parts.push(`#${pair.subset.subset_id}（${pair.subset.subset_message_count} 則）全含於 #${pair.subset.superset_id}（${pair.subset.superset_message_count} 則），建議合併`);
+      }
       if (pair.title_same) parts.push("標題相同（不代表內容相同）");
       if (typeof pair.first_prompt_similarity === "number") {
         parts.push(`首則提問相似 ${Math.round(pair.first_prompt_similarity * 100)}%`);
@@ -2336,6 +2523,7 @@
     async function loadDuplicates() {
       const box = document.getElementById("duplicatesBox");
       if (!box) return;
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "偵測疑似重複中");
       try {
         const res = await fetch("/api/maintenance/duplicates?limit=30", { headers: authHeaders() });
         if (!res.ok) return;
@@ -2370,7 +2558,7 @@
           `;
           row.querySelector("button[data-compare]").addEventListener("click", () => openDuplicateCompare(a.id, b.id));
           row.querySelector("button[data-ignore]").addEventListener("click", async (e) => {
-            if (!confirm(`確定 #${a.id} 與 #${b.id} 不是重複？之後這組不會再出現在清單。`)) return;
+            if (!(await confirmDialog(`確定 #${a.id} 與 #${b.id} 不是重複？之後這組不會再出現在清單。`))) return;
             const btn = e.currentTarget;
             setBtnBusy(btn, true, "處理中...");
             try {
@@ -2403,6 +2591,8 @@
         });
       } catch (err) {
         box.innerHTML = `<span style="color:var(--err);">無法載入疑似重複對話：${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
+      } finally {
+        stopTicker();
       }
     }
 
@@ -2474,7 +2664,7 @@
         `;
         box.querySelector("button[data-cmp-close]").addEventListener("click", () => { box.innerHTML = ""; currentCompare = null; });
         box.querySelector("button[data-cmp-ignore]").addEventListener("click", async (e) => {
-          if (!confirm(`確定 #${d.a.id} 與 #${d.b.id} 不是重複？之後這組不會再出現。`)) return;
+          if (!(await confirmDialog(`確定 #${d.a.id} 與 #${d.b.id} 不是重複？之後這組不會再出現。`))) return;
           const btn = e.currentTarget; setBtnBusy(btn, true, "處理中...");
           try {
             const r = await fetch("/api/maintenance/duplicates/ignore", {
@@ -2495,7 +2685,7 @@
         });
         box.querySelector("button[data-cmp-merge]").addEventListener("click", async (e) => {
           const added = d.merge_preview ? d.merge_preview.added_count : 0;
-          if (!confirm(`確定把右邊 #${d.b.id} 合併到左邊 #${d.a.id}？將新增 ${added} 則訊息，右邊對話會被軟刪除。`)) return;
+          if (!(await confirmDialog(`確定把右邊 #${d.b.id} 合併到左邊 #${d.a.id}？將新增 ${added} 則訊息，右邊對話會被軟刪除。`))) return;
           const btn = e.currentTarget; setBtnBusy(btn, true, "合併中...");
           try {
             const r = await fetch(`/api/conversations/${d.a.id}/merge`, {
@@ -2518,8 +2708,13 @@
     // ==================== Rebuild-verify manual review ====================
     async function rerunRebuildVerifyAndRefresh() {
       showToast("正在重跑重建驗證...");
-      const res = await fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() });
-      const data = await res.json().catch(() => ({}));
+      const { res, data } = await withJobProgress("rebuild-verify", null, "重建驗證", async () => {
+        const res = await withJobProgress("rebuild-verify", btn, "重建驗證", () =>
+          fetch("/api/maintenance/rebuild-verify", { method: "POST", headers: authHeaders() })
+        );
+        const data = await res.json().catch(() => ({}));
+        return { res, data };
+      });
       if (!res.ok) showToast(data.detail || `重建驗證失敗（HTTP ${res.status}）`);
       else showToast(data.ok ? "重建驗證通過！" : `重建驗證仍有 ${(data.mismatches || []).length} 項不一致`);
       await loadRebuildReview();
@@ -2529,6 +2724,7 @@
     async function loadRebuildReview() {
       const box = document.getElementById("rebuildReviewBox");
       if (!box) return;
+      const stopTicker = startElapsedTicker((t) => { box.textContent = t; }, "載入審查明細中");
       try {
         const res = await fetch("/api/maintenance/rebuild-review", { headers: authHeaders() });
         if (!res.ok) { box.innerHTML = `<span style="color:var(--err);">無法載入審查明細（HTTP ${res.status}）</span>`; return; }
@@ -2588,7 +2784,7 @@
         box.querySelectorAll("button[data-repair-missing]").forEach(btn => {
           btn.addEventListener("click", async () => {
             const id = Number(btn.getAttribute("data-repair-missing"));
-            if (!confirm(`確定從資料庫補寫對話 #${id} 的磁碟檔？不會覆寫既有檔案。`)) return;
+            if (!(await confirmDialog(`確定從資料庫補寫對話 #${id} 的磁碟檔？不會覆寫既有檔案。`))) return;
             setBtnBusy(btn, true, "補寫中...");
             try {
               const r = await fetch("/api/maintenance/rebuild-review/repair-missing-folders", {
@@ -2606,7 +2802,7 @@
         const allBtn = box.querySelector("button[data-repair-missing-all]");
         if (allBtn) allBtn.addEventListener("click", async () => {
           const ids = Array.from(box.querySelectorAll("button[data-repair-missing]")).map(b => Number(b.getAttribute("data-repair-missing")));
-          if (!confirm(`確定補寫全部 ${ids.length} 篇缺檔對話？不會覆寫既有檔案。`)) return;
+          if (!(await confirmDialog(`確定補寫全部 ${ids.length} 篇缺檔對話？不會覆寫既有檔案。`))) return;
           setBtnBusy(allBtn, true, "補寫中...");
           try {
             const r = await fetch("/api/maintenance/rebuild-review/repair-missing-folders", {
@@ -2622,7 +2818,7 @@
         });
         const surBtn = box.querySelector("button[data-repair-surrogates]");
         if (surBtn) surBtn.addEventListener("click", async () => {
-          if (!confirm("確定對齊事件日誌的孤立代理字元？會先備份 _audit_events.jsonl（檔名含時間戳），備份失敗就不修。")) return;
+          if (!(await confirmDialog("確定對齊事件日誌的孤立代理字元？會先備份 _audit_events.jsonl（檔名含時間戳），備份失敗就不修。"))) return;
           setBtnBusy(surBtn, true, "修復中...");
           try {
             const r = await fetch("/api/maintenance/rebuild-review/repair-audit-surrogates", {
@@ -2637,6 +2833,8 @@
         });
       } catch (err) {
         box.innerHTML = `<span style="color:var(--err);">無法載入審查明細：${escapeHtml(err && err.message ? err.message : String(err))}</span>`;
+      } finally {
+        stopTicker();
       }
     }
     document.getElementById("btnRefreshRebuildReview").addEventListener("click", loadRebuildReview);
@@ -2791,11 +2989,13 @@
             repBtn.addEventListener("click", async () => {
               setBtnBusy(repBtn, true, "重解析中...");
               try {
-                const res = await fetch(`/api/imports/raw/${ri.id}/reparse`, {
-                  method: "POST",
-                  headers: authHeaders({ "Content-Type": "application/json" }),
-                  body: "{}"
-                });
+                const res = await withJobProgress("import", repBtn, "解析並匯入檔案", () =>
+                  fetch(`/api/imports/raw/${ri.id}/reparse`, {
+                    method: "POST",
+                    headers: authHeaders({ "Content-Type": "application/json" }),
+                    body: "{}"
+                  })
+                );
                 const d = await res.json();
                 if (!res.ok) { showToast(d.detail || "重解析失敗"); return; }
                 const s = d.summary || {};
@@ -2817,7 +3017,9 @@
       setBtnBusy(btn, true, "備份中...");
       try {
         showToast("正在背景串流複製至所有異地備份目標...");
-        const res = await fetch("/api/backup/run", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const res = await withJobProgress("backup-run", btn, "異地備份", () =>
+          fetch("/api/backup/run", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" })
+        );
         const data = await res.json();
         if (!res.ok) { showToast(data.detail || "異地備份失敗"); return; }
         showToast(data.ok ? "異地備份完成並已寫入 SHA-256 清單！" : "部分異地備份失敗，請查看詳情");
@@ -2830,7 +3032,9 @@
       setBtnBusy(btn, true, "校驗中...");
       try {
         showToast("正在串流校驗所有副本檔案 SHA-256（若損毀將自動嘗試修復）...");
-        const res = await fetch("/api/backup/verify", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const res = await withJobProgress("backup-verify", btn, "校驗備份副本", () =>
+          fetch("/api/backup/verify", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" })
+        );
         const data = await res.json();
         const repairedTotal = (data.repairs || []).reduce((acc, r) => acc + (r.repaired_files ? r.repaired_files.length : 0), 0);
         if (data.ok) {
@@ -2846,7 +3050,9 @@
       const btn = e.currentTarget;
       setBtnBusy(btn, true, "掃描中...");
       try {
-        const res = await fetch("/api/inbox/scan", { method: "POST", headers: authHeaders() });
+        const res = await withJobProgress("inbox-scan", btn, "掃描收件匣", () =>
+          fetch("/api/inbox/scan", { method: "POST", headers: authHeaders() })
+        );
         const d = await res.json();
         if (!res.ok) { showToast(d.detail || "掃描收件匣失敗"); return; }
         showToast(`收件匣掃描完成：匯入 ${d.imported_files?.length || 0}、去重略過 ${d.skipped_duplicates?.length || 0}、失敗 ${d.failed_files?.length || 0}`);
@@ -2952,11 +3158,13 @@
       const yr = Number(document.getElementById("reviewYearSelect").value);
       setBtnBusy(btn, true, "產生中...");
       try {
-        const res = await fetch("/api/reviews/generate", {
-          method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ year: yr })
-        });
+        const res = await withJobProgress("yearly-review", btn, "彙整年度資料", () =>
+          fetch("/api/reviews/generate", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ year: yr })
+          })
+        );
         const d = await res.json();
         if (!res.ok) { showToast(d.detail || "產生年度回顧失敗"); return; }
         showToast(`已產生 ${yr} 年度回顧：${d.rel_path}`);
@@ -2981,7 +3189,9 @@
       const btn = e.currentTarget;
       setBtnBusy(btn, true, "產生中...");
       try {
-        const res = await fetch("/api/backup/offline-viewer", { method: "POST", headers: authHeaders() });
+        const res = await withJobProgress("offline-viewer", btn, "產生離線瀏覽器", () =>
+          fetch("/api/backup/offline-viewer", { method: "POST", headers: authHeaders() })
+        );
         const d = await res.json();
         if (!res.ok) { showToast(d.detail || "產生離線瀏覽器失敗"); return; }
         showToast(`已產生 offline_viewer.html（含 ${d.entries_count} 篇索引，${formatBytes(d.bytes)}）`);
@@ -3006,11 +3216,13 @@
       const box = document.getElementById("drillResultBox");
       setBtnBusy(btn, true, "解密驗證中...");
       try {
-        const res = await fetch("/api/backup/verify-decrypt", {
-          method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ destination: dest, passphrase: pass })
-        });
+        const res = await withJobProgress("decrypt-drill", btn, "解密演練", () =>
+          fetch("/api/backup/verify-decrypt", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ destination: dest, passphrase: pass })
+          })
+        );
         const d = await res.json();
         document.getElementById("drillPassphrase").value = "";
         if (!res.ok || !d.ok) {
@@ -3027,7 +3239,9 @@
       const btn = e.currentTarget;
       setBtnBusy(btn, true, "擷取中...");
       try {
-        const res = await fetch("/api/ocr/scan", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const res = await withJobProgress("ocr-scan", btn, "擷取附件文字", () =>
+          fetch("/api/ocr/scan", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" })
+        );
         const d = await res.json();
         if (!res.ok) { showToast(d.detail || "附件文字擷取失敗"); return; }
         showToast(`附件掃描完成：掃描 ${d.scanned}、成功擷取 ${d.extracted}、略過 ${d.skipped}`);
@@ -3038,7 +3252,9 @@
       const btn = e.currentTarget;
       setBtnBusy(btn, true, "索引中...");
       try {
-        const res = await fetch("/api/embeddings/reindex", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" });
+        const res = await withJobProgress("embeddings-reindex", btn, "建立語意索引", () =>
+          fetch("/api/embeddings/reindex", { method: "POST", headers: authHeaders({ "Content-Type": "application/json" }), body: "{}" })
+        );
         const d = await res.json();
         if (!res.ok || !d.ok) { showToast(d.error || d.detail || "重建語意索引失敗"); return; }
         showToast(`語意索引完成：更新 ${d.indexed} 篇（模型 ${d.model}）`);
@@ -3069,11 +3285,13 @@
       }
       setBtnBusy(btn, true, "複製與 SHA-256 驗證中...");
       try {
-        const res = await fetch("/api/archive/move", {
-          method: "POST",
-          headers: authHeaders({ "Content-Type": "application/json" }),
-          body: JSON.stringify({ target_dir: targetDir })
-        });
+        const res = await withJobProgress("archive-move", btn, "搬移封存資料夾", () =>
+          fetch("/api/archive/move", {
+            method: "POST",
+            headers: authHeaders({ "Content-Type": "application/json" }),
+            body: JSON.stringify({ target_dir: targetDir })
+          })
+        );
         const d = await res.json();
         if (!res.ok || !d.ok) {
           box.className = "import-result err";
@@ -3178,7 +3396,9 @@
       try {
         showToast("正在串流打包完整封存 ZIP（含 Markdown、raw.json、原檔與 SHA-256 清單）...");
         const stamp = new Date().toISOString().slice(0, 10);
-        const res = await downloadWithAuth("/api/backup", `ai-archive-backup-${stamp}.zip`);
+        const res = await withJobProgress("backup-zip", btn, "打包 ZIP", () =>
+          downloadWithAuth("/api/backup", `ai-archive-backup-${stamp}.zip`)
+        );
         if (res) showToast("完整備份 ZIP 串流下載完成！");
       } finally { setBtnBusy(btn, false); }
     });
@@ -3188,7 +3408,9 @@
       setBtnBusy(btn, true, "檢查中...");
       try {
         showToast("正在背景執行緒執行 SQLite PRAGMA integrity_check...");
-        const res = await fetch("/api/integrity", { headers: authHeaders() });
+        const res = await withJobProgress("integrity", btn, "完整性校檢中", () =>
+          fetch("/api/integrity", { headers: authHeaders() })
+        );
         if (!res.ok) { showToast(`完整性檢查失敗 (HTTP ${res.status})`); return; }
         const data = await res.json();
         renderIntegrityStatus(data, data.db_size_bytes);
@@ -3233,7 +3455,9 @@
       setBtnBusy(btn, true, "掃描中...");
       try {
         showToast("正在掃描桌面端 AI 與個人筆記資料夾...");
-        const res = await fetch("/api/desktop/scan", { method: "POST", headers: authHeaders() });
+        const res = await withJobProgress("desktop-scan", btn, "掃描桌面與筆記", () =>
+          fetch("/api/desktop/scan", { method: "POST", headers: authHeaders() })
+        );
         const data = await res.json();
         loadStats(); loadConversations(false);
         const notesRes = data.synced?.notes;
@@ -3260,7 +3484,8 @@
       document.getElementById("exportModal").classList.add("open");
     });
 
-    document.getElementById("btnDoExport").addEventListener("click", async () => {
+    document.getElementById("btnDoExport").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
       const mode = document.getElementById("exportMode").value;
       const params = new URLSearchParams({
         mode,
@@ -3277,7 +3502,13 @@
         if (currentPlatform) params.set("platform", currentPlatform);
         if (currentAccount) params.set("account_id", currentAccount);
       }
-      const res = await downloadWithAuth("/api/export/corpus?" + params.toString(), mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl");
+      setBtnBusy(btn, true, "匯出中...");
+      let res;
+      try {
+        res = await withJobProgress("export-corpus", btn, "匯出語料", () =>
+          downloadWithAuth("/api/export/corpus?" + params.toString(), mode === "self_only" ? "corpus_self_only.jsonl" : "corpus_all.jsonl")
+        );
+      } finally { setBtnBusy(btn, false); }
       closeModals();
       if (res) showToast("已開始串流下載語料 JSONL！");
     });
@@ -3326,7 +3557,14 @@
           progText.textContent = pct >= 100 ? "上傳完成，正在串流解析與入庫..." : `上傳中 (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})`;
         }
       });
+      let stopImportPolling = null;
+      xhr.upload.addEventListener("load", () => {
+        // Upload done; server is parsing. Poll shared job progress and
+        // mirror it into the import progress bar.
+        stopImportPolling = pollJobProgress("import", btn, "解析並匯入檔案");
+      });
       xhr.addEventListener("load", () => {
+        if (stopImportPolling) stopImportPolling();
         setBtnBusy(btn, false);
         let data = {};
         try { data = JSON.parse(xhr.responseText || "{}"); } catch (_) {}
@@ -3344,6 +3582,7 @@
         showToast("官方備份匯入完成並已封存原檔！");
       });
       xhr.addEventListener("error", () => {
+        if (stopImportPolling) stopImportPolling();
         setBtnBusy(btn, false);
         box.className = "import-result err";
         box.textContent = "連線錯誤：無法完成檔案上傳。";

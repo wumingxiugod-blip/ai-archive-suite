@@ -43,6 +43,14 @@ export interface RebuildResult {
   ran_at: string;
 }
 
+export interface RebuildProgress {
+  phase: "assets" | "conversations" | "events" | "metadata" | "compare" | "done";
+  done: number;
+  total: number;
+}
+
+export type RebuildProgressCallback = (progress: RebuildProgress) => void;
+
 export interface RebuildVerifyResult {
   ok: boolean;
   checked_at: string;
@@ -575,8 +583,10 @@ export function rebuildDatabaseFromArchiveDir(
   options?: {
     targetDbPath?: string;
     replaceExisting?: boolean;
+    onProgress?: RebuildProgressCallback;
   }
 ): RebuildResult {
+  const onProgress = options?.onProgress;
   const ranAt = utcNowIso();
   const resolvedArchive = path.resolve(archiveDir);
   const targetDbPath = path.resolve(options?.targetDbPath || path.join(resolvedArchive, "archive.db"));
@@ -614,6 +624,7 @@ export function rebuildDatabaseFromArchiveDir(
   try {
     // 1. Re-index _assets
     const assets = scanAssetsForRebuild(path.join(resolvedArchive, "_assets"));
+    onProgress?.({ phase: "assets", done: 0, total: assets.length });
     for (const a of assets) {
       rebuiltStorage.indexAssetRecord({
         sha256: a.sha256,
@@ -633,7 +644,10 @@ export function rebuildDatabaseFromArchiveDir(
     const convDirs = discoverConversationDirs(resolvedArchive);
     const embeddedEvents: PersistedAuditEvent[] = [];
     const parseWarnings: Array<{ folder_relpath: string; warnings: string[] }> = [];
+    onProgress?.({ phase: "conversations", done: 0, total: convDirs.length });
+    let processedDirs = 0;
     for (const dir of convDirs) {
+      processedDirs += 1;
       const rawPath = path.join(dir.absDir, "raw.json");
       const mdPath = path.join(dir.absDir, "conversation.md");
       let parsed: ParsedDiskConversation | null = null;
@@ -645,29 +659,38 @@ export function rebuildDatabaseFromArchiveDir(
         }
       } catch (err) {
         errors.push(`${dir.relPath}: ${err instanceof Error ? err.message : String(err)}`);
-        continue;
+        parsed = null;
       }
 
-      if (!parsed) continue;
-      if (parsed.parse_warnings && parsed.parse_warnings.length > 0) {
-        parseWarnings.push({ folder_relpath: dir.relPath, warnings: parsed.parse_warnings });
-      }
-      rebuiltStorage.importRebuiltConversation(parsed);
-      if (parsed.events.length > 0) {
-        embeddedEvents.push(...parsed.events);
-      }
-      if (parsed.source_file === "raw.json") fromRawJson += 1;
-      else fromMarkdownFallback += 1;
+      if (parsed) {
+        if (parsed.parse_warnings && parsed.parse_warnings.length > 0) {
+          parseWarnings.push({ folder_relpath: dir.relPath, warnings: parsed.parse_warnings });
+        }
+        rebuiltStorage.importRebuiltConversation(parsed);
+        if (parsed.events.length > 0) {
+          embeddedEvents.push(...parsed.events);
+        }
+        if (parsed.source_file === "raw.json") fromRawJson += 1;
+        else fromMarkdownFallback += 1;
 
-      if (parsed.is_deleted) {
-        deletedConversationsRebuilt += 1;
-      } else {
-        conversationsRebuilt += 1;
-        messagesRebuilt += parsed.messages.length;
+        if (parsed.is_deleted) {
+          deletedConversationsRebuilt += 1;
+        } else {
+          conversationsRebuilt += 1;
+          messagesRebuilt += parsed.messages.length;
+        }
+        deletedMessagesRebuilt += parsed.deleted_messages.length;
       }
-      deletedMessagesRebuilt += parsed.deleted_messages.length;
+      if (processedDirs % 25 === 0 || processedDirs === convDirs.length) {
+        onProgress?.({
+          phase: "conversations",
+          done: processedDirs,
+          total: convDirs.length,
+        });
+      }
     }
 
+    onProgress?.({ phase: "events", done: 0, total: 0 });
     // 3. Restore audit_events from _audit_events.jsonl (preserving exact chronological order)
     //    and backfill any additional events embedded inside raw.json files if the JSONL was missing/partial.
     const jsonlEvents = readAuditEventsJsonl(resolvedArchive, errors);
@@ -689,6 +712,7 @@ export function rebuildDatabaseFromArchiveDir(
     }
     eventsRebuilt = rebuiltStorage.importRebuiltAuditEvents(mergedEvents);
 
+    onProgress?.({ phase: "metadata", done: 0, total: 0 });
     // 4. M1: Restore user manual metadata (_user_metadata/life_stages.json & people.json) preserving exact IDs
     const stagesMeta = readLifeStagesMetadataFile(resolvedArchive);
     if (stagesMeta.error) errors.push(stagesMeta.error);
@@ -852,7 +876,10 @@ function compareRebuildSnapshots(
  * A1: Scheduled / on-demand verification that rebuilds AI_Archive/ into a temporary DB
  * and compares conversation counts, message counts, audit events, user metadata, and per-conversation message hashes against live DB.
  */
-export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerifyResult {
+export function verifyArchiveRebuild(
+  liveStorage: ArchiveStorage,
+  onProgress?: RebuildProgressCallback
+): RebuildVerifyResult {
   const checkedAt = utcNowIso();
   const tmpDir = makeTempDirNearSync(liveStorage.archive_dir, ".ai-archive-rebuild-verify-");
   const tmpDbPath = path.join(tmpDir, "rebuilt.db");
@@ -861,7 +888,9 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
     const rebuildSummary = rebuildDatabaseFromArchiveDir(liveStorage.archive_dir, {
       targetDbPath: tmpDbPath,
       replaceExisting: true,
+      onProgress,
     });
+    onProgress?.({ phase: "compare", done: 0, total: 0 });
     const liveSnap = liveStorage.getRebuildComparisonSnapshot();
     const rebuiltStorage = new ArchiveStorage({
       archive_dir: liveStorage.archive_dir,
@@ -893,7 +922,8 @@ export function verifyArchiveRebuild(liveStorage: ArchiveStorage): RebuildVerify
  * do not freeze the main Express HTTP server during scheduled or manual verification.
  */
 export async function verifyArchiveRebuildAsync(
-  liveStorage: ArchiveStorage
+  liveStorage: ArchiveStorage,
+  onProgress?: RebuildProgressCallback
 ): Promise<RebuildVerifyResult> {
   const checkedAt = utcNowIso();
   const tmpDir = makeTempDirNearSync(liveStorage.archive_dir, ".ai-archive-rebuild-verify-");
@@ -904,19 +934,25 @@ export async function verifyArchiveRebuildAsync(
     const workerOut = await runWorkerTask<{
       rebuildSummary: RebuildResult;
       rebuiltSnap: ReturnType<ArchiveStorage["getRebuildComparisonSnapshot"]>;
-    }>({
-      task: "rebuild_to_temp",
-      archiveDir: liveStorage.archive_dir,
-      targetDbPath: tmpDbPath,
-    });
+    }>(
+      {
+        task: "rebuild_to_temp",
+        archiveDir: liveStorage.archive_dir,
+        targetDbPath: tmpDbPath,
+      },
+      onProgress
+    );
+    onProgress?.({ phase: "compare", done: 0, total: 0 });
     const liveSnap = liveStorage.getRebuildComparisonSnapshot();
-    return compareRebuildSnapshots(
+    const result = compareRebuildSnapshots(
       liveStorage,
       workerOut.rebuildSummary,
       liveSnap,
       workerOut.rebuiltSnap,
       checkedAt
     );
+    onProgress?.({ phase: "done", done: 1, total: 1 });
+    return result;
   } catch (err) {
     throw new Error(describeStorageError(err, `rebuild-verify 失敗（暫存位於 ${path.dirname(tmpDir)} 同磁碟）`), { cause: err });
   } finally {

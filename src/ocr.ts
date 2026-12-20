@@ -1,3 +1,4 @@
+import type { JobProgressReport } from "./job_progress.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -152,7 +153,7 @@ export async function extractAssetText(
  */
 export async function scanPendingAssetsForOcr(
   storage: ArchiveStorage,
-  options?: { enableImageOcr?: boolean; limit?: number }
+  options?: { enableImageOcr?: boolean; limit?: number; onProgress?: JobProgressReport }
 ): Promise<OcrScanSummary> {
   const enableImageOcr = Boolean(options?.enableImageOcr);
   const limit = Math.max(1, Math.min(500, options?.limit ?? 100));
@@ -165,8 +166,10 @@ export async function scanPendingAssetsForOcr(
     enable_image_ocr: enableImageOcr,
   };
 
+  options?.onProgress?.({ phase: "擷取附件文字", done: 0, total: pending.length });
   for (const asset of pending) {
     summary.scanned += 1;
+    options?.onProgress?.({ phase: "擷取附件文字", done: summary.scanned - 1, total: pending.length });
     const absPath = path.resolve(storage.archive_dir, ...String(asset.relpath || "").split("/"));
     if (!isPathInsideDir(storage.assets_dir, absPath)) {
       storage.updateAssetOcr(asset.sha256, "", "failed");

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { importArchiveFile } from "./importers.ts";
+import type { JobProgressReport } from "./job_progress.ts";
 import { ArchiveStorage, sanitizeAccountId, utcNowIso } from "./storage.ts";
 
 export const INBOX_SUPPORTED_EXTS = new Set([".zip", ".json", ".txt", ".html", ".htm", ".ics"]);
@@ -104,6 +105,7 @@ export async function scanInboxOnce(
     settleMs?: number;
     nowMs?: number;
     sizeTracker?: Map<string, InboxTrackedFile>;
+    onProgress?: JobProgressReport;
   }
 ): Promise<InboxScanResult> {
   const resolvedInbox = path.resolve(inboxDir);
@@ -169,7 +171,13 @@ export async function scanInboxOnce(
     }
   }
 
+  options?.onProgress?.({ phase: "掃描收件匣檔案", done: 0, total: candidates.length });
   for (const item of candidates) {
+    options?.onProgress?.({
+      phase: `處理 ${item.filename}`,
+      done: result.scanned_files,
+      total: candidates.length,
+    });
     result.scanned_files += 1;
     let st: fs.Stats;
     try {
@@ -319,7 +327,7 @@ export class InboxWatcher {
     }
   }
 
-  async scanNow(nowMs?: number): Promise<InboxScanResult> {
+  async scanNow(nowMs?: number, onProgress?: JobProgressReport): Promise<InboxScanResult> {
     if (this.activeScan || this.isPaused?.()) {
       return {
         inbox_dir: this.getInboxDir(),
@@ -336,6 +344,7 @@ export class InboxWatcher {
         settleMs: this.getSettleMs(),
         nowMs,
         sizeTracker: this.tracker,
+        onProgress,
       });
     })();
     this.activeScan = run.finally(() => {

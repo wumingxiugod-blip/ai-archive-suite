@@ -1,6 +1,7 @@
 import { once } from "node:events";
 import type { Writable } from "node:stream";
 import { redactPrivacyText } from "../detectors.ts";
+import type { JobProgressReport } from "../job_progress.ts";
 import {
   isTimestampInTaipeiRange,
   isValidDateString,
@@ -191,6 +192,7 @@ ctx: StorageContext,
     life_stage_id?: number;
     exclude_sensitive?: boolean;
     redact_privacy?: boolean;
+    onProgress?: JobProgressReport;
   }
 ): Promise<{ filename: string; recordCount: number; excludedSensitiveCount: number }> {
   const mode = options?.mode === "self_only" ? "self_only" : "all";
@@ -233,7 +235,16 @@ ctx: StorageContext,
   const personPlaceholders = new Map<string, string>();
   const stages = ctx.listLifeStages();
 
+  const totalConvs = Number(
+    (
+      ctx.db
+        .prepare(`SELECT COUNT(*) AS n FROM conversations WHERE ${clauses.join(" AND ")}`)
+        .get(...params) as Record<string, unknown>
+    )?.n || 0
+  );
+  options?.onProgress?.({ phase: "匯出語料", done: 0, total: totalConvs });
   let offset = 0;
+  let processedConvs = 0;
   let recordCount = 0;
   let excludedSensitiveCount = 0;
 
@@ -264,6 +275,8 @@ ctx: StorageContext,
       }
     }
 
+    processedConvs += convBatch.length;
+    options?.onProgress?.({ phase: "匯出語料", done: processedConvs, total: totalConvs });
     if (convBatch.length < pageSize) break;
     offset += convBatch.length;
     // Yield to event loop between batches so /api/health stays responsive
@@ -646,12 +659,26 @@ export function linkRelatedConversations(ctx: StorageContext, idA: number, idB: 
   return { id_a: idA, id_b: idB, related_a: listA, related_b: listB };
 }
 
+export interface DuplicateSubsetInfo {
+  subset_id: number;
+  superset_id: number;
+  subset_message_count: number;
+  superset_message_count: number;
+}
+
 export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit = 40): Array<{
   reason: string;
   /** Legacy field: first-prompt similarity (NOT whole-content similarity). */
   similarity: number;
   title_same: boolean;
   first_prompt_similarity: number | null;
+  /**
+   * Set when one conversation's messages are entirely contained in the
+   * other (msg_hash multiset subset), e.g. a resumed Codex session whose
+   * new rollout file replayed the old history. Detection only — merging
+   * stays a manual decision in the review UI.
+   */
+  subset: DuplicateSubsetInfo | null;
   conversations: Array<{
     id: number;
     platform: string;
@@ -722,6 +749,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     similarity: number;
     title_same: boolean;
     first_prompt_similarity: number | null;
+    subset: DuplicateSubsetInfo | null;
     conversations: Array<{
       id: number;
       platform: string;
@@ -735,9 +763,82 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
   const seenPairs = new Set<string>();
   const ignoredPairs = listIgnoredDuplicatePairs(ctx);
 
-  for (let i = 0; i < items.length && results.length < limit; i += 1) {
+  // msg_hash multisets, loaded lazily only for candidate pairs and cached
+  // per conversation so repeated pairings (one long session vs many short
+  // ones) do not re-query.
+  const hashMultisets = new Map<
+    number,
+    { counts: Map<string, number>; total: number; unhashed: number }
+  >();
+  const hashStmt = ctx.db.prepare(
+    `SELECT msg_hash, COUNT(*) AS n FROM messages
+     WHERE conversation_id = ? AND is_deleted = 0
+     GROUP BY msg_hash`
+  );
+  const loadHashMultiset = (convId: number) => {
+    let entry = hashMultisets.get(convId);
+    if (entry) return entry;
+    const counts = new Map<string, number>();
+    let total = 0;
+    let unhashed = 0;
+    const rows = hashStmt.all(convId) as Array<Record<string, unknown>>;
+    for (const r of rows) {
+      const n = Number(r.n || 0);
+      const hash = String(r.msg_hash || "");
+      if (!hash) {
+        unhashed += n;
+        continue;
+      }
+      counts.set(hash, n);
+      total += n;
+    }
+    entry = { counts, total, unhashed };
+    hashMultisets.set(convId, entry);
+    return entry;
+  };
+  const isSubsetOf = (
+    small: { counts: Map<string, number>; total: number; unhashed: number },
+    big: { counts: Map<string, number>; total: number; unhashed: number }
+  ): boolean => {
+    // Messages without a hash cannot be proven contained; never guess.
+    if (small.unhashed > 0) return false;
+    if (small.total === 0 || small.total > big.total) return false;
+    for (const [hash, n] of small.counts) {
+      if ((big.counts.get(hash) || 0) < n) return false;
+    }
+    return true;
+  };
+  const detectSubset = (
+    a: (typeof items)[number],
+    b: (typeof items)[number]
+  ): DuplicateSubsetInfo | null => {
+    const ha = loadHashMultiset(a.id);
+    const hb = loadHashMultiset(b.id);
+    if (ha.total === 0 || hb.total === 0) return null;
+    if (isSubsetOf(ha, hb) && (ha.total < hb.total || a.id < b.id)) {
+      return {
+        subset_id: a.id,
+        superset_id: b.id,
+        subset_message_count: ha.total,
+        superset_message_count: hb.total,
+      };
+    }
+    if (isSubsetOf(hb, ha)) {
+      return {
+        subset_id: b.id,
+        superset_id: a.id,
+        subset_message_count: hb.total,
+        superset_message_count: ha.total,
+      };
+    }
+    return null;
+  };
+
+  // Collect every candidate before applying `limit` so subset pairs can be
+  // sorted to the front instead of being crowded out by title collisions.
+  for (let i = 0; i < items.length; i += 1) {
     const a = items[i];
-    for (let j = i + 1; j < items.length && results.length < limit; j += 1) {
+    for (let j = i + 1; j < items.length; j += 1) {
       const b = items[j];
       const pairKey = `${Math.min(a.id, b.id)}:${Math.max(a.id, b.id)}`;
       if (seenPairs.has(pairKey)) continue;
@@ -763,37 +864,45 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       }
       if (reason) {
         seenPairs.add(pairKey);
+        const subset = detectSubset(a, b);
+        if (subset) {
+          reason =
+            subset.subset_message_count === subset.superset_message_count
+              ? "子集重複（內容完全相同）"
+              : "子集重複";
+        }
+        // Order subset pairs superset-first so the compare view's
+        // "merge right into left" adds 0 messages.
+        const ordered =
+          subset && subset.superset_id === b.id ? [b, a] : [a, b];
         results.push({
           reason,
           similarity: sim,
           title_same: titleSame,
           first_prompt_similarity: promptSim,
-          conversations: [
-            {
-              id: a.id,
-              platform: a.platform,
-              account_id: a.account_id,
-              title: a.title,
-              message_count: a.message_count,
-              created_at: a.created_at,
-              updated_at: a.updated_at,
-            },
-            {
-              id: b.id,
-              platform: b.platform,
-              account_id: b.account_id,
-              title: b.title,
-              message_count: b.message_count,
-              created_at: b.created_at,
-              updated_at: b.updated_at,
-            },
-          ],
+          subset,
+          conversations: ordered.map((c) => ({
+            id: c.id,
+            platform: c.platform,
+            account_id: c.account_id,
+            title: c.title,
+            message_count: c.message_count,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+          })),
         });
       }
     }
   }
 
-  return results.sort((x, y) => Number(y.title_same) - Number(x.title_same) || y.similarity - x.similarity);
+  return results
+    .sort(
+      (x, y) =>
+        Number(Boolean(y.subset)) - Number(Boolean(x.subset)) ||
+        Number(y.title_same) - Number(x.title_same) ||
+        y.similarity - x.similarity
+    )
+    .slice(0, Math.max(0, limit));
 }
 
 // ==================== P3-2: Asset Text / OCR Indexing ====================

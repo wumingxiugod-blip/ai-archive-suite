@@ -1,3 +1,4 @@
+import type { JobProgressReport } from "./job_progress.ts";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -3290,8 +3291,9 @@ export async function importArchiveFile(
   platformHint = "auto",
   accountId = "default",
   selfNamesRaw = "",
-  options?: { vaultRaw?: boolean }
+  options?: { vaultRaw?: boolean; onProgress?: JobProgressReport }
 ): Promise<ImportSummary> {
+  options?.onProgress?.({ phase: "解析並匯入檔案", done: 0, total: 0 });
   const filename = originalFilename || path.basename(filePath);
   const nameLower = filename.toLowerCase();
   const acct = sanitizeAccountId(accountId);
@@ -3390,7 +3392,16 @@ export async function importArchiveFile(
           : undefined;
 
         let jsonEntryIdx = 0;
+        let processedEntries = 0;
         for (const entry of entries) {
+          processedEntries += 1;
+          if (processedEntries % 10 === 0 || processedEntries === entries.length) {
+            options?.onProgress?.({
+              phase: "解析 ZIP 內的檔案",
+              done: processedEntries,
+              total: entries.length,
+            });
+          }
           const base = path.posix.basename(entry.entryName);
           const low = entry.entryName.toLowerCase();
           if (!low.endsWith(".json") || base.startsWith(".")) continue;

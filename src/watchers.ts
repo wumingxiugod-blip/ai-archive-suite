@@ -4,6 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import AdmZip from "adm-zip";
 import { ArchiveStorage, shortHash } from "./storage.ts";
+import type { JobProgressReport } from "./job_progress.ts";
 import type { MessageInput } from "./storage.ts";
 
 function decodeXmlEntities(str: string): string {
@@ -847,6 +848,73 @@ export async function scanAntigravity(
   return out;
 }
 
+// Codex injects system context as leading "user" messages in every rollout
+// (<environment_context>, AGENTS.md instructions, ...). Using the first one
+// as the conversation title makes every Codex conversation share the same
+// title, so title extraction must skip injected blocks and use the first
+// real user prompt.
+const CODEX_INJECTED_BLOCK_TAGS = [
+  "environment_context",
+  "user_instructions",
+  "system_instructions",
+  "developer_instructions",
+  "permissions_instructions",
+  "collaboration_mode",
+  "skills_instructions",
+  "apps_instructions",
+  "plugins_instructions",
+  "instructions",
+];
+const CODEX_INJECTED_OPEN_RES = CODEX_INJECTED_BLOCK_TAGS.map((tag) => ({
+  tag,
+  open: new RegExp(`^<${tag}(?:\\s[^>]*)?>`, "i"),
+}));
+
+/**
+ * Strips leading injected-context blocks from a Codex user message and
+ * returns the remaining real prompt text ("" when the message is purely
+ * injected context). Block matching counts nesting depth so a literal
+ * closing tag inside the injected text cannot end the block early.
+ */
+export function stripCodexInjectedContext(text: string): string {
+  let rest = String(text || "").trim();
+  for (;;) {
+    const before = rest;
+    // "# AGENTS.md instructions for <path>" header: only strip when it
+    // really is the injected header (has "for <path>" or is followed by
+    // an <INSTRUCTIONS> block), never a user's own sentence.
+    rest = rest
+      .replace(/^#\s*AGENTS\.md instructions for [^\n]*\n?/i, "")
+      .replace(/^AGENTS\.md instructions for [^\n]*\n?/i, "")
+      .replace(/^#?\s*AGENTS\.md instructions[^\n]*\n(?=\s*<INSTRUCTIONS>)/i, "")
+      .trimStart();
+    for (const { tag, open } of CODEX_INJECTED_OPEN_RES) {
+      const openMatch = open.exec(rest);
+      if (!openMatch) continue;
+      const tokenRe = new RegExp(`<${tag}(?:\\s[^>]*)?>|</${tag}>`, "gi");
+      tokenRe.lastIndex = openMatch[0].length;
+      let depth = 1;
+      let endIndex = -1;
+      let m: RegExpExecArray | null;
+      while ((m = tokenRe.exec(rest)) !== null) {
+        if (m[0].startsWith("</")) {
+          depth -= 1;
+          if (depth === 0) {
+            endIndex = tokenRe.lastIndex;
+            break;
+          }
+        } else {
+          depth += 1;
+        }
+      }
+      if (endIndex === -1) return ""; // unclosed injected block
+      rest = rest.slice(endIndex).trimStart();
+    }
+    if (rest === before) break;
+  }
+  return rest.trim();
+}
+
 export async function scanCodex(
   storage: ArchiveStorage,
   customPath?: string,
@@ -925,7 +993,10 @@ export async function scanCodex(
 
           if (text) {
             if (rawRole === "user" && !firstPrompt) {
-              firstPrompt = text.split(/\r?\n/)[0].slice(0, 60);
+              const realPrompt = stripCodexInjectedContext(text);
+              if (realPrompt) {
+                firstPrompt = realPrompt.split(/\r?\n/)[0].slice(0, 60);
+              }
             }
             messages.push({
               role: rawRole,
@@ -1103,26 +1174,34 @@ export class DesktopWatcherManager {
     }
   }
 
-  async scanAll(): Promise<Record<string, WatcherScanResult>> {
+  async scanAll(onProgress?: JobProgressReport): Promise<Record<string, WatcherScanResult>> {
     if (this.isPaused?.()) return {};
     if (this.activeScan) return this.activeScan;
-    this.activeScan = this.runScanAll().finally(() => {
+    this.activeScan = this.runScanAll(onProgress).finally(() => {
       this.activeScan = null;
     });
     return this.activeScan;
   }
 
-  private async runScanAll(): Promise<Record<string, WatcherScanResult>> {
+  private async runScanAll(
+    onProgress?: JobProgressReport
+  ): Promise<Record<string, WatcherScanResult>> {
     const dp = this.config.desktop_paths || { cursor: "", antigravity: "", codex: "", vscode_copilot: "" };
     const notesDirs = this.config.notes_watch_dirs || [];
-    const notesRes = await scanNotesDirectoriesDetailed(this.storage, notesDirs, this.stampCache);
-    const results: Record<string, WatcherScanResult> = {
-      cursor: await scanCursor(this.storage, dp.cursor || undefined, this.stampCache),
-      antigravity: await scanAntigravity(this.storage, dp.antigravity || undefined, this.stampCache),
-      codex: await scanCodex(this.storage, dp.codex || undefined, this.stampCache),
-      copilot: await scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined, this.stampCache),
-      notes: notesRes,
-    };
+    const steps: Array<[string, string, () => Promise<WatcherScanResult>]> = [
+      ["notes", "筆記", () => scanNotesDirectoriesDetailed(this.storage, notesDirs, this.stampCache)],
+      ["cursor", "Cursor", () => scanCursor(this.storage, dp.cursor || undefined, this.stampCache)],
+      ["antigravity", "Antigravity", () => scanAntigravity(this.storage, dp.antigravity || undefined, this.stampCache)],
+      ["codex", "Codex", () => scanCodex(this.storage, dp.codex || undefined, this.stampCache)],
+      ["copilot", "VS Code Copilot", () => scanVsCodeCopilot(this.storage, dp.vscode_copilot || undefined, this.stampCache)],
+    ];
+    const results: Record<string, WatcherScanResult> = {};
+    for (let i = 0; i < steps.length; i += 1) {
+      const [key, label, run] = steps[i];
+      onProgress?.({ phase: `掃描 ${label}`, done: i, total: steps.length });
+      results[key] = await run();
+    }
+    onProgress?.({ phase: "掃描完成", done: steps.length, total: steps.length });
     const total = Object.values(results).reduce((a, b) => a + b.created + b.updated, 0);
     if (total > 0) {
       console.log("[AI Archive] 桌面／筆記監控同步完成：", results);

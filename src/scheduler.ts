@@ -21,8 +21,10 @@ import {
   verifyArchiveRebuildAsync,
   verifyReplicaRebuild,
 } from "./rebuild.ts";
-import type { RebuildVerifyResult, ReplicaRebuildVerifyResult } from "./rebuild.ts";
+import type { RebuildProgress, RebuildVerifyResult, ReplicaRebuildVerifyResult } from "./rebuild.ts";
 import { ArchiveStorage, utcNowIso } from "./storage.ts";
+import { JobProgressRegistry } from "./job_progress.ts";
+import type { JobProgress, JobProgressReport } from "./job_progress.ts";
 import { getSharpLoadError, isSharpUnavailable } from "./storage/sharp_loader.ts";
 import type { ExportReminderItem, MaintenanceRunRecord, PlatformHealthItem } from "./storage.ts";
 import { parseTimestampMs, todayTaipei } from "./time.ts";
@@ -207,7 +209,8 @@ export class MaintenanceScheduler {
   private inboxTracker = new Map<string, InboxTrackedFile>();
   private projectRoot: string;
   private isWriteLocked?: () => boolean;
-
+  /** Shared progress registry for every long-running dashboard job. */
+  readonly jobs = new JobProgressRegistry();
   constructor(
     storage: ArchiveStorage,
     getConfig: () => AppConfig,
@@ -228,6 +231,23 @@ export class MaintenanceScheduler {
     nowMs?: number;
     includeSoftwareSnapshot?: boolean;
   }): Promise<{ ok: boolean; results: DirectoryBackupResult[]; heartbeat_sent: boolean; ran_at: string }> {
+    return this.jobs.run("backup-run", "準備備份", (report) =>
+      this.runMultiLocationBackupInner(options, report)
+    );
+  }
+
+  private async runMultiLocationBackupInner(
+    options:
+      | {
+          destinations?: string[];
+          encryptSensitive?: boolean;
+          passphrase?: string;
+          nowMs?: number;
+          includeSoftwareSnapshot?: boolean;
+        }
+      | undefined,
+    report: JobProgressReport
+  ): Promise<{ ok: boolean; results: DirectoryBackupResult[]; heartbeat_sent: boolean; ran_at: string }> {
     const cfg = this.getConfig();
     const dests = (options?.destinations ?? cfg.backup_destinations ?? []).filter(Boolean);
     const ranAt = options?.nowMs
@@ -242,8 +262,14 @@ export class MaintenanceScheduler {
     const passphrase = options?.passphrase || process.env.ARCHIVE_BACKUP_PASSPHRASE || "";
     const results: DirectoryBackupResult[] = [];
 
-    for (const dest of dests) {
+    for (let destIdx = 0; destIdx < dests.length; destIdx += 1) {
+      const dest = dests[destIdx];
       const res = await runDirectoryMirrorBackup(this.storage, dest, {
+        onProgress: (u) =>
+          report({
+            ...u,
+            phase: `備份目標 ${destIdx + 1}/${dests.length}：${u.phase || "複製檔案"}`,
+          }),
         configPath: this.configPath,
         encryptSensitive: Boolean(encryptSensitive && passphrase),
         passphrase,
@@ -309,6 +335,22 @@ export class MaintenanceScheduler {
     rebuild_results: ReplicaRebuildVerifyResult[];
     checked_at: string;
   }> {
+    return this.jobs.run("backup-verify", "校驗備份副本", (report) =>
+      this.verifyAllReplicasInner(destinations, options, report)
+    );
+  }
+
+  private async verifyAllReplicasInner(
+    destinations: string[] | undefined,
+    options: { autoRepair?: boolean; verifyRebuild?: boolean } | undefined,
+    report: JobProgressReport
+  ): Promise<{
+    ok: boolean;
+    results: ReplicaVerifyResult[];
+    repairs: ReplicaRepairResult[];
+    rebuild_results: ReplicaRebuildVerifyResult[];
+    checked_at: string;
+  }> {
     const cfg = this.getConfig();
     const dests = (destinations ?? cfg.backup_destinations ?? []).filter(Boolean);
     const checkedAt = utcNowIso();
@@ -324,8 +366,17 @@ export class MaintenanceScheduler {
     const repairs: ReplicaRepairResult[] = [];
     const rebuildResults: ReplicaRebuildVerifyResult[] = [];
 
-    for (const dest of dests) {
-      let verifyRes = await verifyBackupReplica(dest, { expectedHashes });
+    for (let destIdx = 0; destIdx < dests.length; destIdx += 1) {
+      const dest = dests[destIdx];
+      const destReport: JobProgressReport = (u) =>
+        report({
+          ...u,
+          phase: `副本 ${destIdx + 1}/${dests.length}：${u.phase || "校驗 SHA-256"}`,
+        });
+      let verifyRes = await verifyBackupReplica(dest, {
+        expectedHashes,
+        onProgress: destReport,
+      });
 
       // M6: Automatically repair missing or corrupted files without waiting for user action
       if (
@@ -340,6 +391,7 @@ export class MaintenanceScheduler {
           expectedHashes,
           configPath: this.configPath,
           recordRun: true,
+          onProgress: destReport,
         });
         repairs.push(repairRes);
         verifyRes = repairRes.post_verify;
@@ -349,6 +401,7 @@ export class MaintenanceScheduler {
 
       // S2: Read-only rebuild verification on each replica with a manifest
       if (doRebuildCheck && verifyRes.manifest_found) {
+        destReport({ phase: "副本重建驗證", done: 0, total: 0 });
         rebuildResults.push(verifyReplicaRebuild(dest));
       }
     }
@@ -415,10 +468,17 @@ export class MaintenanceScheduler {
     return verifyArchiveRebuild(this.storage);
   }
 
-  async runRebuildVerificationAsync(): Promise<RebuildVerifyResult> {
-    return verifyArchiveRebuildAsync(this.storage);
+  getRebuildVerifyProgress(): JobProgress {
+    return this.jobs.get("rebuild-verify");
   }
 
+  async runRebuildVerificationAsync(): Promise<RebuildVerifyResult> {
+    return this.jobs.run("rebuild-verify", "assets", (report) =>
+      verifyArchiveRebuildAsync(this.storage, (progress) =>
+        report({ phase: progress.phase, done: progress.done, total: progress.total })
+      )
+    );
+  }
   getMaintenanceStatus(nowMs: number = Date.now()): MaintenanceStatus {
     const cfg = this.getConfig();
     const checkedAt = utcNowIso();

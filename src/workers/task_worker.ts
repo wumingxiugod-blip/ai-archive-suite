@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
 import { rebuildDatabaseFromArchiveDir } from "../rebuild.ts";
-import type { RebuildResult } from "../rebuild.ts";
+import type { RebuildProgress, RebuildProgressCallback, RebuildResult } from "../rebuild.ts";
 import { ArchiveStorage, utcNowIso } from "../storage.ts";
 import type { IntegrityCheckResult } from "../storage.ts";
 
@@ -57,13 +57,17 @@ function runIntegrityCheckReadOnly(dbPath: string): IntegrityCheckResult {
   }
 }
 
-function executeTaskLocally(payload: WorkerTaskPayload): RebuildWorkerResult | IntegrityCheckResult {
+function executeTaskLocally(
+  payload: WorkerTaskPayload,
+  onProgress?: RebuildProgressCallback
+): RebuildWorkerResult | IntegrityCheckResult {
   if (payload.task === "integrity_check") {
     return runIntegrityCheckReadOnly(payload.dbPath);
   }
   const rebuildSummary = rebuildDatabaseFromArchiveDir(payload.archiveDir, {
     targetDbPath: payload.targetDbPath,
     replaceExisting: true,
+    onProgress,
   });
   const rebuiltStorage = new ArchiveStorage({
     archive_dir: payload.archiveDir,
@@ -82,7 +86,9 @@ function executeTaskLocally(payload: WorkerTaskPayload): RebuildWorkerResult | I
 
 if (!isMainThread && parentPort && workerData) {
   try {
-    const result = executeTaskLocally(workerData as WorkerTaskPayload);
+    const result = executeTaskLocally(workerData as WorkerTaskPayload, (progress) => {
+      parentPort?.postMessage({ type: "progress", progress });
+    });
     parentPort.postMessage({ ok: true, result });
   } catch (err) {
     parentPort.postMessage({
@@ -97,7 +103,10 @@ if (!isMainThread && parentPort && workerData) {
  * remains responsive. Automatically falls back to a deferred local run if worker_threads cannot load
  * TypeScript in the current runtime environment.
  */
-export function runWorkerTask<T>(payload: WorkerTaskPayload): Promise<T> {
+export function runWorkerTask<T>(
+  payload: WorkerTaskPayload,
+  onProgress?: RebuildProgressCallback
+): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
     let worker: Worker;
@@ -109,7 +118,7 @@ export function runWorkerTask<T>(payload: WorkerTaskPayload): Promise<T> {
     } catch {
       setImmediate(() => {
         try {
-          resolve(executeTaskLocally(payload) as T);
+          resolve(executeTaskLocally(payload, onProgress) as T);
         } catch (err) {
           reject(err);
         }
@@ -117,15 +126,32 @@ export function runWorkerTask<T>(payload: WorkerTaskPayload): Promise<T> {
       return;
     }
 
-    worker.once("message", (msg: { ok?: boolean; result?: T; error?: string }) => {
-      if (settled) return;
-      settled = true;
-      if (msg && msg.ok) {
-        resolve(msg.result as T);
-      } else {
-        reject(new Error(msg?.error || "Worker task failed"));
+    worker.on(
+      "message",
+      (msg: {
+        type?: string;
+        progress?: RebuildProgress;
+        ok?: boolean;
+        result?: T;
+        error?: string;
+      }) => {
+        if (settled) return;
+        if (msg && msg.type === "progress" && msg.progress) {
+          try {
+            onProgress?.(msg.progress);
+          } catch {
+            // Progress reporting must never break the task itself.
+          }
+          return;
+        }
+        settled = true;
+        if (msg && msg.ok) {
+          resolve(msg.result as T);
+        } else {
+          reject(new Error(msg?.error || "Worker task failed"));
+        }
       }
-    });
+    );
 
     worker.once("error", () => {
       if (settled) return;
@@ -133,7 +159,7 @@ export function runWorkerTask<T>(payload: WorkerTaskPayload): Promise<T> {
       // Fallback safely if the runtime loader inside worker_threads cannot execute .ts directly
       setImmediate(() => {
         try {
-          resolve(executeTaskLocally(payload) as T);
+          resolve(executeTaskLocally(payload, onProgress) as T);
         } catch (err) {
           reject(err);
         }
@@ -146,7 +172,7 @@ export function runWorkerTask<T>(payload: WorkerTaskPayload): Promise<T> {
       if (code !== 0) {
         setImmediate(() => {
           try {
-            resolve(executeTaskLocally(payload) as T);
+            resolve(executeTaskLocally(payload, onProgress) as T);
           } catch (err) {
             reject(err);
           }
