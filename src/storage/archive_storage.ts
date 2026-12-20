@@ -602,23 +602,109 @@ export class ArchiveStorage {
     const platformKey =
       (params.platform || "").toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") ||
       "unknown";
-    const acctKey = sanitizeAccountId(params.account_id);
+    let acctKey = sanitizeAccountId(params.account_id);
     const cleanTitle = (params.title || "Untitled Conversation").trim() || "Untitled Conversation";
     const url = sanitizeExternalUrl(params.url);
     const sourceType = params.source_type || "web";
+    const explicitExtId = (params.external_id || "").trim();
     const extId =
-      (params.external_id || "").trim() ||
-      shortHash(`${platformKey}:${acctKey}:${cleanTitle}:${url}`, 16);
+      explicitExtId || shortHash(`${platformKey}:${acctKey}:${cleanTitle}:${url}`, 16);
 
     const now = utcNowIso();
     const createdAt = params.created_at || now;
     const updatedAt = params.updated_at || now;
 
-    const existingRow = this.db
+    let existingRow = this.db
       .prepare(
         "SELECT * FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?"
       )
       .get(platformKey, acctKey, extId) as Record<string, unknown> | undefined;
+
+    // Account-identity fallback: some platforms (Kimi/Muse) cannot read the
+    // account email in-page, so account_id drifts between "default" and a
+    // real id across captures of the SAME conversation (same platform +
+    // external_id). Without this, each drift creates a duplicate row.
+    // Conservative gates, all required:
+    //  - explicit external_id (never the synthesized title hash);
+    //  - identity strength: one side has a weak account (default/unknown)
+    //    OR the external_id is a long unique token (UUID-like, >=32 chars);
+    //  - content evidence: >=80% of the smaller side's messages (loose
+    //    role+text multiset) are contained in the other side, or a shared
+    //    platform_msg_id. Insufficient evidence keeps creating a new row.
+    // Soft-deleted candidates are excluded: fallback never resurrects.
+    if (!existingRow && explicitExtId) {
+      const isWeakAccount = (a: string) => a === "default" || a === "unknown" || a === "";
+      const longUniqueExtId = /^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{32,}$/.test(explicitExtId);
+      const candidates = this.db
+        .prepare(
+          `SELECT * FROM conversations
+           WHERE platform = ? AND external_id = ? AND account_id != ? AND is_deleted = 0
+           ORDER BY message_count DESC, id ASC`
+        )
+        .all(platformKey, extId, acctKey) as Array<Record<string, unknown>>;
+      const incomingKeys: string[] = [];
+      const incomingPlatformMsgIds = new Set<string>();
+      for (const m of params.messages || []) {
+        const text = String(m.content || "").trim() || String(m.content_md || "").trim();
+        if (text) {
+          incomingKeys.push(
+            `${String(m.role || "assistant").trim().toLowerCase()}::${normalizeForLooseMatch(text)}`
+          );
+        }
+        const pmidIn = String(m.platform_msg_id || "").trim();
+        if (pmidIn.length >= 12) incomingPlatformMsgIds.add(pmidIn);
+      }
+      let best: { row: Record<string, unknown>; overlap: number } | null = null;
+      for (const cand of candidates) {
+        const candAcct = String(cand.account_id || "default");
+        if (!isWeakAccount(acctKey) && !isWeakAccount(candAcct) && !longUniqueExtId) continue;
+        const candMsgs = this.db
+          .prepare(
+            "SELECT role, content_md, platform_msg_id FROM messages WHERE conversation_id = ? AND is_deleted = 0"
+          )
+          .all(Number(cand.id)) as Array<Record<string, unknown>>;
+        const candKeyCounts = new Map<string, number>();
+        let sharedPlatformMsgId = false;
+        for (const cm of candMsgs) {
+          const text = String(cm.content_md || "").trim();
+          if (text) {
+            const k = `${String(cm.role || "assistant").trim().toLowerCase()}::${normalizeForLooseMatch(text)}`;
+            candKeyCounts.set(k, (candKeyCounts.get(k) || 0) + 1);
+          }
+          const pmid = String(cm.platform_msg_id || "").trim();
+          if (pmid && incomingPlatformMsgIds.has(pmid)) sharedPlatformMsgId = true;
+        }
+        let overlap = 0;
+        for (const k of incomingKeys) {
+          const c = candKeyCounts.get(k) || 0;
+          if (c > 0) {
+            overlap += 1;
+            candKeyCounts.set(k, c - 1);
+          }
+        }
+        const candTextCount = candMsgs.filter((cm) => String(cm.content_md || "").trim()).length;
+        const smaller = Math.min(incomingKeys.length, candTextCount);
+        const contained = smaller > 0 && overlap >= Math.ceil(smaller * 0.8);
+        const singleIdentical =
+          smaller === 1 &&
+          overlap === 1 &&
+          String(cand.title || "") === cleanTitle &&
+          (longUniqueExtId || (incomingKeys[0] || "").length >= 10);
+        if (!sharedPlatformMsgId && !contained) continue;
+        if (smaller === 1 && !singleIdentical && !sharedPlatformMsgId) continue;
+        const score = overlap + (contained ? 100000 : 0);
+        if (!best || score > best.overlap) best = { row: cand, overlap: score };
+      }
+      if (best) {
+        existingRow = best.row;
+        const candAcct = String(best.row.account_id || "default");
+        // Prefer the non-weak account; never downgrade a real id to
+        // default, and never flip ownership between two real accounts
+        // (keep the existing row's account to avoid A<->B ping-pong).
+        if (isWeakAccount(acctKey) && !isWeakAccount(candAcct)) acctKey = candAcct;
+        else if (!isWeakAccount(acctKey) && !isWeakAccount(candAcct)) acctKey = candAcct;
+      }
+    }
 
     let targetFolderRelpath: string;
     if (existingRow) {
@@ -1360,7 +1446,7 @@ export class ArchiveStorage {
         this.db
           .prepare(
             `UPDATE conversations
-             SET title = ?, url = ?, source_type = ?,
+             SET account_id = ?, title = ?, url = ?, source_type = ?,
                  model_name = ?, system_prompt = ?, custom_instructions = ?, project_name = ?,
                  model_params_json = ?, has_sensitive = ?, sensitive_types_json = ?, branches_json = ?,
                  created_at = ?, updated_at = ?, last_seen_at = ?,
@@ -1369,6 +1455,7 @@ export class ArchiveStorage {
              WHERE id = ?`
           )
           .run(
+            acctKey,
             cleanTitle,
             mergedUrl,
             mergedSourceType,

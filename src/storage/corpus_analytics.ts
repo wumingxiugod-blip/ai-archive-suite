@@ -679,10 +679,15 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
    * stays a manual decision in the review UI.
    */
   subset: DuplicateSubsetInfo | null;
+  /** Same platform and same non-empty external_id. */
+  same_external_id: boolean;
+  /** Both rows carry the same account_id. */
+  account_same: boolean;
   conversations: Array<{
     id: number;
     platform: string;
     account_id: string;
+    external_id: string;
     title: string;
     message_count: number;
     created_at: string;
@@ -691,7 +696,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
 }> {
   const convs = ctx.db
     .prepare(
-      `SELECT c.id, c.platform, c.account_id, c.title, c.message_count, c.created_at, c.updated_at,
+      `SELECT c.id, c.platform, c.account_id, c.external_id, c.title, c.message_count, c.created_at, c.updated_at,
               (SELECT m.content_md FROM messages m WHERE m.conversation_id = c.id AND m.is_deleted = 0 AND m.role = 'user' ORDER BY m.seq ASC LIMIT 1) AS first_user_msg
        FROM conversations c
        WHERE c.is_deleted = 0
@@ -733,7 +738,8 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     return {
       id: Number(c.id),
       platform: String(c.platform),
-      account_id: String(c.account_id || "default"),
+      account_id: String(c.account_id || "").trim() || "default",
+      external_id: String(c.external_id || "").trim(),
       title,
       message_count: Number(c.message_count || 0),
       created_at: String(c.created_at || ""),
@@ -750,10 +756,13 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     title_same: boolean;
     first_prompt_similarity: number | null;
     subset: DuplicateSubsetInfo | null;
+    same_external_id: boolean;
+    account_same: boolean;
     conversations: Array<{
       id: number;
       platform: string;
       account_id: string;
+      external_id: string;
       title: string;
       message_count: number;
       created_at: string;
@@ -851,12 +860,21 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
         a.normPrompt.length >= 20 && b.normPrompt.length >= 20
           ? Number(jaccard(a.promptGrams, b.promptGrams).toFixed(4))
           : null;
+      const sameExternalId = Boolean(
+        a.platform === b.platform && a.external_id && a.external_id === b.external_id
+      );
+      const accountSame = a.account_id === b.account_id;
+      // Account drift: same conversation captured once as "default"
+      // and once under the real account id (or two drifted ids).
+      const accountDrift = sameExternalId && !accountSame;
       let reason = "";
       // Honest similarity: never report title equality as 100% content
       // similarity. `similarity` is the first-prompt similarity (0 when
       // unknown); use compare API for whole-content same rate.
       let sim = promptSim ?? 0;
-      if (titleSame) {
+      if (accountDrift) {
+        reason = "同一編號、帳號不同，疑似帳號飄移重複";
+      } else if (titleSame) {
         reason = a.platform === b.platform ? "同平台標題完全相同" : "跨平台標題完全相同";
       } else if (promptSim !== null && promptSim >= 0.72) {
         reason = a.platform === b.platform ? "首則提問高度相似" : "跨平台重複提問";
@@ -865,7 +883,9 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       if (reason) {
         seenPairs.add(pairKey);
         const subset = detectSubset(a, b);
-        if (subset) {
+        if (subset && accountDrift) {
+          reason = "子集重複（同一編號、帳號不同，疑似帳號飄移）";
+        } else if (subset) {
           reason =
             subset.subset_message_count === subset.superset_message_count
               ? "子集重複（內容完全相同）"
@@ -881,10 +901,13 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
           title_same: titleSame,
           first_prompt_similarity: promptSim,
           subset,
+          same_external_id: sameExternalId,
+          account_same: accountSame,
           conversations: ordered.map((c) => ({
             id: c.id,
             platform: c.platform,
             account_id: c.account_id,
+            external_id: c.external_id,
             title: c.title,
             message_count: c.message_count,
             created_at: c.created_at,
@@ -895,9 +918,14 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     }
   }
 
+  const driftScore = (r: (typeof results)[number]) =>
+    r.same_external_id && !r.account_same ? 1 : 0;
   return results
     .sort(
       (x, y) =>
+        // Account-drift subsets first (near-certain duplicates),
+        // then other subsets, then drift without subset evidence.
+        driftScore(y) * (y.subset ? 2 : 1) - driftScore(x) * (x.subset ? 2 : 1) ||
         Number(Boolean(y.subset)) - Number(Boolean(x.subset)) ||
         Number(y.title_same) - Number(x.title_same) ||
         y.similarity - x.similarity

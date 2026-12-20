@@ -189,6 +189,13 @@ export function importRebuiltAuditEvents(ctx: StorageContext, events: PersistedA
   const findConv = ctx.db.prepare(
     "SELECT id FROM conversations WHERE platform = ? AND account_id = ? AND external_id = ?"
   );
+  // Account-id drift: events recorded before an account upgrade carry the
+  // old account_id (e.g. "default") while the conversation row now has the
+  // real one. Fall back to platform+external_id so rebuilt events still
+  // link to their conversation (keeps rebuild_verify hashes consistent).
+  const findConvByExternal = ctx.db.prepare(
+    "SELECT id FROM conversations WHERE platform = ? AND external_id = ? LIMIT 2"
+  );
   const ins = ctx.db.prepare(
     `INSERT INTO audit_events
      (event_type, occurred_at, recorded_at, last_seen_at, conversation_id, platform, account_id, conversation_title, role, speaker, seq, content_preview, previous_content, new_content)
@@ -210,7 +217,16 @@ export function importRebuiltAuditEvents(ctx: StorageContext, events: PersistedA
         if (idCache.has(cacheKey)) {
           convId = idCache.get(cacheKey)!;
         } else {
-          const row = findConv.get(platform, accountId, externalId) as Record<string, unknown> | undefined;
+          let row = findConv.get(platform, accountId, externalId) as
+            | Record<string, unknown>
+            | undefined;
+          if (!row) {
+            // Only link when the external_id is unambiguous (one row).
+            const byExternal = findConvByExternal.all(platform, externalId) as Array<
+              Record<string, unknown>
+            >;
+            if (byExternal.length === 1) row = byExternal[0];
+          }
           convId = row?.id ? Number(row.id) : 0;
           idCache.set(cacheKey, convId);
         }

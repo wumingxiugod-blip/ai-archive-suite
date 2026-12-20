@@ -2508,8 +2508,41 @@
     // ==================== P3-5: Duplicate manual review ====================
     let currentCompare = null;
 
+    function shortExternalId(ext) {
+      const v = String(ext || "").trim();
+      return v.length > 18 ? `${v.slice(0, 8)}…${v.slice(-6)}` : (v || "（無編號）");
+    }
+
+    function accountCompareText(a, b, sameExternalId, accountSame) {
+      const acctA = String((a && a.account_id) || "").trim() || "default";
+      const acctB = String((b && b.account_id) || "").trim() || "default";
+      // Older/partial API responses may omit the verdict fields;
+      // derive them from the row data instead of guessing "different".
+      if (typeof accountSame !== "boolean") accountSame = acctA === acctB;
+      if (typeof sameExternalId !== "boolean") {
+        const extA = String((a && a.external_id) || "").trim();
+        const extB = String((b && b.external_id) || "").trim();
+        sameExternalId = Boolean(a && b && a.platform === b.platform && extA && extA === extB);
+      }
+      if (sameExternalId && !accountSame) {
+        return `同一編號、帳號不同（${acctA} ↔ ${acctB}），疑似帳號飄移重複`;
+      }
+      if (sameExternalId && accountSame) return `同一編號、帳號相同（${acctA}）`;
+      if (accountSame) return `帳號相同（${acctA}）`;
+      return `帳號不同（${acctA} ↔ ${acctB}）、編號不同`;
+    }
+
     function dupReasonText(pair) {
       const parts = [pair.reason || "疑似重複"];
+      const convs = Array.isArray(pair.conversations) ? pair.conversations : [];
+      const ca = pair.conv_a || convs[0];
+      const cb = pair.conv_b || convs[1];
+      if (ca && cb) {
+        const cmp = accountCompareText(ca, cb, pair.same_external_id, pair.account_same);
+        // Reason already states the drift verdict; avoid repeating it.
+        if (!parts[0].includes("帳號飄移")) parts.push(cmp);
+        else parts.push(`帳號 ${ca.account_id || "default"} ↔ ${cb.account_id || "default"}`);
+      }
       if (pair.subset) {
         parts.push(`#${pair.subset.subset_id}（${pair.subset.subset_message_count} 則）全含於 #${pair.subset.superset_id}（${pair.subset.superset_message_count} 則），建議合併`);
       }
@@ -2544,9 +2577,9 @@
           row.innerHTML = `
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
               <div>
-                <strong>#${a.id} [${escapeHtml(a.platform)}] ${escapeHtml(a.title)}</strong> (${a.message_count} 則)
+                <strong>#${a.id} [${escapeHtml(a.platform)} · 帳號 ${escapeHtml(a.account_id || "default")}] ${escapeHtml(a.title)}</strong> (${a.message_count} 則)
                 <span style="color:var(--muted);"> ↔ </span>
-                <strong>#${b.id} [${escapeHtml(b.platform)}] ${escapeHtml(b.title)}</strong> (${b.message_count} 則)
+                <strong>#${b.id} [${escapeHtml(b.platform)} · 帳號 ${escapeHtml(b.account_id || "default")}] ${escapeHtml(b.title)}</strong> (${b.message_count} 則)
                 <div style="font-size:11px;color:var(--muted);margin-top:2px;">原因：${escapeHtml(dupReasonText(pair))}。內容是否相同請按「對照審查」。</div>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
@@ -2634,6 +2667,9 @@
           <div class="alert-card info" style="margin-top:10px;">
             <div style="font-weight:700;">對照審查：#${d.a.id} [${escapeHtml(d.a.platform)}] ${escapeHtml(d.a.title)} ↔ #${d.b.id} [${escapeHtml(d.b.platform)}] ${escapeHtml(d.b.title)}</div>
             <div style="font-size:12.5px;margin-top:6px;line-height:1.7;">
+              左邊帳號 ${escapeHtml(d.a.account_id || "default")} · 編號 <span title="${escapeHtml(d.a.external_id || "")}">${escapeHtml(shortExternalId(d.a.external_id))}</span>
+              ↔ 右邊帳號 ${escapeHtml(d.b.account_id || "default")} · 編號 <span title="${escapeHtml(d.b.external_id || "")}">${escapeHtml(shortExternalId(d.b.external_id))}</span><br>
+              帳號比對：<strong>${escapeHtml(accountCompareText(d.a, d.b, d.same_external_id, d.account_same))}</strong><br>
               標題${d.title_same ? "相同" : "不同"}${typeof d.first_prompt_similarity === "number" ? ` · 首則提問相似 ${Math.round(d.first_prompt_similarity * 100)}%` : ""}<br>
               左邊 ${st.a_count} 則 · 右邊 ${st.b_count} 則 · 相同 ${st.same_count} 則 · 僅左邊 ${st.only_a_count} 則 · 僅右邊 ${st.only_b_count} 則<br>
               <strong>內容相同率 ${ratePct}%</strong>（相同訊息 / 全部不重複訊息）

@@ -236,6 +236,13 @@ export function compareConversations(ctx: StorageContext, idA: number, idB: numb
     a: metaA,
     b: metaB,
     title_same: titleSame,
+    same_external_id: Boolean(
+      metaA.platform === metaB.platform &&
+        metaA.external_id.trim() &&
+        metaA.external_id.trim() === metaB.external_id.trim()
+    ),
+    account_same:
+      (metaA.account_id.trim() || "default") === (metaB.account_id.trim() || "default"),
     first_prompt_similarity: firstPromptSimilarity(msgsA, msgsB),
     stats: {
       a_count: msgsA.length,
