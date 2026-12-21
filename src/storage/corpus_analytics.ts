@@ -29,8 +29,10 @@ import {
   parseIsoMs,
   parseJsonSafe,
   PLATFORM_LABELS,
+  computeMsgHash,
   sanitizeAccountId,
   shortHash,
+  unionTrailingPackaging,
   utcNowIso,
   rollbackQuietly,
 } from "./utils.ts";
@@ -431,6 +433,7 @@ ctx: StorageContext,
   source_id: number;
   merged_message_count: number;
   added_messages: number;
+  tail_union_count: number;
 } {
   if (ctx.is_read_only) throw new Error("ArchiveStorage is opened in read-only mode");
   if (sourceId === targetId) {
@@ -441,32 +444,79 @@ ctx: StorageContext,
   if (!source) throw new Error(`找不到來源對話 #${sourceId}`);
   if (!target) throw new Error(`找不到目標對話 #${targetId}`);
 
-  const seenPlatformIds = new Set<string>();
-  const seenHashes = new Set<string>();
-  // Normalized keys (punctuation/wrapper-insensitive) so a copy captured
-  // with full-width punctuation or different markdown packaging is not
+  // Pairing queues (multiset): each source message that duplicates an
+  // existing one pairs with a specific combined message, so trailing
+  // packaging lines can be unioned into the kept copy (date tail from
+  // one capture + time tail from the other). Normalized keys
+  // (punctuation/wrapper-insensitive) so a copy captured with
+  // full-width punctuation or different markdown packaging is not
   // re-added as a duplicate. Short messages have no normalized key and
   // only dedupe on exact hash / platform id.
-  const seenNormalized = new Set<string>();
   const combined: StoredMessage[] = [];
-
-  for (const m of target.messages) {
-    if (m.platform_msg_id) seenPlatformIds.add(m.platform_msg_id);
-    seenHashes.add(m.msg_hash);
+  const byPlatformId = new Map<string, number[]>();
+  const byHash = new Map<string, number[]>();
+  const byNormalized = new Map<string, number[]>();
+  const enqueue = (map: Map<string, number[]>, key: string, idx: number) => {
+    const q = map.get(key) || [];
+    q.push(idx);
+    map.set(key, q);
+  };
+  const register = (m: StoredMessage, idx: number) => {
+    if (m.platform_msg_id) enqueue(byPlatformId, m.platform_msg_id, idx);
+    enqueue(byHash, m.msg_hash, idx);
     const keys = messageMatchKeys(m);
-    if (keys.normalized) seenNormalized.add(keys.normalized);
+    if (keys.normalized) enqueue(byNormalized, keys.normalized, idx);
+  };
+  for (const m of target.messages) {
     combined.push({ ...m });
+    register(combined[combined.length - 1], combined.length - 1);
   }
 
   let addedMessages = 0;
+  let tailUnionCount = 0;
+  const consumed = new Set<number>();
   for (const m of source.messages) {
-    if (m.platform_msg_id && seenPlatformIds.has(m.platform_msg_id)) continue;
-    if (seenHashes.has(m.msg_hash)) continue;
     const keys = messageMatchKeys(m);
-    if (keys.normalized && seenNormalized.has(keys.normalized)) continue;
-    if (m.platform_msg_id) seenPlatformIds.add(m.platform_msg_id);
-    seenHashes.add(m.msg_hash);
-    if (keys.normalized) seenNormalized.add(keys.normalized);
+    // Exact/normalized pairing first; platform-id-only pairing still
+    // dedupes (existing behaviour) but never splices tails, since
+    // content sameness is unproven there.
+    let pairIdx: number | undefined;
+    let provenSame = false;
+    const takeFrom = (map: Map<string, number[]>, key: string | null) => {
+      if (!key) return undefined;
+      const q = map.get(key);
+      if (!q) return undefined;
+      // One combined message absorbs at most one duplicate copy
+      // (multiset pairing); extra identical source copies are added.
+      while (q.length > 0 && consumed.has(q[0])) q.shift();
+      return q.length > 0 ? q.shift() : undefined;
+    };
+    pairIdx = takeFrom(byHash, m.msg_hash);
+    if (pairIdx !== undefined) provenSame = true;
+    if (pairIdx === undefined) {
+      pairIdx = takeFrom(byNormalized, keys.normalized);
+      if (pairIdx !== undefined) provenSame = true;
+    }
+    if (pairIdx === undefined && m.platform_msg_id) {
+      pairIdx = takeFrom(byPlatformId, m.platform_msg_id);
+    }
+    if (pairIdx !== undefined) {
+      consumed.add(pairIdx);
+      if (provenSame) {
+        const kept = combined[pairIdx];
+        const unioned = unionTrailingPackaging(kept.content_md, m.content_md);
+        if (unioned !== kept.content_md) {
+          kept.content_md = unioned;
+          kept.msg_hash = computeMsgHash(kept);
+          tailUnionCount += 1;
+        }
+      }
+      continue;
+    }
+    // Added source messages are NOT registered for pairing: only
+    // target messages absorb duplicates, so the result is the exact
+    // multiset union max(count_target, count_source) and re-merge
+    // is idempotent. Source-internal repeats stay as they were.
     combined.push({ ...m });
     addedMessages += 1;
   }
@@ -590,7 +640,7 @@ ctx: StorageContext,
     platform: target.platform,
     account_id: target.account_id,
     conversation_title: target.title,
-    content_preview: `已合併來源對話 #${sourceId}（${source.title}），新增 ${addedMessages} 則訊息`,
+    content_preview: `已合併來源對話 #${sourceId}（${source.title}），新增 ${addedMessages} 則訊息${tailUnionCount > 0 ? `，時間尾巴聯集 ${tailUnionCount} 則` : ""}`,
   });
   ctx.recordEvent({
     event_type: "conversation_deleted",
@@ -633,6 +683,7 @@ ctx: StorageContext,
     source_id: sourceId,
     merged_message_count: finalActive.length,
     added_messages: addedMessages,
+    tail_union_count: tailUnionCount,
   };
 }
 

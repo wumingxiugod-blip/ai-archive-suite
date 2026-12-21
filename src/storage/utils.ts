@@ -262,6 +262,25 @@ export function shortHash(value: string, length = 8): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex").slice(0, length);
 }
 
+/** Canonical msg_hash formula; every site that (re)computes a message
+ * hash must use this so merge/rebuild/upsert agree. */
+export function computeMsgHash(msg: {
+  attachments?: Array<{ sha256?: string; relpath?: string }>;
+  content_md: string;
+  role: string;
+  speaker: string;
+}): string {
+  return shortHash(
+    JSON.stringify({
+      attachments: (msg.attachments || []).map((a) => a.sha256 || a.relpath),
+      content_md: msg.content_md,
+      role: msg.role,
+      speaker: msg.speaker,
+    }),
+    16
+  );
+}
+
 export const SNIPPET_MARK_START = "\uE000";
 export const SNIPPET_MARK_END = "\uE001";
 
@@ -421,6 +440,83 @@ export function normalizeMessageForCompare(text: string): string {
   out = out.replace(/(?:\.{3,}|…+|⋯+)/g, "...");
   out = Array.from(out, (ch) => PUNCTUATION_MAP[ch] ?? ch).join("");
   return out.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+const TRAILING_DATE_LINE = /^\d{4}年\d{1,2}月\d{1,2}日$/;
+const TRAILING_TIME_LINE =
+  /^(?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2}(?::\d{2})?$/;
+
+/** Splits trailing capture-packaging lines off a message, mirroring the
+ * stripping normalizeMessageForCompare does. Core keeps its original
+ * text (minus trailing blank lines); tails are the packaging lines in
+ * original order, canonicalised (trimmed, heading markers removed). */
+export function splitTrailingPackaging(text: string): {
+  core: string;
+  tails: string[];
+} {
+  const lines = String(text || "").split(/\r?\n/);
+  const tails: string[] = [];
+  while (lines.length > 1) {
+    // Canonicalise like normalizeMessageForCompare (NFKC turns
+    // full-width digits/colon into half-width) so a full-width tail
+    // is recognised and dedupes against its half-width twin.
+    let last = normalizeLoneSurrogates(lines[lines.length - 1].trim())
+      .normalize("NFKC")
+      .replace(/^#+\s*/, "");
+    if (!last) { lines.pop(); continue; }
+    if (TRAILING_PACKAGING_LINE.test(last)) {
+      if (TRAILING_TIME_LINE.test(last)) last = last.replace(/\s+/g, "");
+      tails.unshift(last);
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+  return { core: lines.join("\n"), tails };
+}
+
+/**
+ * Union of two copies' trailing packaging lines for merge: when the
+ * same message was captured once with a date tail (「2026年12月8日」)
+ * and once with a time tail (「下午4:54」), the merged message keeps
+ * BOTH, date first, time second, each on its own line so
+ * normalizeMessageForCompare still strips them (rebuild/compare stay
+ * consistent, re-merge is idempotent). Core text is the target's;
+ * non-packaging differences are never spliced. Returns the target
+ * text unchanged when the normalized cores differ or the union adds
+ * nothing.
+ */
+export function unionTrailingPackaging(
+  targetText: string,
+  sourceText: string
+): string {
+  const target = String(targetText || "");
+  const source = String(sourceText || "");
+  if (target === source) return target;
+  if (
+    normalizeMessageForCompare(target) !== normalizeMessageForCompare(source)
+  ) {
+    return target;
+  }
+  const t = splitTrailingPackaging(target);
+  const s = splitTrailingPackaging(source);
+  if (!t.core) return target;
+  const seen = new Set<string>();
+  const union: string[] = [];
+  for (const tail of [...t.tails, ...s.tails]) {
+    if (seen.has(tail)) continue;
+    seen.add(tail);
+    union.push(tail);
+  }
+  const rank = (tail: string): number =>
+    TRAILING_DATE_LINE.test(tail) ? 0 : TRAILING_TIME_LINE.test(tail) ? 1 : 2;
+  const ordered = union
+    .map((tail, idx) => ({ tail, idx }))
+    .sort((a, b) => rank(a.tail) - rank(b.tail) || a.idx - b.idx)
+    .map((x) => x.tail);
+  if (ordered.length === 0) return target;
+  const merged = `${t.core}\n\n${ordered.join("\n")}`;
+  return merged === target ? target : merged;
 }
 
 /**
