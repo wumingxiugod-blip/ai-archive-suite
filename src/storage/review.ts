@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { StorageContext } from "./context.ts";
 import {
+  firstPromptSimilarity as firstPromptTextSimilarity,
   hasLoneSurrogate,
   matchMessageIndices,
   messageKeysMatch,
@@ -129,32 +130,8 @@ function normalizeTitleForCompare(title: string): string {
 
 function firstPromptSimilarity(aMsgs: RawMsg[], bMsgs: RawMsg[]): number | null {
   const firstUser = (msgs: RawMsg[]) =>
-    msgs.find((m) => m.role === "user")?.content_md.slice(0, 240) || "";
-  const a = firstUser(aMsgs);
-  const b = firstUser(bMsgs);
-  if (!a || !b) return null;
-  // Same floor as findDuplicateOrSimilarConversations so list and
-  // compare pages never disagree on short prompts.
-  if (normalizeTitleForCompare(a).length < 20 || normalizeTitleForCompare(b).length < 20) {
-    return null;
-  }
-  const grams = (s: string): Set<string> => {
-    const compact = normalizeTitleForCompare(s).replace(/\s+/g, "");
-    const out = new Set<string>();
-    if (compact.length < 3) {
-      if (compact) out.add(compact);
-      return out;
-    }
-    for (let i = 0; i <= compact.length - 3; i += 1) out.add(compact.slice(i, i + 3));
-    return out;
-  };
-  const ga = grams(a);
-  const gb = grams(b);
-  if (ga.size === 0 || gb.size === 0) return null;
-  let inter = 0;
-  for (const x of ga) if (gb.has(x)) inter += 1;
-  const union = ga.size + gb.size - inter;
-  return union > 0 ? Number((inter / union).toFixed(4)) : null;
+    msgs.find((m) => m.role === "user")?.content_md || "";
+  return firstPromptTextSimilarity(firstUser(aMsgs), firstUser(bMsgs));
 }
 
 export function compareConversations(ctx: StorageContext, idA: number, idB: number) {

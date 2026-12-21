@@ -21,6 +21,8 @@ import type {
 } from "./types.ts";
 import {
   escapeSqlLike,
+  firstPromptSimilarity,
+  normalizeMessageForCompare,
   inferChannelType,
   matchMessageIndices,
   messageMatchKeys,
@@ -724,27 +726,6 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       .replace(/[^\p{L}\p{N}]+/gu, " ")
       .trim();
 
-  const makeTrigrams = (s: string): Set<string> => {
-    const compact = normalize(s).replace(/\s+/g, "");
-    const out = new Set<string>();
-    if (compact.length < 3) {
-      if (compact) out.add(compact);
-      return out;
-    }
-    for (let i = 0; i <= compact.length - 3; i += 1) {
-      out.add(compact.slice(i, i + 3));
-    }
-    return out;
-  };
-
-  const jaccard = (a: Set<string>, b: Set<string>): number => {
-    if (a.size === 0 || b.size === 0) return 0;
-    let inter = 0;
-    for (const x of a) if (b.has(x)) inter += 1;
-    const union = a.size + b.size - inter;
-    return union > 0 ? inter / union : 0;
-  };
-
   const items = convs.map((c) => {
     const title = String(c.title || "");
     const firstMsg = String(c.first_user_msg || "").slice(0, 240);
@@ -757,9 +738,8 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       message_count: Number(c.message_count || 0),
       created_at: String(c.created_at || ""),
       updated_at: String(c.updated_at || ""),
-      normTitle: normalize(title),
-      normPrompt: normalize(firstMsg),
-      promptGrams: makeTrigrams(firstMsg),
+      normTitle: normalize(normalizeMessageForCompare(title)),
+      firstMsg,
     };
   });
 
@@ -878,10 +858,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       const titleSame = Boolean(
         a.normTitle && a.normTitle.length >= 6 && a.normTitle === b.normTitle
       );
-      const promptSim =
-        a.normPrompt.length >= 20 && b.normPrompt.length >= 20
-          ? Number(jaccard(a.promptGrams, b.promptGrams).toFixed(4))
-          : null;
+      const promptSim = firstPromptSimilarity(a.firstMsg, b.firstMsg);
       const sameExternalId = Boolean(
         a.platform === b.platform && a.external_id && a.external_id === b.external_id
       );

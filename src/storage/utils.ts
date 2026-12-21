@@ -423,6 +423,42 @@ export function normalizeMessageForCompare(text: string): string {
   return out.replace(/\s+/g, " ").trim().toLowerCase();
 }
 
+/**
+ * First-prompt similarity for duplicate listing/compare: trigram Jaccard
+ * over the NORMALIZED prompt (same wrapper/packaging cleanup as message
+ * matching, so a Google AI date-vs-time trailing line cannot drag an
+ * identical prompt to 63%). Returns null when either normalized prompt
+ * is too short to judge (<20 chars) — short/empty prompts never report
+ * a misleading 100%.
+ */
+export function firstPromptSimilarity(
+  aText: string,
+  bText: string
+): number | null {
+  // Normalize BEFORE slicing: slicing raw text first can cut a trailing
+  // date/time line in half so packaging stripping no longer matches.
+  // Raw cap only bounds pathological megabyte prompts.
+  const compactOf = (t: string) =>
+    normalizeMessageForCompare(String(t || "").slice(0, 10000))
+      .replace(/[^\p{L}\p{N}]+/gu, "")
+      .slice(0, 240);
+  const a = compactOf(aText);
+  const b = compactOf(bText);
+  if (a.length < 20 || b.length < 20) return null;
+  const grams = (compact: string): Set<string> => {
+    const out = new Set<string>();
+    for (let i = 0; i <= compact.length - 3; i += 1) out.add(compact.slice(i, i + 3));
+    return out;
+  };
+  const ga = grams(a);
+  const gb = grams(b);
+  if (ga.size === 0 || gb.size === 0) return null;
+  let inter = 0;
+  for (const x of ga) if (gb.has(x)) inter += 1;
+  const union = ga.size + gb.size - inter;
+  return union > 0 ? Number((inter / union).toFixed(4)) : null;
+}
+
 export interface MessageMatchKeys {
   /** Exact loose key (role + whitespace-collapsed text + attachments). */
   exact: string;

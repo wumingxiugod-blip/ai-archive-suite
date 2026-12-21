@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { ArchiveStorage } from "../src/storage.ts";
 import {
+  firstPromptSimilarity,
   messageKeysMatch,
   messageMatchKeys,
   normalizeMessageForCompare,
@@ -145,5 +146,28 @@ describe("normalized message comparison", () => {
       storage.close();
       removeTempDir(dir);
     }
+  });
+});
+
+describe("first-prompt similarity normalization", () => {
+  const base =
+    "你傳送了「memory.bf」並說：「到底在寫什麼」\nmemory.bf\nFile\n到底在寫什麼，這份檔案到底在寫什麼東西啊";
+  it("date-vs-time trailing line does not drag identical prompt below 100%", () => {
+    assert.equal(
+      firstPromptSimilarity(base + "\n\n2026年12月8日", base + "\n\n下午4:54"),
+      1
+    );
+  });
+  it("genuinely different prompts stay low", () => {
+    const sim = firstPromptSimilarity(
+      base + "\n\n2026年12月8日",
+      "請幫我把這份飼料配方換算成每公斤的代謝能與粗蛋白含量謝謝\n\n下午4:54"
+    );
+    assert.ok(sim !== null && sim < 0.5, `sim=${sim}`);
+  });
+  it("empty/short prompts return null, never a fake 100%", () => {
+    assert.equal(firstPromptSimilarity("", ""), null);
+    assert.equal(firstPromptSimilarity("你好\n\n下午4:54", "你好\n\n2026年12月8日"), null);
+    assert.equal(firstPromptSimilarity(base, ""), null);
   });
 });
