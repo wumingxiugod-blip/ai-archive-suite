@@ -402,6 +402,18 @@ export function createApp(options?: {
   });
 
   const handleAuthTokenBootstrap: express.RequestHandler = (req, res) => {
+    // Token bootstrap is loopback-only. Origin is forgeable by any
+    // non-browser client, so on a non-loopback binding (e.g. a 0.0.0.0
+    // preview) a LAN request could otherwise claim the first-extension
+    // pin and receive the API token. Refuse before reading Origin and
+    // before any pairing ID is written, for both GET and POST.
+    if (!strictLoopback) {
+      res.status(403).json({
+        detail:
+          "Token bootstrap is disabled on non-loopback bindings. Restart bound to 127.0.0.1 to pair the extension.",
+      });
+      return;
+    }
     const origin = String(req.headers.origin || "");
     const extId = extractExtensionId(origin);
     if (!extId) {
@@ -1871,7 +1883,7 @@ export function createApp(options?: {
     );
     const rawHtml = fs.readFileSync(indexHtmlPath, "utf8");
     // Never embed the API token in HTML when bound to a non-loopback
-    // address (npm run dev preview on 0.0.0.0): anyone who can reach
+    // address (npm run dev:preview on 0.0.0.0): anyone who can reach
     // the page could otherwise read the token out of the markup.
     const tokenMeta = strictLoopback
       ? `<meta name="ai-archive-token" content="${cfg.api_token}" />`

@@ -64,13 +64,15 @@ const HALF_WIDTH = [
 
 describe("normalized message comparison", () => {
   it("normalizes full/half-width punctuation and packaging, keeps digits distinct", () => {
+    // Fixtures are Google AI Mode captures: packaging stripping is
+    // google_ai-only, so the platform must be passed explicitly.
     assert.equal(
-      normalizeMessageForCompare(FULL_WIDTH[0].content),
-      normalizeMessageForCompare(HALF_WIDTH[0].content)
+      normalizeMessageForCompare(FULL_WIDTH[0].content, "google_ai"),
+      normalizeMessageForCompare(HALF_WIDTH[0].content, "google_ai")
     );
     assert.equal(
-      normalizeMessageForCompare(FULL_WIDTH[1].content),
-      normalizeMessageForCompare(HALF_WIDTH[1].content)
+      normalizeMessageForCompare(FULL_WIDTH[1].content, "google_ai"),
+      normalizeMessageForCompare(HALF_WIDTH[1].content, "google_ai")
     );
     // Full-width digits/decimal point normalize, different numbers do not.
     const price = (n: string) =>
@@ -156,14 +158,21 @@ describe("first-prompt similarity normalization", () => {
     "你傳送了「memory.bf」並說：「到底在寫什麼」\nmemory.bf\nFile\n到底在寫什麼，這份檔案到底在寫什麼東西啊";
   it("date-vs-time trailing line does not drag identical prompt below 100%", () => {
     assert.equal(
-      firstPromptSimilarity(base + "\n\n2026年12月8日", base + "\n\n下午4:54"),
+      firstPromptSimilarity(
+        base + "\n\n2026年12月8日",
+        base + "\n\n下午4:54",
+        "google_ai",
+        "google_ai"
+      ),
       1
     );
   });
   it("genuinely different prompts stay low", () => {
     const sim = firstPromptSimilarity(
       base + "\n\n2026年12月8日",
-      "請幫我把這份飼料配方換算成每公斤的代謝能與粗蛋白含量謝謝\n\n下午4:54"
+      "請幫我把這份飼料配方換算成每公斤的代謝能與粗蛋白含量謝謝\n\n下午4:54",
+      "google_ai",
+      "google_ai"
     );
     assert.ok(sim !== null && sim < 0.5, `sim=${sim}`);
   });
@@ -179,33 +188,35 @@ describe("merge trailing packaging union", () => {
   it("date + time tails union, date first, idempotent", () => {
     const merged = unionTrailingPackaging(
       core + "\n\n2026年12月8日",
-      core + "\n\n下午4:54"
+      core + "\n\n下午4:54",
+      "google_ai"
     );
     assert.equal(merged, core + "\n\n2026年12月8日\n下午4:54");
     // Reverse direction orders the same way.
     assert.equal(
-      unionTrailingPackaging(core + "\n\n下午4:54", core + "\n\n2026年12月8日"),
+      unionTrailingPackaging(core + "\n\n下午4:54", core + "\n\n2026年12月8日", "google_ai"),
       merged
     );
     // Idempotent: unioning either original into the merged text is a no-op.
-    assert.equal(unionTrailingPackaging(merged, core + "\n\n下午4:54"), merged);
-    assert.equal(unionTrailingPackaging(merged, core + "\n\n2026年12月8日"), merged);
+    assert.equal(unionTrailingPackaging(merged, core + "\n\n下午4:54", "google_ai"), merged);
+    assert.equal(unionTrailingPackaging(merged, core + "\n\n2026年12月8日", "google_ai"), merged);
     // Normalized form unchanged, so compare/rebuild stay consistent.
     assert.equal(
-      normalizeMessageForCompare(merged),
-      normalizeMessageForCompare(core)
+      normalizeMessageForCompare(merged, "google_ai"),
+      normalizeMessageForCompare(core, "google_ai")
     );
   });
   it("identical tails do not duplicate; non-packaging differences never splice", () => {
     const same = core + "\n\n下午4:54";
-    assert.equal(unionTrailingPackaging(same, same), same);
+    assert.equal(unionTrailingPackaging(same, same, "google_ai"), same);
     // Different core content: target returned untouched.
     const other = "完全不同的另一則訊息內容在這裡謝謝\n\n下午4:54";
-    assert.equal(unionTrailingPackaging(core + "\n\n2026年12月8日", other), core + "\n\n2026年12月8日");
+    assert.equal(unionTrailingPackaging(core + "\n\n2026年12月8日", other, "google_ai"), core + "\n\n2026年12月8日");
     // Punctuation-variant core keeps target core, only tails union.
     const punct = unionTrailingPackaging(
       "她說：「快去做家事！」這是什麼意思呢請解釋\n\n2026年12月8日",
-      "她說:「快去做家事!」這是什麼意思呢請解釋\n\n下午4:54"
+      "她說:「快去做家事!」這是什麼意思呢請解釋\n\n下午4:54",
+      "google_ai"
     );
     assert.equal(
       punct,
@@ -270,11 +281,11 @@ describe("merge tail union review fixes", () => {
   const core = "到底在寫什麼，這份檔案到底在寫什麼東西啊請告訴我";
   it("full-width tail recognised and deduped against half-width", () => {
     assert.equal(
-      unionTrailingPackaging(core + "\n\n２０２６年１２月８日", core + "\n\n下午４：５４"),
+      unionTrailingPackaging(core + "\n\n２０２６年１２月８日", core + "\n\n下午４：５４", "google_ai"),
       core + "\n\n2026年12月8日\n下午4:54"
     );
     assert.equal(
-      unionTrailingPackaging(core + "\n\n下午4:54", core + "\n\n下午 4:54"),
+      unionTrailingPackaging(core + "\n\n下午4:54", core + "\n\n下午 4:54", "google_ai"),
       core + "\n\n下午4:54"
     );
   });

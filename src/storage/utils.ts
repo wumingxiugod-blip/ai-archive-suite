@@ -392,9 +392,18 @@ export function normalizeForLooseMatch(text: string): string {
  */
 export const NORMALIZED_MATCH_MIN_LENGTH = 12;
 
-// Capture-packaging lines some platforms append to a message (Google AI
-// Mode date/time stamps and share/manage buttons). Only stripped when
-// they are trailing standalone lines, never from the middle of content.
+// Capture-packaging lines Google AI Mode appends to a message (date/time
+// stamps and share/manage buttons). Only stripped for that platform
+// (stored platform code "google_ai"), and only when they are trailing
+// standalone lines, never from the middle of content. For every other
+// platform — and when the platform is unknown — a trailing time/date is
+// real content: "…會議時間。\n15:00" and "…\n16:00" are different
+// messages and must never compare equal or have their tails unioned.
+export const GOOGLE_AI_MODE_PLATFORM = "google_ai";
+
+export function stripsTrailingPackaging(platform?: string | null): boolean {
+  return String(platform || "").trim().toLowerCase() === GOOGLE_AI_MODE_PLATFORM;
+}
 const TRAILING_PACKAGING_LINE =
   /^(?:\d{4}年\d{1,2}月\d{1,2}日|(?:上午|下午|凌晨|中午|晚上)?\s*\d{1,2}:\d{2}(?::\d{2})?|管理收藏|已分享|\d+\s*個檔案|跳至上一個提示詞|轉錄中\.{0,3}|詢問相關資訊|已複製到剪貼簿.*|無法複製到剪貼簿.*)$/;
 
@@ -414,11 +423,12 @@ const PUNCTUATION_MAP: Record<string, string> = {
  * packaging lines, whitespace collapse, lower-case. Digits and decimal
  * points are preserved, so different numbers stay different.
  */
-export function normalizeMessageForCompare(text: string): string {
+export function normalizeMessageForCompare(text: string, platform?: string | null): string {
   let out = normalizeLoneSurrogates(String(text || "")).normalize("NFKC");
-  // Drop trailing packaging lines (date/time stamps, UI buttons).
+  // Drop trailing packaging lines (date/time stamps, UI buttons) —
+  // Google AI Mode only; other/unknown platforms keep them as content.
   const lines = out.split(/\r?\n/);
-  while (lines.length > 1) {
+  while (stripsTrailingPackaging(platform) && lines.length > 1) {
     const last = lines[lines.length - 1].trim().replace(/^#+\s*/, "");
     if (!last) { lines.pop(); continue; }
     if (TRAILING_PACKAGING_LINE.test(last)) { lines.pop(); continue; }
@@ -450,13 +460,17 @@ const TRAILING_TIME_LINE =
  * stripping normalizeMessageForCompare does. Core keeps its original
  * text (minus trailing blank lines); tails are the packaging lines in
  * original order, canonicalised (trimmed, heading markers removed). */
-export function splitTrailingPackaging(text: string): {
+export function splitTrailingPackaging(
+  text: string,
+  platform?: string | null
+): {
   core: string;
   tails: string[];
 } {
   const lines = String(text || "").split(/\r?\n/);
   const tails: string[] = [];
-  while (lines.length > 1) {
+  // Non-Google-AI-Mode (or unknown platform): nothing is packaging.
+  while (stripsTrailingPackaging(platform) && lines.length > 1) {
     // Canonicalise like normalizeMessageForCompare (NFKC turns
     // full-width digits/colon into half-width) so a full-width tail
     // is recognised and dedupes against its half-width twin.
@@ -480,7 +494,7 @@ export function splitTrailingPackaging(text: string): {
  * same message was captured once with a date tail (「2026年12月8日」)
  * and once with a time tail (「下午4:54」), the merged message keeps
  * BOTH, date first, time second, each on its own line so
- * normalizeMessageForCompare still strips them (rebuild/compare stay
+ * normalizeMessageForCompare (google_ai) still strips them (rebuild/compare stay
  * consistent, re-merge is idempotent). Core text is the target's;
  * non-packaging differences are never spliced. Returns the target
  * text unchanged when the normalized cores differ or the union adds
@@ -488,18 +502,24 @@ export function splitTrailingPackaging(text: string): {
  */
 export function unionTrailingPackaging(
   targetText: string,
-  sourceText: string
+  sourceText: string,
+  platform?: string | null
 ): string {
   const target = String(targetText || "");
   const source = String(sourceText || "");
   if (target === source) return target;
+  // Tail union is a Google AI Mode capture-packaging behaviour only.
+  // Callers merging across platforms must pass a platform only when
+  // BOTH sides are Google AI Mode; otherwise tails stay untouched.
+  if (!stripsTrailingPackaging(platform)) return target;
   if (
-    normalizeMessageForCompare(target) !== normalizeMessageForCompare(source)
+    normalizeMessageForCompare(target, platform) !==
+    normalizeMessageForCompare(source, platform)
   ) {
     return target;
   }
-  const t = splitTrailingPackaging(target);
-  const s = splitTrailingPackaging(source);
+  const t = splitTrailingPackaging(target, platform);
+  const s = splitTrailingPackaging(source, platform);
   if (!t.core) return target;
   const seen = new Set<string>();
   const union: string[] = [];
@@ -529,17 +549,19 @@ export function unionTrailingPackaging(
  */
 export function firstPromptSimilarity(
   aText: string,
-  bText: string
+  bText: string,
+  aPlatform?: string | null,
+  bPlatform?: string | null
 ): number | null {
   // Normalize BEFORE slicing: slicing raw text first can cut a trailing
   // date/time line in half so packaging stripping no longer matches.
   // Raw cap only bounds pathological megabyte prompts.
-  const compactOf = (t: string) =>
-    normalizeMessageForCompare(String(t || "").slice(0, 10000))
+  const compactOf = (t: string, platform?: string | null) =>
+    normalizeMessageForCompare(String(t || "").slice(0, 10000), platform)
       .replace(/[^\p{L}\p{N}]+/gu, "")
       .slice(0, 240);
-  const a = compactOf(aText);
-  const b = compactOf(bText);
+  const a = compactOf(aText, aPlatform);
+  const b = compactOf(bText, bPlatform);
   if (a.length < 20 || b.length < 20) return null;
   const grams = (compact: string): Set<string> => {
     const out = new Set<string>();
@@ -572,12 +594,14 @@ export function messageMatchKeys(msg: {
   content_md: string;
   attachments?: StoredAttachmentMeta[];
   attachment_signature?: string;
+  /** Conversation platform; trailing packaging is stripped only for google_ai. */
+  platform?: string | null;
 }): MessageMatchKeys {
   const role = String(msg.role || "").trim().toLowerCase();
   const attSig =
     msg.attachment_signature ?? attachmentSignature(msg.attachments || []);
   const exact = `${role}::${normalizeForLooseMatch(normalizeLoneSurrogates(msg.content_md || ""))}::${attSig}`;
-  const normalizedText = normalizeMessageForCompare(msg.content_md || "");
+  const normalizedText = normalizeMessageForCompare(msg.content_md || "", msg.platform);
   const compactLength = normalizedText.replace(/\s+/g, "").length;
   return {
     exact,

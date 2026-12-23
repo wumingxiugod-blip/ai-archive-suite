@@ -461,22 +461,22 @@ ctx: StorageContext,
     q.push(idx);
     map.set(key, q);
   };
-  const register = (m: StoredMessage, idx: number) => {
+  const register = (m: StoredMessage, idx: number, platform: string) => {
     if (m.platform_msg_id) enqueue(byPlatformId, m.platform_msg_id, idx);
     enqueue(byHash, m.msg_hash, idx);
-    const keys = messageMatchKeys(m);
+    const keys = messageMatchKeys({ ...m, platform });
     if (keys.normalized) enqueue(byNormalized, keys.normalized, idx);
   };
   for (const m of target.messages) {
     combined.push({ ...m });
-    register(combined[combined.length - 1], combined.length - 1);
+    register(combined[combined.length - 1], combined.length - 1, target.platform);
   }
 
   let addedMessages = 0;
   let tailUnionCount = 0;
   const consumed = new Set<number>();
   for (const m of source.messages) {
-    const keys = messageMatchKeys(m);
+    const keys = messageMatchKeys({ ...m, platform: source.platform });
     // Exact/normalized pairing first; platform-id-only pairing still
     // dedupes (existing behaviour) but never splices tails, since
     // content sameness is unproven there.
@@ -504,7 +504,15 @@ ctx: StorageContext,
       consumed.add(pairIdx);
       if (provenSame) {
         const kept = combined[pairIdx];
-        const unioned = unionTrailingPackaging(kept.content_md, m.content_md);
+        // Tail union only when both sides are the same platform; the
+        // helper itself further restricts it to Google AI Mode, so a
+        // non-google (or cross-platform) merge never splices tails and
+        // messages differing only by a trailing time stay separate.
+        const unioned = unionTrailingPackaging(
+          kept.content_md,
+          m.content_md,
+          target.platform === source.platform ? target.platform : undefined
+        );
         if (unioned !== kept.content_md) {
           kept.content_md = unioned;
           kept.msg_hash = computeMsgHash(kept);
@@ -789,7 +797,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       message_count: Number(c.message_count || 0),
       created_at: String(c.created_at || ""),
       updated_at: String(c.updated_at || ""),
-      normTitle: normalize(normalizeMessageForCompare(title)),
+      normTitle: normalize(normalizeMessageForCompare(title, String(c.platform))),
       firstMsg,
     };
   });
@@ -829,7 +837,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     `SELECT role, content_md, attachments_json FROM messages
      WHERE conversation_id = ? AND is_deleted = 0 ORDER BY seq ASC`
   );
-  const loadKeys = (convId: number) => {
+  const loadKeys = (convId: number, platform: string) => {
     let entry = keyCache.get(convId);
     if (entry) return entry;
     const rows = msgStmt.all(convId) as Array<Record<string, unknown>>;
@@ -851,6 +859,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
         role: String(r.role || ""),
         content_md: String(r.content_md || ""),
         attachment_signature: attSig,
+        platform,
       });
     });
     entry = {
@@ -874,8 +883,8 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
     a: (typeof items)[number],
     b: (typeof items)[number]
   ): DuplicateSubsetInfo | null => {
-    const ka = loadKeys(a.id);
-    const kb = loadKeys(b.id);
+    const ka = loadKeys(a.id, a.platform);
+    const kb = loadKeys(b.id, b.platform);
     if (ka.total === 0 || kb.total === 0) return null;
     if (isSubsetOf(ka, kb) && (ka.total < kb.total || a.id < b.id)) {
       return {
@@ -909,7 +918,7 @@ export function findDuplicateOrSimilarConversations(ctx: StorageContext, limit =
       const titleSame = Boolean(
         a.normTitle && a.normTitle.length >= 6 && a.normTitle === b.normTitle
       );
-      const promptSim = firstPromptSimilarity(a.firstMsg, b.firstMsg);
+      const promptSim = firstPromptSimilarity(a.firstMsg, b.firstMsg, a.platform, b.platform);
       const sameExternalId = Boolean(
         a.platform === b.platform && a.external_id && a.external_id === b.external_id
       );

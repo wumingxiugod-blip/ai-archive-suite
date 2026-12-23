@@ -7,7 +7,8 @@
     "node": ">=22.16.0"
   },
   "scripts": {
-    "dev": "HOST=0.0.0.0 PORT=3000 tsx server.ts",
+    "dev": "HOST=127.0.0.1 PORT=3000 tsx server.ts",
+    "dev:preview": "HOST=0.0.0.0 PORT=3000 tsx server.ts",
     "build": "tsc --noEmit",
     "lint": "tsc --noEmit",
     "start": "tsx server.ts",

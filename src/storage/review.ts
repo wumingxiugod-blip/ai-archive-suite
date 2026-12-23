@@ -99,7 +99,7 @@ function loadActiveMessages(ctx: StorageContext, convId: number): RawMsg[] {
   }));
 }
 
-function rawMessageKeys(m: RawMsg) {
+function rawMessageKeys(m: RawMsg, platform: string) {
   // Exact + normalized (punctuation/wrapper-insensitive) match keys;
   // attachment signature included so two image-only messages with empty
   // text do not falsely match.
@@ -118,6 +118,7 @@ function rawMessageKeys(m: RawMsg) {
     role: m.role,
     content_md: m.content_md,
     attachment_signature: attSig,
+    platform,
   });
 }
 
@@ -128,10 +129,20 @@ function normalizeTitleForCompare(title: string): string {
     .trim();
 }
 
-function firstPromptSimilarity(aMsgs: RawMsg[], bMsgs: RawMsg[]): number | null {
+function firstPromptSimilarity(
+  aMsgs: RawMsg[],
+  bMsgs: RawMsg[],
+  aPlatform: string,
+  bPlatform: string
+): number | null {
   const firstUser = (msgs: RawMsg[]) =>
     msgs.find((m) => m.role === "user")?.content_md || "";
-  return firstPromptTextSimilarity(firstUser(aMsgs), firstUser(bMsgs));
+  return firstPromptTextSimilarity(
+    firstUser(aMsgs),
+    firstUser(bMsgs),
+    aPlatform,
+    bPlatform
+  );
 }
 
 export function compareConversations(ctx: StorageContext, idA: number, idB: number) {
@@ -148,8 +159,8 @@ export function compareConversations(ctx: StorageContext, idA: number, idB: numb
   // so repeated identical messages are counted correctly. Exact matches
   // pair first, then normalized matches (full/half-width punctuation,
   // markdown wrappers, capture packaging) for the remainder.
-  const keysA = msgsA.map(rawMessageKeys);
-  const keysB = msgsB.map(rawMessageKeys);
+  const keysA = msgsA.map((m) => rawMessageKeys(m, metaA.platform));
+  const keysB = msgsB.map((m) => rawMessageKeys(m, metaB.platform));
   const pairs = matchMessageIndices(keysA, keysB);
 
   const bStatus: Array<"same" | "only_b"> = msgsB.map(() => "only_b");
@@ -224,7 +235,12 @@ export function compareConversations(ctx: StorageContext, idA: number, idB: numb
     ),
     account_same:
       (metaA.account_id.trim() || "default") === (metaB.account_id.trim() || "default"),
-    first_prompt_similarity: firstPromptSimilarity(msgsA, msgsB),
+    first_prompt_similarity: firstPromptSimilarity(
+      msgsA,
+      msgsB,
+      metaA.platform,
+      metaB.platform
+    ),
     stats: {
       a_count: msgsA.length,
       b_count: msgsB.length,

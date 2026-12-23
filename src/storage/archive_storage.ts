@@ -724,6 +724,7 @@ export class ArchiveStorage {
             messageMatchKeys({
               role: String(m.role || "assistant"),
               content_md: text,
+              platform: platformKey,
             })
           );
         }
@@ -748,6 +749,8 @@ export class ArchiveStorage {
               messageMatchKeys({
                 role: String(cm.role || "assistant"),
                 content_md: text,
+                // Candidates are queried with platform = platformKey.
+                platform: String(cand.platform || platformKey),
               })
             );
           }

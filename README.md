@@ -101,8 +101,12 @@ npm test
 # TypeScript 型別檢查
 npm run build
 
-# 雲端預覽模式（綁定 0.0.0.0:3000 — 僅供預覽開發，存放真實私密資料時請務必改用 npm start）
+# 本機開發模式（綁定 127.0.0.1:3000）
 npm run dev
+
+# 雲端預覽模式（綁定 0.0.0.0:3000 — 僅供預覽開發，存放真實私密資料時請務必改用 npm start；
+# 非本機綁定時儀表板不嵌入 API token、/api/auth/token 擴充功能配對一律回 403）
+npm run dev:preview
 ```
 
 ### Claude Desktop / Cursor MCP 設定範例
