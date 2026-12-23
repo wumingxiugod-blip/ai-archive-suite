@@ -51,6 +51,44 @@ export function rollbackQuietly(db: { exec: (sql: string) => unknown }): void {
   }
 }
 
+/**
+ * Resolve `target` to its real path and confirm it still lives inside
+ * `root` after symlinks/junctions are followed. String-prefix checks
+ * alone are not enough: a symlink file or directory inside the root can
+ * point outside it. Returns the real path, or null when the target does
+ * not exist or escapes the root.
+ *
+ * Windows notes: fs.realpathSync.native resolves junctions via
+ * GetFinalPathNameByHandle and may return a `\\?\` (or `\\?\UNC\`)
+ * prefixed path, and the filesystem is case-insensitive, so strip the
+ * prefix and compare case-insensitively on win32. The root itself may
+ * legitimately sit under a junction (archive moved to another drive),
+ * so both sides go through realpath before comparing.
+ */
+export function resolveRealPathInside(root: string, target: string): string | null {
+  try {
+    const realpath = fs.realpathSync.native ?? fs.realpathSync;
+    const stripWinPrefix = (p: string): string =>
+      p.startsWith("\\\\?\\UNC\\")
+        ? "\\\\" + p.slice("\\\\?\\UNC\\".length)
+        : p.startsWith("\\\\?\\")
+          ? p.slice("\\\\?\\".length)
+          : p;
+    const realRoot = stripWinPrefix(realpath(path.resolve(root)));
+    const realTarget = stripWinPrefix(realpath(path.resolve(target)));
+    const fold = (p: string): string =>
+      process.platform === "win32" ? p.toLowerCase() : p;
+    const foldedRoot = fold(realRoot);
+    const foldedTarget = fold(realTarget);
+    if (foldedTarget !== foldedRoot && !foldedTarget.startsWith(foldedRoot + path.sep)) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
 /** Human-readable storage error; SQLITE_FULL gets an explicit disk hint. */
 export function describeStorageError(err: unknown, context?: string): string {
   const msg = err instanceof Error ? err.message : String(err);

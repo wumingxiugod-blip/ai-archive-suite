@@ -1156,6 +1156,7 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
       ...DEFAULT_CONFIG,
       archive_dir: archiveDir,
       alert_file_path: path.join(tmp, "!AI_Archive需要處理.txt"),
+      api_token: "test-token-s4-extension-version",
     };
     saveConfig(cfg, cfgPath);
     const { app, storage, scheduler } = createApp({
@@ -1166,9 +1167,15 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
     const srv = await startTestServer(app);
 
     try {
-      // Request with outdated extension version 2.4.0
+      // Version events are only recorded for authenticated callers
+      // (valid token or pinned extension); unauthenticated probes used
+      // to be able to forge version history. The real extension sends
+      // this header on its token-bearing API calls.
       const h1 = await fetch(`${srv.base}/api/health`, {
-        headers: { "X-Extension-Version": "2.4.0" },
+        headers: {
+          "X-Extension-Version": "2.4.0",
+          "X-Archive-Token": cfg.api_token,
+        },
       });
       assert.equal(h1.status, 200);
       const health1 = (await h1.json()) as {
@@ -1186,7 +1193,10 @@ describe("Post-v3.1.0 Archival Hardening & UX Suite (M2, M6, M3, M5, U3, U1, U2,
 
       // Update extension to the current version -> warning clears
       const h2 = await fetch(`${srv.base}/api/health`, {
-        headers: { "X-Extension-Version": pkgJson.version },
+        headers: {
+          "X-Extension-Version": pkgJson.version,
+          "X-Archive-Token": cfg.api_token,
+        },
       });
       const health2 = (await h2.json()) as { extension_version: string | null };
       assert.equal(health2.extension_version, pkgJson.version);

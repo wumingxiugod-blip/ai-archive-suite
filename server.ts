@@ -35,6 +35,7 @@ import { MaintenanceScheduler, MIN_COMPATIBLE_EXTENSION_VERSION } from "./src/sc
 import { ARCHIVE_SCHEMA_VERSION } from "./src/schema_doc.ts";
 import { writeOfflineViewerAsync } from "./src/static_viewer.ts";
 import { ArchiveStorage, utcNowIso } from "./src/storage.ts";
+import { resolveRealPathInside } from "./src/storage/utils.ts";
 import { probeSharpAtStartup } from "./src/storage/sharp_loader.ts";
 import type { ChannelType, MessageInput, UpsertConversationParams } from "./src/storage.ts";
 import { todayTaipei } from "./src/time.ts";
@@ -252,6 +253,34 @@ export function createApp(options?: {
     return out;
   };
 
+  const hasValidApiToken = (req: express.Request): boolean => {
+    const headerToken = String(req.headers["x-archive-token"] || "").trim();
+    const authHeader = String(req.headers.authorization || "").trim();
+    const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+      ? authHeader.slice(7).trim()
+      : "";
+    const candidate = headerToken || bearerToken;
+    return Boolean(candidate) && safeTimingEqual(candidate, cfg.api_token);
+  };
+
+  // True only when the request Origin is a Chrome extension that has
+  // already been pinned during pairing. Before pairing (empty allow
+  // list) no extension origin counts as trusted here.
+  const isPinnedExtensionOrigin = (req: express.Request): boolean => {
+    const extId = extractExtensionId(String(req.headers.origin || ""));
+    if (!extId) return false;
+    const allowedList = getAllowedExtIds();
+    return allowedList.length > 0 && allowedList.includes(extId);
+  };
+
+  // Extension-version events are writes, so only record them for
+  // authenticated callers: a valid API token (the extension sends the
+  // version header on its token-bearing API calls) or the already
+  // pinned extension probing /api/health. Unauthenticated probes must
+  // not be able to forge version history or trigger outdated warnings.
+  const mayRecordExtensionVersion = (req: express.Request): boolean =>
+    hasValidApiToken(req) || isPinnedExtensionOrigin(req);
+
   const app = express();
   app.disable("x-powered-by");
 
@@ -309,10 +338,11 @@ export function createApp(options?: {
     })
   );
 
-  // S4: Record extension version whenever Chrome extension sends X-Extension-Version header
+  // S4: Record extension version from authenticated callers only (valid
+  // token or pinned extension origin); see mayRecordExtensionVersion.
   app.use((req, _res, next) => {
     const extVer = String(req.headers["x-extension-version"] || "").trim();
-    if (extVer && !isWriteBlocked()) {
+    if (extVer && !isWriteBlocked() && mayRecordExtensionVersion(req)) {
       storage.recordExtensionVersion(extVer);
     }
     next();
@@ -366,13 +396,7 @@ export function createApp(options?: {
   });
 
   const requireApiToken: express.RequestHandler = (req, res, next) => {
-    const headerToken = String(req.headers["x-archive-token"] || "").trim();
-    const authHeader = String(req.headers.authorization || "").trim();
-    const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
-      ? authHeader.slice(7).trim()
-      : "";
-    const candidate = headerToken || bearerToken;
-    if (!candidate || !safeTimingEqual(candidate, cfg.api_token)) {
+    if (!hasValidApiToken(req)) {
       res.status(401).json({ detail: "Unauthorized: missing or invalid X-Archive-Token" });
       return;
     }
@@ -383,7 +407,7 @@ export function createApp(options?: {
 
   app.get("/api/health", (req, res) => {
     const queryExtVer = String(req.query.extension_version || "").trim();
-    if (queryExtVer && !isWriteBlocked()) {
+    if (queryExtVer && !isWriteBlocked() && mayRecordExtensionVersion(req)) {
       storage.recordExtensionVersion(queryExtVer);
     }
     const extInfo = storage.getLatestExtensionVersion();
@@ -670,7 +694,17 @@ export function createApp(options?: {
       res.status(404).json({ detail: `尚未產生 ${yr} 年度回顧` });
       return;
     }
-    res.type("text/html; charset=utf-8").send(fs.readFileSync(reviewPath, "utf8"));
+    // Symlink/junction guard: _reviews/<year>.html must really live in
+    // _reviews, not point at an arbitrary file outside the archive.
+    const realReviewPath = resolveRealPathInside(
+      path.join(path.resolve(storage.archive_dir), "_reviews"),
+      reviewPath
+    );
+    if (!realReviewPath || !fs.statSync(realReviewPath).isFile()) {
+      res.status(404).json({ detail: `尚未產生 ${yr} 年度回顧` });
+      return;
+    }
+    res.type("text/html; charset=utf-8").send(fs.readFileSync(realReviewPath, "utf8"));
   });
 
   // P3-6: Encrypted sensitive backup decrypt drill (never logs or echoes passphrase)
@@ -924,13 +958,20 @@ export function createApp(options?: {
       return;
     }
     const resolvedVaultRoot = path.resolve(storage.imports_raw_dir);
-    const absPath = path.resolve(storage.archive_dir, ...String(rec.vault_relpath || "").split("/"));
-    if (absPath !== resolvedVaultRoot && !absPath.startsWith(resolvedVaultRoot + path.sep)) {
+    const vaultPath = path.resolve(storage.archive_dir, ...String(rec.vault_relpath || "").split("/"));
+    if (vaultPath !== resolvedVaultRoot && !vaultPath.startsWith(resolvedVaultRoot + path.sep)) {
       res.status(403).json({ detail: "原始匯入檔路徑超出 _imports_raw 安全範圍" });
       return;
     }
-    if (!fs.existsSync(absPath)) {
+    if (!fs.existsSync(vaultPath)) {
       res.status(404).json({ detail: "磁碟上找不到對應的原始匯入檔案" });
+      return;
+    }
+    // Symlink/junction guard, same as assets: a link inside the vault
+    // must not make reparse read a file outside it.
+    const absPath = resolveRealPathInside(resolvedVaultRoot, vaultPath);
+    if (!absPath || !fs.statSync(absPath).isFile()) {
+      res.status(403).json({ detail: "原始匯入檔路徑超出 _imports_raw 安全範圍" });
       return;
     }
     try {
@@ -1894,6 +1935,32 @@ export function createApp(options?: {
     res.type("text/html; charset=utf-8").send(injectedHtml);
   });
 
+  // Symlink guard for static files: express.static only checks the
+  // string path, so a link planted inside public/ could otherwise
+  // serve files outside it without authentication.
+  app.use((req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      next();
+      return;
+    }
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(req.path);
+    } catch {
+      next();
+      return;
+    }
+    const candidate = path.resolve(publicDir, `.${decoded}`);
+    if (
+      candidate.startsWith(publicDir + path.sep) &&
+      fs.existsSync(candidate) &&
+      !resolveRealPathInside(publicDir, candidate)
+    ) {
+      res.status(404).send("Not found");
+      return;
+    }
+    next();
+  });
   app.use(express.static(publicDir, { index: false }));
 
   return { app, storage, watcher, scheduler, inboxWatcher, config: cfg };

@@ -64,6 +64,7 @@ import {
   normalizeLoneSurrogates,
   parseIsoMs,
   parseJsonSafe,
+  resolveRealPathInside,
   sanitizeAccountId,
   sanitizeExternalUrl,
   sanitizeFilename,
@@ -658,12 +659,21 @@ export class ArchiveStorage {
     if (!target.startsWith(rootResolved + path.sep) || !fs.existsSync(target)) {
       return null;
     }
+    // Symlink/junction guard: a link inside _assets must not serve files
+    // outside it, even to a request carrying a valid token.
+    const realTarget = resolveRealPathInside(rootResolved, target);
+    if (!realTarget) return null;
+    try {
+      if (!fs.statSync(realTarget).isFile()) return null;
+    } catch {
+      return null;
+    }
     const rel = `_assets/${clean.replace(/\\/g, "/")}`;
     const row = this.db
       .prepare("SELECT stored_mime FROM assets WHERE relpath = ?")
       .get(rel) as Record<string, unknown> | undefined;
-    const mime = row?.stored_mime ? String(row.stored_mime) : guessMimeFromFilename(target);
-    return { filePath: target, mime };
+    const mime = row?.stored_mime ? String(row.stored_mime) : guessMimeFromFilename(realTarget);
+    return { filePath: realTarget, mime };
   }
 
   async upsertConversation(params: UpsertConversationParams): Promise<UpsertResult> {

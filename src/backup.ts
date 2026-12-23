@@ -375,6 +375,14 @@ export const BACKUP_EXCLUDED_TOP_FILES = new Set([
   "archive.db-shm",
   "archive.db-journal",
   "!AI_Archive需要處理.txt",
+  // A raw config.json sitting in the archive root (e.g. left behind by
+  // extracting a backup into AI_Archive/) must never be collected: the
+  // sanitized config is injected separately, and collecting the raw
+  // copy would leak api_token/heartbeat_url and duplicate the entry.
+  "config.json",
+  ".env",
+  ".env.local",
+  ".env.production",
 ]);
 
 const CONTENT_ADDRESSED_ASSET_RE = /^_assets\/([a-f0-9]{2})\/([a-f0-9]{64})\.[^/]+$/i;
